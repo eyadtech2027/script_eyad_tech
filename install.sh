@@ -1,4 +1,3 @@
-cat << 'EOF' > install.sh
 #!/bin/bash
 # ============================================================================
 #  EYAD TECH - VPN Manager (SSH / VLESS / VMess / Trojan)
@@ -317,4 +316,3 @@ if [[ ! -f "$APP_DIR/.installed" ]]; then
     touch "$APP_DIR/.installed"
 fi
 main_menu
-EOF
