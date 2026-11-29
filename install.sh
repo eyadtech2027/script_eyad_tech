@@ -6,7 +6,7 @@
 #  After install, type:  menu
 # ============================================================================
 
-SCRIPT_URL="https://raw.githubusercontent.com/abdessamadzlmadofisyale-cell/eyadtech/main/install.sh"
+SCRIPT_URL="https://raw.githubusercontent.com/اسم_الحساب/اسم_الـrepo/main/install.sh"
 SCRIPT_VERSION="v2.1"
 SCRIPT_BUILD="${SCRIPT_VERSION}-r1"   # bump to force the auto-update on existing servers
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
