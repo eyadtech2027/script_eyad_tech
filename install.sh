@@ -6,7 +6,7 @@
 #  After install, type:  menu
 # ============================================================================
 
-SCRIPT_URL="https://raw.githubusercontent.com/اسم_الحساب/اسم_الـrepo/main/install.sh"
+SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v2.1"
 SCRIPT_BUILD="${SCRIPT_VERSION}-r1"   # bump to force the auto-update on existing servers
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
@@ -325,6 +325,7 @@ install_shortcut() {
     # never install a truncated/broken file
     if ! bash -n "$tmp" 2>/dev/null; then rm -f "$tmp"; return 1; fi
     chmod +x "$tmp"; mv -f "$tmp" /usr/local/bin/menu
+    install_autostart
     echo '0 0 * * * root /usr/local/bin/menu --cleanup >/dev/null 2>&1' > /etc/cron.d/eyadtech
 }
 
@@ -675,6 +676,13 @@ main() {
     check_root
     if [[ "$1" == "--cleanup" ]]; then cleanup_expired; exit 0; fi
     if [[ "$1" == "--backup"  ]]; then create_backup full && exit 0; exit 1; fi
+    if [[ "$1" == "--autostart" ]]; then
+        case "$2" in
+            off) touch "$APP_DIR/.no_autostart"; echo "auto-open OFF"; exit 0 ;;
+            on)  rm -f "$APP_DIR/.no_autostart"; install_autostart; echo "auto-open ON"; exit 0 ;;
+            *)   echo "usage: menu --autostart on|off"; exit 1 ;;
+        esac
+    fi
     if [[ "$1" == "--selftest" ]]; then selftest_run; exit $?; fi
     check_os
     mkdir -p "$APP_DIR"; touch "$DB_FILE"
@@ -2732,6 +2740,7 @@ msg_review() {   # SAVE / CHANGE COLORS / EDIT / CANCEL
     while true; do
         ui_page "SERVER MESSAGE  ›  REVIEW"
         msg_draft_preview; echo
+        warn "NOT SAVED yet - choose 1 (SAVE MESSAGE) to keep it."
         ui_opts "1:SAVE MESSAGE" "2:CHANGE COLORS" "3:EDIT MESSAGE" "4:CANCEL"
         ui_select c
         case "$c" in
@@ -2744,22 +2753,6 @@ msg_review() {   # SAVE / CHANGE COLORS / EDIT / CANCEL
     done
 }
 
-msg_create_new() {
-    mkdir -p "$MSG_DIR"
-    ui_page "SERVER MESSAGE  ›  CREATE NEW MESSAGE"
-    info "Type or paste your message (Arabic, English, symbols, emoji)."
-    info "Press ENTER on an empty line to finish (type a single space for a blank line)."
-    echo
-    local line text=""
-    while IFS= read -r line; do
-        [[ -z "$line" || "$line" == "END" ]] && break
-        text+="$line"$'\n'
-    done
-    if [[ -z "${text//[[:space:]]/}" ]]; then warn "Empty message - nothing created."; pause; return; fi
-    printf '%s' "$text" > "$MSG_DIR/draft.txt"
-    msg_saved_color > "$MSG_DIR/draft_color"
-    msg_review
-}
 
 msg_edit_entry() {
     local c
@@ -2834,15 +2827,6 @@ msg_menu() {
     done
 }
 
-read_multiline() {   # -> REPLY_TEXT   (ENTER on an empty line, or END, finishes)
-    local line
-    REPLY_TEXT=""
-    info "Type or paste the message. Press ENTER on an empty line to finish."
-    while IFS= read -r line; do
-        [[ -z "$line" || "$line" == "END" ]] && break
-        REPLY_TEXT+="$line"$'\n'
-    done
-}
 
 # ============================================================================
 #  V2.1 MENUS  -  every menu uses ui_page + ui_opts + ui_select
@@ -3030,11 +3014,11 @@ tools_menu() {
     local c
     while true; do
         ui_page "SERVER TOOLS"
-        ui_opts "1:Restart services" "2:Update Ubuntu packages" "3:Check server health" "4:Check ports" "5:Check DNS" "6:Check SSL" "7:Clean temp files" "8:Manage system services" "9:Generate server report" "10:End-to-end self-test" "0:Back"
+        ui_opts "1:Restart services" "2:Update Ubuntu packages" "3:Check server health" "4:Check ports" "5:Check DNS" "6:Check SSL" "7:Clean temp files" "8:Manage system services" "9:Generate server report" "10:End-to-end self-test" "11:Auto-open on login" "0:Back"
         ui_select c
         case "$c" in
             1) tools_restart ;; 2) tools_update ;; 3) tools_health ;; 4) tools_ports ;;
-            5) tools_dns ;; 6) tools_ssl ;; 7) tools_clean ;; 8) tools_services ;; 9) tools_report ;; 10) tools_selftest ;;
+            5) tools_dns ;; 6) tools_ssl ;; 7) tools_clean ;; 8) tools_services ;; 9) tools_report ;; 10) tools_selftest ;; 11) tools_autostart ;;
             0) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -3068,5 +3052,57 @@ eyad_menu() {
     done
 }
 
+
+
+install_autostart() {
+    mkdir -p "$APP_DIR"
+    cat > /etc/profile.d/eyadtech.sh <<'PEOF'
+# EYAD TECH - open the panel automatically after every interactive root login
+# turn off:  menu --autostart off      turn on:  menu --autostart on
+if [ -n "$PS1" ] && [ "$(id -u)" = "0" ] && [ -t 0 ] && [ -t 1 ] \
+   && [ -x /usr/local/bin/menu ] && [ ! -f /etc/eyadtech/.no_autostart ] && [ -z "$EYAD_MENU_RUNNING" ]; then
+    export EYAD_MENU_RUNNING=1
+    /usr/local/bin/menu
+fi
+PEOF
+    chmod 644 /etc/profile.d/eyadtech.sh
+}
+
+tools_autostart() {
+    ui_page "SERVER TOOLS  ›  AUTO-OPEN ON LOGIN"
+    if [[ -f "$APP_DIR/.no_autostart" ]]; then
+        info "Auto-open is OFF (type 'menu' to open the panel)."
+        if confirm "Turn it ON?"; then rm -f "$APP_DIR/.no_autostart"; install_autostart; ok "ON - the panel opens after every login."; fi
+    else
+        info "Auto-open is ON: the panel opens after every login (0 leaves to the shell)."
+        if confirm "Turn it OFF?"; then touch "$APP_DIR/.no_autostart"; ok "OFF - type 'menu' to open the panel."; fi
+    fi
+    pause
+}
+
+read_multiline() {   # -> REPLY_TEXT   (ENTER on an empty line, or END, finishes)
+    local line n=0
+    REPLY_TEXT=""
+    while true; do
+        read -rp "$(printf '%b' "  ${C}✎${N} ")" line || break
+        if [[ -z "$line" || "$line" == "END" ]]; then
+            if (( n == 0 )); then warn "Write your message first, then press ENTER on an EMPTY line."; continue; fi
+            break
+        fi
+        REPLY_TEXT+="$line"$'\n'; n=$((n+1))
+        (( n == 1 )) && info "Add more lines, or press ENTER on an EMPTY line to finish."
+    done
+}
+
+msg_create_new() {
+    mkdir -p "$MSG_DIR"
+    ui_page "SERVER MESSAGE  ›  CREATE NEW MESSAGE"
+    info "Type or paste your message (Arabic, English, symbols, emoji)."
+    read_multiline
+    if [[ -z "${REPLY_TEXT//[[:space:]]/}" ]]; then warn "Empty message - nothing created."; pause; return; fi
+    printf '%s' "$REPLY_TEXT" > "$MSG_DIR/draft.txt"
+    msg_saved_color > "$MSG_DIR/draft_color"
+    msg_review
+}
 
 main "$@"
