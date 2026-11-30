@@ -8,7 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r1"   # bump to force the auto-update on existing servers
+SCRIPT_BUILD="${SCRIPT_VERSION}-r2"   # bump to force the auto-update on existing servers
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -202,6 +202,12 @@ write_nginx_conf() {
         echo "    listen [::]:80;"
         for x in $NGINX_EXTRA_PORTS; do echo "    listen $x;"; echo "    listen [::]:$x;"; done
         echo "    listen 127.0.0.1:8081;"          # plain HTTP for HAProxy (TLS terminated there)
+        if [[ -f "$APP_DIR/.tls_fallback" ]] && has_tls; then   # HAProxy failed: Nginx terminates TLS on 443
+            echo "    listen 443 ssl;"; echo "    listen [::]:443 ssl;"
+            echo "    ssl_certificate /etc/letsencrypt/live/$(get_domain)/fullchain.pem;"
+            echo "    ssl_certificate_key /etc/letsencrypt/live/$(get_domain)/privkey.pem;"
+            echo "    ssl_protocols TLSv1.2 TLSv1.3;"
+        fi
         echo "    server_name $sn;"
         echo '    location ^~ /.well-known/acme-challenge/ { root /var/www/eyad-acme; default_type text/plain; }'
         # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
@@ -2181,9 +2187,6 @@ ui_val()  { printf "  ${Y}│${N} %b%s%b\n" "$1" "$2" "$N"; }          # colored
 HAP_PEM="/etc/haproxy/certs/eyad.pem"
 HAP_CFG="/etc/haproxy/haproxy.cfg"
 
-tls_up() {   # certificate present AND HAProxy really listening on 443
-    has_tls && systemctl is-active --quiet haproxy 2>/dev/null && ss -Htln "( sport = :443 )" 2>/dev/null | grep -q .
-}
 
 build_haproxy_pem() {
     local d live; d="$(get_domain)"; live="/etc/letsencrypt/live/$d"
@@ -2238,7 +2241,7 @@ write_haproxy_cfg() {   # -> $HAP_CFG.new
             [[ $v6 -eq 1 ]] && echo "    bind :::$p v6only ssl crt $HAP_PEM"
         done
         echo "    mode tcp"
-        echo "    tcp-request inspect-delay 1s"
+        echo "    tcp-request inspect-delay 2s"
         echo "    tcp-request content accept if { req.payload(0,4) -m str SSH- }"
         echo "    tcp-request content accept if HTTP"
         echo "    use_backend bk_ssh if { req.payload(0,4) -m str SSH- }"
@@ -2253,19 +2256,6 @@ write_haproxy_cfg() {   # -> $HAP_CFG.new
     } > "$HAP_CFG.new"
 }
 
-haproxy_apply() {   # (re)build the TLS front end; no certificate => HAProxy off
-    if ! has_tls; then systemctl disable --now haproxy >/dev/null 2>&1; return 0; fi
-    command -v haproxy >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy || return 1
-    build_haproxy_pem || return 1
-    install_cert_hook
-    write_haproxy_cfg || return 1
-    if ! haproxy -c -q -f "$HAP_CFG.new"; then rm -f "$HAP_CFG.new"; return 1; fi
-    mv -f "$HAP_CFG.new" "$HAP_CFG"
-    systemctl enable haproxy >/dev/null 2>&1
-    systemctl restart haproxy || return 1
-    sleep 1
-    systemctl is-active --quiet haproxy
-}
 
 refresh_nginx() {
     local names; names="$(domains_all | tr '\n' ' ')"
@@ -2379,9 +2369,18 @@ selftest_run() {
         else echo -e "  ${R}[FAIL]${N} service $spec"; bad=$((bad+1)); fi
     done
     if has_tls; then
+        echo -e "  ${G}[OK]${N}   certificate: $(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$(get_domain)/cert.pem" 2>/dev/null | sed 's/notAfter=/expires /')"
         if systemctl is-active --quiet haproxy 2>/dev/null; then echo -e "  ${G}[OK]${N}   service haproxy"
-        else echo -e "  ${R}[FAIL]${N} service haproxy"; bad=$((bad+1)); fi
-        haproxy -c -q -f "$HAP_CFG" >/dev/null 2>&1 && echo -e "  ${G}[OK]${N}   haproxy config valid" || { echo -e "  ${R}[FAIL]${N} haproxy config"; bad=$((bad+1)); }
+        else
+            echo -e "  ${R}[FAIL]${N} service haproxy"; bad=$((bad+1))
+            journalctl -u haproxy --no-pager -n 6 -o cat 2>/dev/null | cut -c1-110 | sed 's/^/           /'
+        fi
+        if haproxy -c -q -f "$HAP_CFG" >/dev/null 2>&1; then echo -e "  ${G}[OK]${N}   haproxy config valid"
+        else
+            echo -e "  ${R}[FAIL]${N} haproxy config"; bad=$((bad+1))
+            haproxy -c -f "$HAP_CFG" 2>&1 | head -4 | cut -c1-110 | sed 's/^/           /'
+        fi
+        [[ -f "$APP_DIR/.tls_fallback" ]] && echo -e "  ${Y}[WARN]${N} HAProxy failed - Nginx fallback active: TLS + WebSocket work, SSH-over-SSL does not"
     else
         echo -e "  ${Y}[--]${N}   no SSL certificate yet (443 is closed)  -> menu > 6 > 6 > 1"
     fi
@@ -3103,6 +3102,37 @@ msg_create_new() {
     printf '%s' "$REPLY_TEXT" > "$MSG_DIR/draft.txt"
     msg_saved_color > "$MSG_DIR/draft_color"
     msg_review
+}
+
+
+tls_up() {   # certificate present AND HAProxy (or the Nginx fallback) really listening on 443
+    has_tls && ss -Htlnp "( sport = :443 )" 2>/dev/null | grep -qE 'haproxy|nginx'
+}
+
+_haproxy_try() {
+    command -v haproxy >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y haproxy || return 1
+    build_haproxy_pem || return 1
+    install_cert_hook
+    write_haproxy_cfg || return 1
+    if ! haproxy -c -q -f "$HAP_CFG.new"; then rm -f "$HAP_CFG.new"; return 1; fi
+    mv -f "$HAP_CFG.new" "$HAP_CFG"
+    systemctl enable haproxy >/dev/null 2>&1
+    systemctl restart haproxy || return 1
+    sleep 1
+    systemctl is-active --quiet haproxy && ss -Htln "( sport = :443 )" 2>/dev/null | grep -q .
+}
+
+haproxy_apply() {   # (re)build the TLS front end; never leaves 443 closed when a certificate exists
+    local names; names="$(domains_all | tr '\n' ' ')"
+    if ! has_tls; then rm -f "$APP_DIR/.tls_fallback"; systemctl disable --now haproxy >/dev/null 2>&1; return 0; fi
+    if [[ -f "$APP_DIR/.tls_fallback" ]]; then       # free port 443 before HAProxy tries to bind it
+        rm -f "$APP_DIR/.tls_fallback"; write_nginx_conf "${names:-_}" >/dev/null 2>&1
+    fi
+    _haproxy_try && return 0
+    systemctl stop haproxy >/dev/null 2>&1           # HAProxy unusable: keep TLS + WebSocket alive via Nginx
+    touch "$APP_DIR/.tls_fallback"
+    write_nginx_conf "${names:-_}" >/dev/null 2>&1
+    return 1
 }
 
 main "$@"
