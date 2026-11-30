@@ -7,8 +7,8 @@
 # ============================================================================
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
-SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r2"   # bump to force the auto-update on existing servers
+SCRIPT_VERSION="v2.2"
+SCRIPT_BUILD="v2.1-r2"   # unchanged on purpose: v2.2 (CHANNEL BRANDING) needs no forced server upgrade
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -223,13 +223,26 @@ write_nginx_conf() {
 setup_ssh_ws() {
     local sp
     sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
-    cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
+    cat > /usr/local/bin/eyad-ws-ssh.py.new <<'PYEOF'
 #!/usr/bin/env python3
 # EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
 import asyncio
 LISTEN = ("127.0.0.1", __LPORT__)
 SSH = ("127.0.0.1", __SSHPORT__)
-RESP = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+BRAND = "/etc/eyadtech/branding/reason.txt"   # optional CHANNEL BRANDING line; any problem -> standard reply
+
+def make_resp():
+    reason = "Switching Protocols"
+    try:
+        with open(BRAND, "rb") as f:
+            raw = f.read(1025)
+        if 0 < len(raw) <= 1024:
+            raw = raw.strip()
+            if raw and all(32 <= c < 127 for c in raw):
+                reason = raw.decode("ascii")
+    except Exception:
+        pass
+    return ("HTTP/1.1 101 " + reason + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n").encode("ascii")
 
 async def pipe(r, w):
     try:
@@ -258,7 +271,7 @@ async def handle(cr, cw):
             buf += d
         rest = buf.split(b"\r\n\r\n", 1)[1]
         sr, sw = await asyncio.open_connection(*SSH)
-        cw.write(RESP)
+        cw.write(make_resp())
         await cw.drain()
         if rest:
             sw.write(rest)
@@ -277,8 +290,11 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/" /usr/local/bin/eyad-ws-ssh.py
-    chmod +x /usr/local/bin/eyad-ws-ssh.py
+    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/" /usr/local/bin/eyad-ws-ssh.py.new
+    python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' /usr/local/bin/eyad-ws-ssh.py.new \
+        || { rm -f /usr/local/bin/eyad-ws-ssh.py.new; return 1; }    # never replace a working bridge with a broken one
+    chmod +x /usr/local/bin/eyad-ws-ssh.py.new
+    mv -f /usr/local/bin/eyad-ws-ssh.py.new /usr/local/bin/eyad-ws-ssh.py
     cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
 [Unit]
 Description=EYAD TECH SSH WebSocket bridge
@@ -3028,7 +3044,7 @@ eyad_menu() {
     local c
     while true; do
         ui_page "EYAD TECH  ${SCRIPT_VERSION}"
-        ui_opts "1:SSH" "2:VMESS" "3:VLESS" "4:TROJAN" "5:SHADOWSOCKS" "6:DOMAIN & SSL" "7:SYSTEM MONITOR" "8:SECURITY" "9:BACKUP & RESTORE" "10:FIREWALL" "11:LOGS" "12:SERVER TOOLS" "13:SERVER MESSAGE" "14:BACK TO MAIN MENU"
+        ui_opts "1:SSH" "2:VMESS" "3:VLESS" "4:TROJAN" "5:SHADOWSOCKS" "6:DOMAIN & SSL" "7:SYSTEM MONITOR" "8:SECURITY" "9:BACKUP & RESTORE" "10:FIREWALL" "11:LOGS" "12:SERVER TOOLS" "13:SERVER MESSAGE" "14:CHANNEL BRANDING" "15:BACK TO MAIN MENU"
         info "0 also returns to the main menu."
         ui_select c
         case "$c" in
@@ -3045,7 +3061,8 @@ eyad_menu() {
             11) logs_menu ;;
             12) tools_menu ;;
             13) msg_menu ;;
-            14|0) return ;;
+            14) br_menu ;;
+            15|0) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
     done
@@ -3096,8 +3113,12 @@ read_multiline() {   # -> REPLY_TEXT   (ENTER on an empty line, or END, finishes
 msg_create_new() {
     mkdir -p "$MSG_DIR"
     ui_page "SERVER MESSAGE  ›  CREATE NEW MESSAGE"
-    info "Type or paste your message (Arabic, English, symbols, emoji)."
-    read_multiline
+    if confirm "Use the default message (WELCOME TO ${DEFAULT_CHANNEL_NAME})?"; then
+        REPLY_TEXT="WELCOME TO ${DEFAULT_CHANNEL_NAME}"$'\n\nTelegram:\n'"${DEFAULT_CHANNEL_LINK}"$'\n\nEnjoy Your Connection!\n'
+    else
+        info "Type or paste your message (Arabic, English, symbols, emoji)."
+        read_multiline
+    fi
     if [[ -z "${REPLY_TEXT//[[:space:]]/}" ]]; then warn "Empty message - nothing created."; pause; return; fi
     printf '%s' "$REPLY_TEXT" > "$MSG_DIR/draft.txt"
     msg_saved_color > "$MSG_DIR/draft_color"
@@ -3133,6 +3154,225 @@ haproxy_apply() {   # (re)build the TLS front end; never leaves 443 closed when 
     touch "$APP_DIR/.tls_fallback"
     write_nginx_conf "${names:-_}" >/dev/null 2>&1
     return 1
+}
+
+# ============================================================================
+#  V2.2 MODULE I : CHANNEL BRANDING
+#  Text shown in the HTTP Custom LOG, right after "HTTP/1.1 101". It travels in
+#  the reason phrase of the 101 reply (one ASCII line, no CR/LF), which every
+#  HTTP client ignores - so SSH / WebSocket / SSL data is never touched.
+#  Files in $BR_DIR : title link tcolor lcolor (saved)  enabled (flag)
+#                     reason.txt (what the bridge reads - absent = standard 101)
+#                     d_* (unsaved draft)
+#  Independent from SERVER MESSAGE (which is the SSH banner, sent after login).
+# ============================================================================
+BR_DIR="$APP_DIR/branding"
+BR_WIRE="$BR_DIR/reason.txt"
+BRIDGE_PY="/usr/local/bin/eyad-ws-ssh.py"
+DEFAULT_CHANNEL_NAME="ALVIN TECH VPS"
+DEFAULT_CHANNEL_LINK="https://t.me/alvintechvps"
+DEFAULT_BRAND_TITLE="POWERED BY CHANNEL :"
+
+br_get()  { local v; v="$(cat "$BR_DIR/$1" 2>/dev/null)"; echo "${v:-$2}"; }
+br_dget() { cat "$BR_DIR/d_$1" 2>/dev/null; }
+br_on()   { [[ -f "$BR_DIR/enabled" ]]; }
+
+br_valid_title() { [[ -n "$1" && ${#1} -le 60 && "$1" =~ ^[\ -~]+$ && "$1" != *[\<\>\"\&]* ]]; }
+br_valid_link()  { local re='^https?://[A-Za-z0-9._~:/?#@!$()*+,;=%-]{3,200}$'; [[ "$1" =~ $re ]]; }
+
+br_render() {   # br_render title link title-color link-color  -> one ASCII line
+    local th lh tt ll
+    th="${MSG_COLOR_HTML[$(msg_color_idx "$3")]}"; lh="${MSG_COLOR_HTML[$(msg_color_idx "$4")]}"
+    tt="<b>$1</b>"; ll="$2"
+    [[ -n "$th" ]] && tt="<font color=\"$th\">$tt</font>"
+    [[ -n "$lh" ]] && ll="<font color=\"$lh\">$2</font>"
+    printf '<br>%s<br>%s<br>' "$tt" "$ll"
+}
+
+br_probe_all() {   # proves SSH-over-WebSocket still answers 101 + SSH banner (bridge and Nginx:80)
+    local a b
+    a="$(ws_probe 127.0.0.1 "$PORT_SSHWS" plain localhost /)"
+    b="$(ws_probe 127.0.0.1 80 plain localhost /)"
+    BR_PROBE_MSG="bridge: $a | nginx:80: $b"
+    [[ "$a" == OK* && "$b" == OK* ]]
+}
+
+br_unpublish() { rm -f "$BR_WIRE" "$BR_WIRE.new"; }
+
+br_ensure_bridge() {   # the running bridge must know how to read reason.txt (one-time, asks first)
+    grep -q "branding/reason.txt" "$BRIDGE_PY" 2>/dev/null && return 0
+    warn "The SSH WebSocket bridge must be updated once (active SSH-WS sessions reconnect)."
+    confirm "Update the bridge now?" || return 1
+    local bak="$BRIDGE_PY.bak-$(date +%s)"
+    [[ -f "$BRIDGE_PY" ]] && cp -a "$BRIDGE_PY" "$bak"
+    if setup_ssh_ws >>"$LOG_FILE" 2>&1 && sleep 1 && [[ "$(ws_probe 127.0.0.1 "$PORT_SSHWS" plain localhost /)" == OK* ]]; then
+        ok "Bridge updated and verified."; return 0
+    fi
+    if [[ -f "$bak" ]]; then cp -a "$bak" "$BRIDGE_PY"; systemctl restart eyad-ws-ssh >/dev/null 2>&1; fi
+    err "Bridge update failed - the previous bridge was restored."; return 1
+}
+
+br_publish() {   # render saved settings -> reason.txt, verify, roll back on any problem
+    local t l tc lc line
+    t="$(br_get title "$DEFAULT_BRAND_TITLE")"; l="$(br_get link "$DEFAULT_CHANNEL_LINK")"
+    tc="$(br_get tcolor RED)"; lc="$(br_get lcolor GREEN)"
+    br_valid_title "$t" && br_valid_link "$l" || { err "Saved title/link is invalid."; return 1; }
+    line="$(br_render "$t" "$l" "$tc" "$lc")"
+    (( ${#line} <= 700 )) || { err "Message too long for a header line."; return 1; }
+    br_unpublish
+    if ! br_probe_all; then err "SSH-WS is not healthy right now ($BR_PROBE_MSG) - branding NOT applied."; return 1; fi
+    printf '%s' "$line" > "$BR_WIRE.new" && mv -f "$BR_WIRE.new" "$BR_WIRE" && chmod 644 "$BR_WIRE"
+    if [[ "$(cat "$BR_WIRE" 2>/dev/null)" != "$line" ]]; then br_unpublish; err "Could not write the branding file."; return 1; fi
+    if ! br_probe_all; then
+        br_unpublish; err "SSH-WS check failed with branding on ($BR_PROBE_MSG) - branding removed, protocols untouched."; return 1
+    fi
+    return 0
+}
+
+br_draft_init() {
+    mkdir -p "$BR_DIR"
+    [[ -f "$BR_DIR/d_title" ]] && return 0
+    printf '%s\n' "$(br_get title "$DEFAULT_BRAND_TITLE")" > "$BR_DIR/d_title"
+    printf '%s\n' "$(br_get link "$DEFAULT_CHANNEL_LINK")" > "$BR_DIR/d_link"
+    printf '%s\n' "$(br_get tcolor RED)"   > "$BR_DIR/d_tcolor"
+    printf '%s\n' "$(br_get lcolor GREEN)" > "$BR_DIR/d_lcolor"
+}
+
+br_preview_draft() {
+    local t l tc lc line
+    t="$(br_dget title)"; l="$(br_dget link)"; tc="$(br_dget tcolor)"; lc="$(br_dget lcolor)"
+    ui_top; ui_row "${W}PREVIEW${N}  (as shown in the HTTP Custom LOG)"; ui_sep
+    printf "  ${Y}│${N} \033[1;%sm%s\033[0m\n" "${MSG_COLOR_ANSI[$(msg_color_idx "$tc")]}" "$t"
+    printf "  ${Y}│${N} \033[4;%sm%s\033[0m\n" "${MSG_COLOR_ANSI[$(msg_color_idx "$lc")]}" "$l"
+    ui_sep
+    ui_kv "Title" "$tc"; ui_kv "Link" "$lc"
+    if br_valid_title "$t" && br_valid_link "$l"; then
+        line="$(br_render "$t" "$l" "$tc" "$lc")"; ui_kv "Wire" "${#line} bytes, ASCII, 1 line"
+    else ui_row "${R}invalid title or link${N}"; fi
+    ui_bot
+    info "The terminal preview is only an estimate - the real proof is the HTTP Custom LOG."
+}
+
+br_save() {
+    local t l tc lc
+    [[ -f "$BR_DIR/d_title" ]] || { info "No unsaved changes."; return 1; }
+    t="$(br_dget title)"; l="$(br_dget link)"; tc="$(br_dget tcolor)"; lc="$(br_dget lcolor)"
+    br_valid_title "$t" || { err "Title: 1-60 printable ASCII characters, no < > \" &  (Arabic is not allowed in a header)."; return 1; }
+    br_valid_link "$l"  || { err "Link must look like https://t.me/yourchannel"; return 1; }
+    if [[ ! -f "$BR_DIR/state_init" || -f "$BR_DIR/enabled" ]]; then br_ensure_bridge || { warn "Nothing was saved."; return 1; }; fi
+    printf '%s\n' "$t" > "$BR_DIR/title"; printf '%s\n' "$l" > "$BR_DIR/link"
+    printf '%s\n' "$tc" > "$BR_DIR/tcolor"; printf '%s\n' "$lc" > "$BR_DIR/lcolor"
+    [[ -s "$BR_DIR/channel_name" ]] || printf '%s\n' "$DEFAULT_CHANNEL_NAME" > "$BR_DIR/channel_name"
+    if [[ "$(br_get title)" != "$t" || "$(br_get link)" != "$l" || "$(br_get tcolor)" != "$tc" || "$(br_get lcolor)" != "$lc" ]]; then
+        err "Verification of the saved settings failed."; return 1
+    fi
+    [[ -f "$BR_DIR/state_init" ]] || touch "$BR_DIR/enabled" "$BR_DIR/state_init"   # first save = enabled
+    rm -f "$BR_DIR"/d_*
+    if br_on; then
+        if br_publish; then ok "Saved and LIVE  (title $tc, link $lc). Reconnect HTTP Custom to see it."
+        else rm -f "$BR_DIR/enabled"; warn "Settings saved, but branding stays DISABLED."; return 1; fi
+    else ok "Settings saved (branding is disabled)."; fi
+}
+
+br_review() {
+    ui_page "CHANNEL BRANDING  ›  REVIEW"
+    br_preview_draft; echo
+    if confirm "Save these settings now?"; then br_save; else info "Not saved - the draft is kept (use SAVE SETTINGS later)."; fi
+    pause
+}
+
+br_title_entry() {
+    local v; br_draft_init
+    ui_page "CHANNEL BRANDING  ›  CHANGE TITLE"
+    info "Current: $(br_dget title)"
+    ui_in "New title (ENTER keeps it)" v
+    [[ -z "$v" ]] && return 0
+    if br_valid_title "$v"; then printf '%s\n' "$v" > "$BR_DIR/d_title"; else err "Invalid title (ASCII only, max 60, no < > \" &)."; sleep 2; fi
+}
+
+br_link_entry() {
+    local v; br_draft_init
+    ui_page "CHANNEL BRANDING  ›  CHANGE LINK"
+    info "Current: $(br_dget link)"
+    ui_in "New link (ENTER keeps it)" v
+    v="${v//[[:space:]]/}"; [[ -z "$v" ]] && return 0
+    [[ "$v" == t.me/* ]] && v="https://$v"
+    if br_valid_link "$v"; then printf '%s\n' "$v" > "$BR_DIR/d_link"; else err "Invalid link. Example: https://t.me/alvintechvps"; sleep 2; fi
+}
+
+br_color_pick() {   # br_color_pick <tcolor|lcolor> <TITLE|LINK>
+    local i n; br_draft_init
+    ui_page "CHANNEL BRANDING  ›  $2 COLOR"
+    ui_top
+    for i in "${!MSG_COLOR_NAMES[@]}"; do
+        printf "  ${Y}│${N} ${G}%3s${N}${Y} ›${N} \033[%sm%s\033[0m\n" "$((i+1))" "${MSG_COLOR_ANSI[$i]}" "${MSG_COLOR_NAMES[$i]}"
+    done
+    ui_bot; echo
+    ui_in "Number 1-15 (ENTER keeps $(br_dget "$1"))" n
+    if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= 15 )); then printf '%s\n' "${MSG_COLOR_NAMES[$((n-1))]}" > "$BR_DIR/d_$1"
+    elif [[ -n "$n" ]]; then warn "Invalid choice - color unchanged."; sleep 1; fi
+}
+
+br_colors_entry() { br_color_pick tcolor TITLE; br_color_pick lcolor LINK; }
+
+br_create() {
+    mkdir -p "$BR_DIR"; rm -f "$BR_DIR"/d_*
+    printf '%s\n' "$DEFAULT_BRAND_TITLE" > "$BR_DIR/d_title"; printf '%s\n' "$DEFAULT_CHANNEL_LINK" > "$BR_DIR/d_link"
+    echo RED > "$BR_DIR/d_tcolor"; echo GREEN > "$BR_DIR/d_lcolor"
+    info "Draft created from the defaults (ALVIN TECH VPS channel)."
+    br_review
+}
+
+br_edit() { br_title_entry; br_link_entry; br_colors_entry; br_review; }
+
+br_preview() { br_draft_init; ui_page "CHANNEL BRANDING  ›  PREVIEW MESSAGE"; br_preview_draft; pause; }
+
+br_toggle() {
+    ui_page "CHANNEL BRANDING  ›  ENABLE / DISABLE"
+    if br_on; then
+        rm -f "$BR_DIR/enabled"; br_unpublish; ok "Channel branding DISABLED (settings kept). Standard 101 reply restored."
+    else
+        if [[ ! -s "$BR_DIR/link" ]]; then warn "Nothing saved yet - use CREATE CHANNEL MESSAGE first."; pause; return; fi
+        br_ensure_bridge || { pause; return; }
+        touch "$BR_DIR/enabled" "$BR_DIR/state_init"
+        if br_publish; then ok "Channel branding ENABLED."; else rm -f "$BR_DIR/enabled"; fi
+    fi
+    pause
+}
+
+br_delete() {
+    ui_page "CHANNEL BRANDING  ›  DELETE MESSAGE"
+    confirm "Delete the saved channel message and all its settings?" || { info "Cancelled."; pause; return; }
+    br_unpublish; rm -f "$BR_DIR"/{enabled,state_init,title,link,tcolor,lcolor,channel_name} "$BR_DIR"/d_*
+    ok "Channel branding deleted. Standard 101 reply restored."; pause
+}
+
+br_menu() {
+    local c
+    mkdir -p "$BR_DIR"
+    while true; do
+        ui_page "CHANNEL BRANDING"
+        ui_top
+        ui_row "${Y}Saved  ${N}: $([[ -s "$BR_DIR/link" ]] && echo "${G}yes${N} ($(br_get link))" || echo "${Y}no${N} (defaults: $DEFAULT_CHANNEL_LINK)")"
+        ui_row "${Y}State  ${N}: $(br_on && [[ -s "$BR_WIRE" ]] && echo "${G}ENABLED${N}" || echo "${Y}disabled${N}")"
+        ui_row "${Y}Draft  ${N}: $([[ -f "$BR_DIR/d_title" ]] && echo "${Y}unsaved changes${N}" || echo none)"
+        ui_bot; echo
+        ui_opts "1:CREATE CHANNEL MESSAGE" "2:EDIT CHANNEL MESSAGE" "3:CHANGE TITLE" "4:CHANGE LINK" "5:CHANGE COLORS" "6:PREVIEW MESSAGE" "7:SAVE SETTINGS" "8:ENABLE / DISABLE" "9:DELETE MESSAGE" "10:BACK"
+        ui_select c
+        case "$c" in
+            1) br_create ;;
+            2) br_edit ;;
+            3) br_title_entry; br_review ;;
+            4) br_link_entry; br_review ;;
+            5) br_colors_entry; br_review ;;
+            6) br_preview ;;
+            7) br_save; pause ;;
+            8) br_toggle ;;
+            9) br_delete ;;
+            10|0) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
 }
 
 main "$@"
