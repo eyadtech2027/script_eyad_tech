@@ -24,6 +24,7 @@ XRAY_CONF="/usr/local/etc/xray/config.json"
 NGINX_CONF="/etc/nginx/conf.d/eyadtech.conf"
 LOG_FILE="/var/log/eyadtech_install.log"
 INFO_FILE="$APP_DIR/server_info"          # cached: ip / isp / city
+BRAND_FILE="$APP_DIR/.brand"              # optional one-line "powered by" text shown during the WS handshake
 
 # proto -> local port / ws path (Nginx proxies these on 80/443)
 PORT_VLESS=10001; PORT_VMESS=10002; PORT_TROJAN=10003; PORT_SS=10004
@@ -111,6 +112,8 @@ check_domain_dns() {
 }
 
 get_domain() { [[ -s "$DOMAIN_FILE" ]] && tr -d '[:space:]' < "$DOMAIN_FILE"; }
+
+get_brand() { [[ -s "$BRAND_FILE" ]] && head -1 "$BRAND_FILE" | tr -d '\r\n'; }
 
 has_tls() {
     local d; d="$(get_domain)"
@@ -229,7 +232,18 @@ setup_ssh_ws() {
 import asyncio
 LISTEN = ("127.0.0.1", __LPORT__)
 SSH = ("127.0.0.1", __SSHPORT__)
-RESP = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+BRAND_FILE = "__BRANDFILE__"   # optional one-line text, set from the menu; read fresh on every connection
+
+def build_resp():
+    head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    try:
+        with open(BRAND_FILE, "r") as f:
+            line = f.readline().strip()
+    except Exception:
+        line = ""
+    if line:
+        head += ("X-Powered-By: " + line.replace("\r", "").replace("\n", "") + "\r\n").encode("utf-8", "ignore")
+    return head + b"\r\n"
 
 async def pipe(r, w):
     try:
@@ -258,7 +272,7 @@ async def handle(cr, cw):
             buf += d
         rest = buf.split(b"\r\n\r\n", 1)[1]
         sr, sw = await asyncio.open_connection(*SSH)
-        cw.write(RESP)
+        cw.write(build_resp())
         await cw.drain()
         if rest:
             sw.write(rest)
@@ -277,7 +291,7 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/" /usr/local/bin/eyad-ws-ssh.py
+    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/; s|__BRANDFILE__|$BRAND_FILE|" /usr/local/bin/eyad-ws-ssh.py
     chmod +x /usr/local/bin/eyad-ws-ssh.py
     cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
 [Unit]
@@ -3016,11 +3030,37 @@ tools_menu() {
     done
 }
 
+brand_menu() {
+    local c cur txt
+    ui_page "SETTINGS  ›  POWERED-BY BANNER"
+    cur="$(get_brand)"
+    ui_top
+    if [[ -n "$cur" ]]; then ui_row "${G}Current${N} : ${W}${cur}${N}"
+    else ui_row "${Y}Not set${N} - no banner is sent"; fi
+    ui_bot; echo
+    info "Sent as an extra header during the SSH-over-WebSocket handshake - this is what"
+    info "HTTP Injector / HTTP Custom print in their connection log before the SSH banner."
+    info "It is plain local text: nothing is fetched from, or sent to, any outside server/bot."
+    echo
+    ui_opts "1:Set / change" "2:Remove" "0:Back"
+    ui_select c
+    case "$c" in
+        1) ui_in "Text to show (e.g. POWERED BY CHANNEL : t.me/yourchannel)" txt
+           [[ -z "${txt//[[:space:]]/}" ]] && { warn "Empty - nothing changed."; pause; return; }
+           mkdir -p "$APP_DIR"; printf '%s' "$txt" > "$BRAND_FILE"
+           ok "Saved - applies to new connections right away (no restart needed)." ;;
+        2) rm -f "$BRAND_FILE"; ok "Removed." ;;
+        0) return ;;
+        *) warn "Invalid option" ;;
+    esac
+    pause
+}
+
 eyad_menu() {
     local c
     while true; do
         ui_page "SETTINGS"
-        ui_opts "1:SSH" "2:VMESS" "3:VLESS" "4:TROJAN" "5:SHADOWSOCKS" "6:DOMAIN & SSL" "7:SYSTEM MONITOR" "8:SECURITY" "9:BACKUP & RESTORE" "10:FIREWALL" "11:LOGS" "12:SERVER TOOLS" "13:SERVER MESSAGE" "14:BACK TO MAIN MENU"
+        ui_opts "1:SSH" "2:VMESS" "3:VLESS" "4:TROJAN" "5:SHADOWSOCKS" "6:DOMAIN & SSL" "7:SYSTEM MONITOR" "8:SECURITY" "9:BACKUP & RESTORE" "10:FIREWALL" "11:LOGS" "12:SERVER TOOLS" "13:SERVER MESSAGE" "14:POWERED-BY BANNER" "15:BACK TO MAIN MENU"
         info "0 also returns to the main menu."
         ui_select c
         case "$c" in
@@ -3037,7 +3077,8 @@ eyad_menu() {
             11) logs_menu ;;
             12) tools_menu ;;
             13) msg_menu ;;
-            14|0) return ;;
+            14) brand_menu ;;
+            15|0) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
     done
