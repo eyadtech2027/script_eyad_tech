@@ -657,7 +657,7 @@ main_menu() {
         printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
 " "2.VMESS MANAGER" "5.SHDWSK MANAGER"
         printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
-" "3.VLESS MANAGER" "6.EYAD TECH"
+" "3.VLESS MANAGER" "6.SETTINGS"
         printf "  ${Y}│${N} ${R}%-20s${N}
 " "0.EXIT"
         echo -e "  ${Y}└──────────────────────────────────────────${N}"
@@ -3019,7 +3019,7 @@ tools_menu() {
 eyad_menu() {
     local c
     while true; do
-        ui_page "EYAD TECH"
+        ui_page "SETTINGS"
         ui_opts "1:SSH" "2:VMESS" "3:VLESS" "4:TROJAN" "5:SHADOWSOCKS" "6:DOMAIN & SSL" "7:SYSTEM MONITOR" "8:SECURITY" "9:BACKUP & RESTORE" "10:FIREWALL" "11:LOGS" "12:SERVER TOOLS" "13:SERVER MESSAGE" "14:BACK TO MAIN MENU"
         info "0 also returns to the main menu."
         ui_select c
