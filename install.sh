@@ -8,7 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r4"   # bump to force the auto-update on existing servers
+SCRIPT_BUILD="${SCRIPT_VERSION}-r5"   # bump to force the auto-update on existing servers
 OWNER_NAME="POWERED BY CHANNEL : https://t.me/alvintechvps"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -254,7 +254,6 @@ BRAND_FILE = "__BRANDFILE__"   # optional one-line text, set from the menu; over
 DEFAULT_BRAND = "__OWNERNAME__"   # baked in at install time from OWNER_NAME at the top of the script
 
 def build_resp():
-    head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
     try:
         with open(BRAND_FILE, "r") as f:
             line = f.readline().strip()
@@ -262,9 +261,9 @@ def build_resp():
         line = ""
     if not line:
         line = DEFAULT_BRAND   # always falls back to this - the menu's "Remove" can't erase it, only OWNER_NAME in the script can
-    if line:
-        head += ("X-Powered-By: " + line.replace("\r", "").replace("\n", "") + "\r\n").encode("utf-8", "ignore")
-    return head + b"\r\n"
+    reason = line.replace("\r", "").replace("\n", "") if line else "Switching Protocols"
+    status = ("HTTP/1.1 101 " + reason + "\r\n").encode("utf-8", "ignore")
+    return status + b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
 
 async def pipe(r, w):
     try:
