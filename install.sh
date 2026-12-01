@@ -8,8 +8,8 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r2"   # bump to force the auto-update on existing servers
-OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
+SCRIPT_BUILD="${SCRIPT_VERSION}-r3"   # bump to force the auto-update on existing servers
+OWNER_NAME="POWERED BY CHANNEL : https://t.me/alvintechvps"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
 R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
@@ -722,6 +722,17 @@ main() {
         esac
     fi
     if [[ "$1" == "--selftest" ]]; then selftest_run; exit $?; fi
+    if [[ "$1" == "--setmsg" ]]; then
+        shift
+        if [[ -z "$1" ]]; then echo "usage: menu --setmsg \"text to show\""; exit 1; fi
+        mkdir -p "$MSG_DIR"
+        printf '%s' "$1" > "$MSG_DIR/ssh_raw.txt"
+        [[ -f "$MSG_DIR/color" ]] || echo DEFAULT > "$MSG_DIR/color"
+        touch "$MSG_DIR/global_on" "$MSG_DIR/state_init"
+        msg_render
+        if msg_apply_banner; then echo "Saved and applied - try a new connection now."; exit 0
+        else echo "Saved to disk but sshd rejected it - check $LOG_FILE"; exit 1; fi
+    fi
     check_os
     mkdir -p "$APP_DIR"; touch "$DB_FILE"
     if [[ ! -f "$FLAG_FILE" ]]; then
