@@ -224,15 +224,17 @@ write_nginx_conf() {
 }
 
 setup_ssh_ws() {
-    local sp
+    local sp owner_esc
     sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    owner_esc="${OWNER_NAME//\\/\\\\}"; owner_esc="${owner_esc//\"/\\\"}"
     cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
 #!/usr/bin/env python3
 # EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
 import asyncio
 LISTEN = ("127.0.0.1", __LPORT__)
 SSH = ("127.0.0.1", __SSHPORT__)
-BRAND_FILE = "__BRANDFILE__"   # optional one-line text, set from the menu; read fresh on every connection
+BRAND_FILE = "__BRANDFILE__"   # optional one-line text, set from the menu; overrides DEFAULT_BRAND if present
+DEFAULT_BRAND = "__OWNERNAME__"   # baked in at install time from OWNER_NAME at the top of the script
 
 def build_resp():
     head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -241,6 +243,8 @@ def build_resp():
             line = f.readline().strip()
     except Exception:
         line = ""
+    if not line:
+        line = DEFAULT_BRAND   # always falls back to this - the menu's "Remove" can't erase it, only OWNER_NAME in the script can
     if line:
         head += ("X-Powered-By: " + line.replace("\r", "").replace("\n", "") + "\r\n").encode("utf-8", "ignore")
     return head + b"\r\n"
@@ -291,7 +295,7 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/; s|__BRANDFILE__|$BRAND_FILE|" /usr/local/bin/eyad-ws-ssh.py
+    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/; s|__BRANDFILE__|$BRAND_FILE|; s|__OWNERNAME__|$owner_esc|" /usr/local/bin/eyad-ws-ssh.py
     chmod +x /usr/local/bin/eyad-ws-ssh.py
     cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
 [Unit]
@@ -3035,21 +3039,24 @@ brand_menu() {
     ui_page "SETTINGS  ›  POWERED-BY BANNER"
     cur="$(get_brand)"
     ui_top
-    if [[ -n "$cur" ]]; then ui_row "${G}Current${N} : ${W}${cur}${N}"
-    else ui_row "${Y}Not set${N} - no banner is sent"; fi
+    if [[ -n "$cur" ]]; then ui_row "${G}Showing (custom)${N} : ${W}${cur}${N}"
+    else ui_row "${G}Showing (default)${N} : ${W}${OWNER_NAME}${N}"; fi
     ui_bot; echo
     info "Sent as an extra header during the SSH-over-WebSocket handshake - this is what"
     info "HTTP Injector / HTTP Custom print in their connection log before the SSH banner."
     info "It is plain local text: nothing is fetched from, or sent to, any outside server/bot."
+    info "There is always a banner: with nothing custom set, it falls back to OWNER_NAME"
+    info "(line 12 of the script). Change OWNER_NAME there for a banner that always shows,"
+    info "even on a copy of this script someone else runs without touching this menu."
     echo
-    ui_opts "1:Set / change" "2:Remove" "0:Back"
+    ui_opts "1:Set / change (this server only)" "2:Reset to OWNER_NAME" "0:Back"
     ui_select c
     case "$c" in
         1) ui_in "Text to show (e.g. POWERED BY CHANNEL : t.me/yourchannel)" txt
            [[ -z "${txt//[[:space:]]/}" ]] && { warn "Empty - nothing changed."; pause; return; }
            mkdir -p "$APP_DIR"; printf '%s' "$txt" > "$BRAND_FILE"
            ok "Saved - applies to new connections right away (no restart needed)." ;;
-        2) rm -f "$BRAND_FILE"; ok "Removed." ;;
+        2) rm -f "$BRAND_FILE"; ok "Reset - will show OWNER_NAME (${OWNER_NAME})." ;;
         0) return ;;
         *) warn "Invalid option" ;;
     esac
