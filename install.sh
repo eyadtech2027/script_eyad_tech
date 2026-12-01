@@ -8,7 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r3"   # bump to force the auto-update on existing servers
+SCRIPT_BUILD="${SCRIPT_VERSION}-r4"   # bump to force the auto-update on existing servers
 OWNER_NAME="POWERED BY CHANNEL : https://t.me/alvintechvps"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -211,7 +211,9 @@ EOF
 
 # $1 = server_name (domain or "_")
 write_nginx_conf() {
-    local sn="${1:-_}" p x
+    local sn="${1:-_}" p x nb
+    nb="$(get_brand)"; nb="${nb:-$OWNER_NAME}"
+    nb="${nb//\\/\\\\}"; nb="${nb//\"/\\\"}"
     rm -f /etc/nginx/sites-enabled/default
     mkdir -p /var/www/eyad-acme
     {
@@ -229,7 +231,7 @@ write_nginx_conf() {
         echo "    server_name $sn;"
         echo '    location ^~ /.well-known/acme-challenge/ { root /var/www/eyad-acme; default_type text/plain; }'
         # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
-        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
+        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "%s\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$nb" "$PORT_SSHWS"
         for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS"; do
             printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
@@ -3101,8 +3103,9 @@ brand_menu() {
         1) ui_in "Text to show (e.g. POWERED BY CHANNEL : t.me/yourchannel)" txt
            [[ -z "${txt//[[:space:]]/}" ]] && { warn "Empty - nothing changed."; pause; return; }
            mkdir -p "$APP_DIR"; printf '%s' "$txt" > "$BRAND_FILE"
-           ok "Saved - applies to new connections right away (no restart needed)." ;;
-        2) rm -f "$BRAND_FILE"; ok "Reset - will show OWNER_NAME (${OWNER_NAME})." ;;
+           refresh_nginx
+           ok "Saved - applies to new connections right away." ;;
+        2) rm -f "$BRAND_FILE"; refresh_nginx; ok "Reset - will show OWNER_NAME (${OWNER_NAME})." ;;
         0) return ;;
         *) warn "Invalid option" ;;
     esac
