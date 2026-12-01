@@ -7,8 +7,8 @@
 # ============================================================================
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
-SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r2"   # bump to force the auto-update on existing servers
+SCRIPT_VERSION="v2.2"
+SCRIPT_BUILD="v2.1-r2"   # bump to force the auto-update on existing servers
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -220,81 +220,6 @@ write_nginx_conf() {
     nginx -t && systemctl enable nginx && systemctl restart nginx
 }
 
-setup_ssh_ws() {
-    local sp
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
-    cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
-#!/usr/bin/env python3
-# EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
-import asyncio
-LISTEN = ("127.0.0.1", __LPORT__)
-SSH = ("127.0.0.1", __SSHPORT__)
-RESP = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
-
-async def pipe(r, w):
-    try:
-        while True:
-            d = await r.read(65536)
-            if not d:
-                break
-            w.write(d)
-            await w.drain()
-    except Exception:
-        pass
-    finally:
-        try:
-            w.close()
-        except Exception:
-            pass
-
-async def handle(cr, cw):
-    try:
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            d = await asyncio.wait_for(cr.read(65536), 30)
-            if not d or len(buf) > 65536:
-                cw.close()
-                return
-            buf += d
-        rest = buf.split(b"\r\n\r\n", 1)[1]
-        sr, sw = await asyncio.open_connection(*SSH)
-        cw.write(RESP)
-        await cw.drain()
-        if rest:
-            sw.write(rest)
-            await sw.drain()
-        await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
-    except Exception:
-        try:
-            cw.close()
-        except Exception:
-            pass
-
-async def main():
-    srv = await asyncio.start_server(handle, *LISTEN)
-    async with srv:
-        await srv.serve_forever()
-
-asyncio.run(main())
-PYEOF
-    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/" /usr/local/bin/eyad-ws-ssh.py
-    chmod +x /usr/local/bin/eyad-ws-ssh.py
-    cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
-[Unit]
-Description=EYAD TECH SSH WebSocket bridge
-After=network.target
-
-[Service]
-ExecStart=/usr/bin/python3 /usr/local/bin/eyad-ws-ssh.py
-Restart=always
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-EOF
-    systemctl daemon-reload && systemctl enable eyad-ws-ssh && systemctl restart eyad-ws-ssh \
-        && mkdir -p "$APP_DIR" && touch "$APP_DIR/.ssh_ws"
-}
 
 # re-write Nginx (new routes) and re-attach the existing SSL certificate
 
@@ -682,6 +607,13 @@ main() {
     check_root
     if [[ "$1" == "--cleanup" ]]; then cleanup_expired; exit 0; fi
     if [[ "$1" == "--backup"  ]]; then create_backup full && exit 0; exit 1; fi
+    if [[ "$1" == "--branding" ]]; then
+        if [[ "$2" == "off" ]]; then
+            rm -f "$BRAND_REASON"; [[ -f "$BRAND_SET" ]] && kv_set "$BRAND_SET" enabled 0 >/dev/null
+            echo "branding OFF - the SSH-WebSocket bridge replies with the standard 101 line"; exit 0
+        fi
+        echo "usage: menu --branding off"; exit 1
+    fi
     if [[ "$1" == "--autostart" ]]; then
         case "$2" in
             off) touch "$APP_DIR/.no_autostart"; echo "auto-open OFF"; exit 0 ;;
@@ -2394,6 +2326,7 @@ selftest_run() {
         r="$(ws_probe 127.0.0.1 "$port" "$mode" "$host" "$path")"
         printf "  port %-4s %-8s: %s\n" "$port" "$path" "$r"; [[ "$r" == OK* ]] || bad=$((bad+1))
     done
+    selftest_brand
     echo -e "\n  ${W}TLS (HAProxy -> Nginx -> bridge):${N}"
     if has_tls; then
         for spec in "443:tls:/" "443:tls:/ssh-ws" "8443:tls:/"; do
@@ -2636,73 +2569,11 @@ msg_color_idx() { local i; for i in "${!MSG_COLOR_NAMES[@]}"; do [[ "${MSG_COLOR
 msg_saved_color() { local c; c="$(cat "$MSG_DIR/color" 2>/dev/null)"; echo "${c:-DEFAULT}"; }
 msg_draft_color() { local c; c="$(cat "$MSG_DIR/draft_color" 2>/dev/null)"; echo "${c:-DEFAULT}"; }
 
-msg_paint() {   # msg_paint <color-name> <file>   colored terminal preview
-    local code line
-    code="${MSG_COLOR_ANSI[$(msg_color_idx "$1")]}"
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        printf "  ${Y}│${N} \033[%sm%s\033[0m\n" "$code" "$line"
-    done < "$2"
-}
 
-msg_render() {  # saved raw text + color -> file served by sshd (HTML <font> tag when a color is set)
-    local html line out="" raw="$MSG_DIR/ssh_raw.txt"
-    html="${MSG_COLOR_HTML[$(msg_color_idx "$(msg_saved_color)")]}"
-    if [[ -z "$html" ]]; then cp "$raw" "$MSG_DIR/ssh_default.txt"
-    else
-        while IFS= read -r line || [[ -n "$line" ]]; do out+="<font color=\"${html}\">${line}</font><br>"$'\n'; done < "$raw"
-        printf '%s' "$out" > "$MSG_DIR/ssh_default.txt"
-    fi
-    chmod 644 "$MSG_DIR/ssh_default.txt"
-}
 
-msg_draft_init() {   # make sure a working draft exists (copy of the saved message)
-    mkdir -p "$MSG_DIR"
-    [[ -f "$MSG_DIR/draft.txt" ]] && return 0
-    if [[ -s "$MSG_DIR/ssh_raw.txt" ]]; then cp "$MSG_DIR/ssh_raw.txt" "$MSG_DIR/draft.txt"; msg_saved_color > "$MSG_DIR/draft_color"
-    else : > "$MSG_DIR/draft.txt"; echo DEFAULT > "$MSG_DIR/draft_color"; fi
-}
 
-msg_draft_preview() {
-    local c; c="$(msg_draft_color)"
-    ui_top; ui_row "${W}PREVIEW${N}  color: ${W}${c}${N}"; ui_sep
-    if [[ -s "$MSG_DIR/draft.txt" ]]; then msg_paint "$c" "$MSG_DIR/draft.txt"; else ui_row "${Y}(empty)${N}"; fi
-    ui_bot
-}
 
-msg_save() {
-    if [[ ! -s "$MSG_DIR/draft.txt" ]]; then
-        if [[ -f "$MSG_DIR/draft.txt" ]]; then err "The message is empty - nothing to save."; else info "No unsaved changes. Use CREATE NEW MESSAGE first."; fi
-        return 1
-    fi
-    cp "$MSG_DIR/draft.txt" "$MSG_DIR/ssh_raw.txt"
-    cp "$MSG_DIR/draft_color" "$MSG_DIR/color" 2>/dev/null || echo DEFAULT > "$MSG_DIR/color"
-    msg_render
-    if [[ ! -f "$MSG_DIR/state_init" ]]; then touch "$MSG_DIR/global_on" "$MSG_DIR/state_init"; fi   # first save = enabled
-    rm -f "$MSG_DIR/draft.txt" "$MSG_DIR/draft_color"
-    if msg_apply_banner; then
-        ok "Message saved  (color: $(msg_saved_color), state: $([[ -f "$MSG_DIR/global_on" ]] && echo ENABLED || echo DISABLED))"
-    else
-        err "Saved to disk but the SSH server rejected the configuration."; return 1
-    fi
-}
 
-msg_colors_pick() {
-    local i n c
-    ui_page "SERVER MESSAGE  ›  CHANGE COLORS"
-    ui_top
-    for i in "${!MSG_COLOR_NAMES[@]}"; do
-        printf "  ${Y}│${N} ${G}%3s${N}${Y} ›${N} \033[%sm%s\033[0m\n" "$((i+1))" "${MSG_COLOR_ANSI[$i]}" "${MSG_COLOR_NAMES[$i]}"
-    done
-    ui_bot; echo
-    ui_select n
-    if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= 15 )); then
-        msg_draft_init
-        echo "${MSG_COLOR_NAMES[$((n-1))]}" > "$MSG_DIR/draft_color"
-        ok "Color set to ${MSG_COLOR_NAMES[$((n-1))]} (not saved yet)."
-    else
-        warn "Invalid number - color unchanged."
-    fi
-}
 
 msg_edit_text() {   # line editor for the draft
     local c n old new
@@ -2768,20 +2639,6 @@ msg_edit_entry() {
 
 msg_colors_entry() { msg_draft_init; msg_colors_pick; sleep 1; msg_review; }
 
-msg_preview() {
-    ui_page "SERVER MESSAGE  ›  PREVIEW"
-    info "SAVED message (state: $([[ -f "$MSG_DIR/global_on" ]] && echo ENABLED || echo DISABLED))"
-    if [[ -s "$MSG_DIR/ssh_raw.txt" ]]; then ui_top; ui_row "${W}color: $(msg_saved_color)${N}"; ui_sep; msg_paint "$(msg_saved_color)" "$MSG_DIR/ssh_raw.txt"; ui_bot
-    else warn "No saved message yet."; fi
-    if [[ -s "$MSG_DIR/draft.txt" ]]; then echo; info "UNSAVED draft:"; msg_draft_preview; fi
-    if [[ -s "$MSG_DIR/ssh_default.txt" ]]; then
-        echo; info "Exact text sent to the app (HTML tags are rendered by HTTP Custom):"
-        ui_top; sed 's/^/  │ /' "$MSG_DIR/ssh_default.txt"; ui_bot
-    fi
-    echo
-    if [[ -s "$MSG_DIR/ssh_raw.txt" ]] && confirm "Test now against the local SSH server?"; then msg_test; return; fi
-    pause
-}
 
 msg_toggle() {
     ui_page "SERVER MESSAGE  ›  ENABLE / DISABLE"
@@ -2791,40 +2648,7 @@ msg_toggle() {
     pause
 }
 
-msg_delete() {
-    ui_page "SERVER MESSAGE  ›  DELETE MESSAGE"
-    if [[ ! -s "$MSG_DIR/ssh_raw.txt" && ! -s "$MSG_DIR/draft.txt" ]]; then warn "Nothing to delete."; pause; return; fi
-    confirm "Delete the saved message and any draft?" || { info "Cancelled."; pause; return; }
-    rm -f "$MSG_DIR/ssh_raw.txt" "$MSG_DIR/color" "$MSG_DIR/ssh_default.txt" "$MSG_DIR/global_on" "$MSG_DIR/draft.txt" "$MSG_DIR/draft_color"
-    msg_apply_banner && ok "Message deleted."
-    pause
-}
 
-msg_menu() {
-    local c
-    mkdir -p "$MSG_DIR"
-    while true; do
-        ui_page "SERVER MESSAGE"
-        ui_top
-        ui_row "${Y}Saved  ${N}: $([[ -s "$MSG_DIR/ssh_raw.txt" ]] && echo "${G}yes${N} (color $(msg_saved_color))" || echo "${Y}no${N}")"
-        ui_row "${Y}State  ${N}: $([[ -f "$MSG_DIR/global_on" && -s "$MSG_DIR/ssh_raw.txt" ]] && echo "${G}ENABLED${N}" || echo "${Y}disabled${N}")"
-        ui_row "${Y}Draft  ${N}: $([[ -s "$MSG_DIR/draft.txt" ]] && echo "${Y}unsaved changes${N}" || echo "none")"
-        ui_bot; echo
-        ui_opts "1:CREATE NEW MESSAGE" "2:EDIT MESSAGE" "3:CHANGE COLORS" "4:PREVIEW MESSAGE" "5:SAVE MESSAGE" "6:DELETE MESSAGE" "7:ENABLE / DISABLE" "8:BACK"
-        ui_select c
-        case "$c" in
-            1) msg_create_new ;;
-            2) msg_edit_entry ;;
-            3) msg_colors_entry ;;
-            4) msg_preview ;;
-            5) msg_save; pause ;;
-            6) msg_delete ;;
-            7) msg_toggle ;;
-            8|0) return ;;
-            *) warn "Invalid option"; sleep 1 ;;
-        esac
-    done
-}
 
 
 # ============================================================================
@@ -3024,32 +2848,6 @@ tools_menu() {
     done
 }
 
-eyad_menu() {
-    local c
-    while true; do
-        ui_page "EYAD TECH  ${SCRIPT_VERSION}"
-        ui_opts "1:SSH" "2:VMESS" "3:VLESS" "4:TROJAN" "5:SHADOWSOCKS" "6:DOMAIN & SSL" "7:SYSTEM MONITOR" "8:SECURITY" "9:BACKUP & RESTORE" "10:FIREWALL" "11:LOGS" "12:SERVER TOOLS" "13:SERVER MESSAGE" "14:BACK TO MAIN MENU"
-        info "0 also returns to the main menu."
-        ui_select c
-        case "$c" in
-            1) ssh_menu ;;
-            2) xray_menu vmess  "VMess" ;;
-            3) xray_menu vless  "VLESS" ;;
-            4) xray_menu trojan "Trojan" ;;
-            5) xray_menu ss     "Shadowsocks" ;;
-            6) domain_menu ;;
-            7) monitor_menu ;;
-            8) security_menu ;;
-            9) backup_menu ;;
-            10) firewall_menu ;;
-            11) logs_menu ;;
-            12) tools_menu ;;
-            13) msg_menu ;;
-            14|0) return ;;
-            *) warn "Invalid option"; sleep 1 ;;
-        esac
-    done
-}
 
 
 
@@ -3093,16 +2891,6 @@ read_multiline() {   # -> REPLY_TEXT   (ENTER on an empty line, or END, finishes
     done
 }
 
-msg_create_new() {
-    mkdir -p "$MSG_DIR"
-    ui_page "SERVER MESSAGE  ›  CREATE NEW MESSAGE"
-    info "Type or paste your message (Arabic, English, symbols, emoji)."
-    read_multiline
-    if [[ -z "${REPLY_TEXT//[[:space:]]/}" ]]; then warn "Empty message - nothing created."; pause; return; fi
-    printf '%s' "$REPLY_TEXT" > "$MSG_DIR/draft.txt"
-    msg_saved_color > "$MSG_DIR/draft_color"
-    msg_review
-}
 
 
 tls_up() {   # certificate present AND HAProxy (or the Nginx fallback) really listening on 443
@@ -3133,6 +2921,651 @@ haproxy_apply() {   # (re)build the TLS front end; never leaves 443 closed when 
     touch "$APP_DIR/.tls_fallback"
     write_nginx_conf "${names:-_}" >/dev/null 2>&1
     return 1
+}
+
+# ============================================================================
+#  V2.2 : CHANNEL BRANDING  +  SERVER MESSAGE (two independent features)
+#
+#  How each one reaches HTTP Custom (seen in its LOG):
+#    SERVER MESSAGE   = the SSH login banner (sent by sshd itself)  -> "Server Message:" in the log
+#    CHANNEL BRANDING = the reason phrase of the "HTTP/1.1 101 ..." status line sent by the
+#                       SSH-WebSocket bridge (RFC 9112 allows any text there). Nothing is added to
+#                       headers, to the WebSocket handshake or to the SSH stream.
+#  Safety: the bridge falls back to the standard "Switching Protocols" on ANY problem; saving
+#  verifies the reply through Nginx and turns the feature OFF automatically if it does not pass.
+# ============================================================================
+CHANNEL_CONF="$APP_DIR/channel.conf"
+BRAND_DIR="$APP_DIR/branding"
+BRAND_SET="$BRAND_DIR/settings.conf"
+BRAND_DRAFT="$BRAND_DIR/draft.conf"
+BRAND_REASON="$BRAND_DIR/reason.txt"
+BRAND_BRIDGE="/usr/local/bin/eyad-ws-ssh.py"
+DEF_CH_NAME="ALVIN TECH VPS"
+DEF_CH_LINK="https://t.me/alvintechvps"
+
+# ---------------------------------------------------------------- tiny key=value store (atomic + verified)
+kv_get() {   # kv_get <file> <key> [default]
+    local v
+    v="$(grep -m1 "^${2}=" "$1" 2>/dev/null | cut -d= -f2-)"
+    if [[ -n "$v" ]]; then printf '%s\n' "$v"; else printf '%s\n' "${3:-}"; fi
+}
+kv_set() {   # kv_set <file> <key> <value>  -> 0 only if the value was written AND read back
+    local f="$1" k="$2" v="$3" tmp
+    mkdir -p "$(dirname "$f")"; touch "$f"
+    tmp="$(mktemp "$f.XXXXXX")" || return 1
+    { grep -v "^${k}=" "$f" 2>/dev/null; printf '%s=%s\n' "$k" "$v"; } > "$tmp" || { rm -f "$tmp"; return 1; }
+    chmod 644 "$tmp"; mv -f "$tmp" "$f"
+    [[ "$(grep -m1 "^${k}=" "$f" | cut -d= -f2-)" == "$v" ]]
+}
+channel_name() { kv_get "$CHANNEL_CONF" name "$DEF_CH_NAME"; }
+channel_link() { kv_get "$CHANNEL_CONF" link "$DEF_CH_LINK"; }
+
+html_esc()   { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }   # sed: bash 5.2 expands & in ${x//a/b}
+clean_line() { printf '%s' "$1" | tr -d '\000-\037\177'; }          # no control characters / CR / LF
+color_html() { printf '%s' "${MSG_COLOR_HTML[$(msg_color_idx "$1")]}"; }
+color_ansi() { printf '%s' "${MSG_COLOR_ANSI[$(msg_color_idx "$1")]}"; }
+
+color_list_pick() {   # shows the 15 colors, sets PICKED_COLOR (empty + return 1 if invalid)
+    local i n
+    ui_top
+    for i in "${!MSG_COLOR_NAMES[@]}"; do
+        printf "  ${Y}│${N} ${G}%3s${N}${Y} ›${N} \033[%sm%s\033[0m\n" "$((i+1))" "${MSG_COLOR_ANSI[$i]}" "${MSG_COLOR_NAMES[$i]}"
+    done
+    ui_bot; echo
+    ui_select n
+    PICKED_COLOR=""
+    if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= 15 )); then PICKED_COLOR="${MSG_COLOR_NAMES[$((n-1))]}"; fi
+    [[ -n "$PICKED_COLOR" ]]
+}
+
+# ---------------------------------------------------------------- SSH-WebSocket bridge (safe install / swap)
+setup_ssh_ws() {
+    local sp new="$BRAND_BRIDGE.new" bak="$BRAND_BRIDGE.bak"
+    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    mkdir -p "$BRAND_DIR"
+    cat > "$new" <<'PYEOF'
+#!/usr/bin/env python3
+# eyad-branding-v1 - EYAD TECH SSH over WebSocket bridge
+# answers "HTTP/1.1 101 <reason>" then tunnels raw bytes to sshd
+import asyncio
+LISTEN = ("127.0.0.1", __LPORT__)
+SSH = ("127.0.0.1", __SSHPORT__)
+BRAND = "__BRAND__"
+
+def response():
+    reason = "Switching Protocols"
+    try:
+        with open(BRAND, "rb") as fh:
+            raw = fh.read(2048).strip()
+        if raw and len(raw) <= 700 and not any(c in raw for c in (b"\r", b"\n", b"\x00")):
+            reason = raw.decode("utf-8")
+    except Exception:
+        pass
+    return ("HTTP/1.1 101 %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" % reason).encode("utf-8")
+
+async def pipe(r, w):
+    try:
+        while True:
+            d = await r.read(65536)
+            if not d:
+                break
+            w.write(d)
+            await w.drain()
+    except Exception:
+        pass
+    finally:
+        try:
+            w.close()
+        except Exception:
+            pass
+
+async def handle(cr, cw):
+    try:
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            d = await asyncio.wait_for(cr.read(65536), 30)
+            if not d or len(buf) > 65536:
+                cw.close()
+                return
+            buf += d
+        rest = buf.split(b"\r\n\r\n", 1)[1]
+        sr, sw = await asyncio.open_connection(*SSH)
+        cw.write(response())
+        await cw.drain()
+        if rest:
+            sw.write(rest)
+            await sw.drain()
+        await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
+    except Exception:
+        try:
+            cw.close()
+        except Exception:
+            pass
+
+async def main():
+    srv = await asyncio.start_server(handle, *LISTEN)
+    async with srv:
+        await srv.serve_forever()
+
+asyncio.run(main())
+PYEOF
+    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/; s#__BRAND__#$BRAND_REASON#" "$new"
+    python3 -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$new" || { rm -f "$new"; return 1; }
+    [[ -f "$BRAND_BRIDGE" ]] && cp -a "$BRAND_BRIDGE" "$bak"
+    mv -f "$new" "$BRAND_BRIDGE"; chmod +x "$BRAND_BRIDGE"
+    cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
+[Unit]
+Description=EYAD TECH SSH WebSocket bridge
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/eyad-ws-ssh.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload && systemctl enable eyad-ws-ssh >/dev/null 2>&1 && systemctl restart eyad-ws-ssh
+    sleep 1
+    if ! systemctl is-active --quiet eyad-ws-ssh || [[ "$(ws_probe 127.0.0.1 "$PORT_SSHWS" plain x /)" != OK* ]]; then
+        if [[ -f "$bak" ]]; then            # an older bridge existed: put it back, SSH-WS keeps working
+            mv -f "$bak" "$BRAND_BRIDGE"; systemctl restart eyad-ws-ssh
+            return 1
+        fi
+    fi
+    rm -f "$bak"; mkdir -p "$APP_DIR"; touch "$APP_DIR/.ssh_ws"
+    return 0
+}
+
+brand_ensure_bridge() {   # upgrade only the bridge (one tiny service) the first time branding is used
+    grep -q "eyad-branding-v1" "$BRAND_BRIDGE" 2>/dev/null && return 0
+    setup_ssh_ws >>"$LOG_FILE" 2>&1
+    grep -q "eyad-branding-v1" "$BRAND_BRIDGE" 2>/dev/null
+}
+
+ws_reason_probe() {   # ws_reason_probe <host> <port> <tls|plain> <host-header>  -> line1: reason, line2: SSH-OK|SSH-NO
+    python3 - "$@" <<'PYEOF'
+import sys, socket, ssl
+host, port, mode, sni = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+try:
+    s = socket.create_connection((host, port), timeout=6)
+    if mode == "tls":
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s, server_hostname=sni)
+    s.settimeout(6)
+    s.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" % sni).encode())
+    data = b""
+    while b"\r\n\r\n" not in data:
+        d = s.recv(4096)
+        if not d:
+            break
+        data += d
+    head, _, rest = data.partition(b"\r\n\r\n")
+    status = head.split(b"\r\n")[0].decode("utf-8", "replace")
+    if not status.startswith("HTTP/1.1 101 "):
+        print("BADSTATUS " + status)
+        print("SSH-NO")
+        sys.exit(1)
+    print(status[len("HTTP/1.1 101 "):])
+    if not rest.startswith(b"SSH-"):
+        try:
+            rest += s.recv(256)
+        except Exception:
+            pass
+    print("SSH-OK" if rest.startswith(b"SSH-") else "SSH-NO")
+except Exception as e:
+    print("ERR " + str(e))
+    print("SSH-NO")
+    sys.exit(1)
+PYEOF
+}
+
+brand_verify() {   # brand_verify <expected reason> : the reply seen through Nginx (80) must match and SSH must answer
+    local out reason ssh host; host="$(get_host)"
+    out="$(ws_reason_probe 127.0.0.1 80 plain "$host")"
+    reason="$(sed -n 1p <<<"$out")"; ssh="$(sed -n 2p <<<"$out")"
+    BRAND_V80="$reason"
+    [[ "$reason" == "$1" && "$ssh" == "SSH-OK" ]]
+}
+
+# ---------------------------------------------------------------- CHANNEL BRANDING
+brand_defaults_into() {   # <file>
+    kv_set "$1" title "POWERED BY CHANNEL :" && kv_set "$1" link "$(channel_link)" \
+        && kv_set "$1" title_color "RED" && kv_set "$1" link_color "GREEN" && kv_set "$1" enabled "0"
+}
+brand_draft_init() {
+    mkdir -p "$BRAND_DIR"
+    [[ -f "$BRAND_DRAFT" ]] && return 0
+    if [[ -s "$BRAND_SET" ]]; then cp "$BRAND_SET" "$BRAND_DRAFT"; else brand_defaults_into "$BRAND_DRAFT"; fi
+}
+brand_valid_link() { [[ "$1" =~ ^(https?://[^[:space:]]+|t\.me/[^[:space:]]+)$ ]]; }
+
+brand_reason_from() {   # <settings file> -> the reason phrase (HTML, one line, escaped)
+    local t l th lh
+    t="$(html_esc "$(clean_line "$(kv_get "$1" title)")")"
+    l="$(html_esc "$(clean_line "$(kv_get "$1" link)")")"
+    th="$(color_html "$(kv_get "$1" title_color DEFAULT)")"; lh="$(color_html "$(kv_get "$1" link_color DEFAULT)")"
+    if [[ -n "$th" ]]; then t="<b><font color=\"$th\">${t}</font></b>"; else t="<b>${t}</b>"; fi
+    [[ -n "$lh" ]] && l="<font color=\"$lh\">${l}</font>"
+    printf 'Switching Protocols<br><br>%s<br>%s' "$t" "$l"
+}
+
+brand_preview_frame() {   # <settings file>
+    local f="$1"
+    ui_top
+    ui_row "${W}PREVIEW${N}   title: ${W}$(kv_get "$f" title_color DEFAULT)${N}   link: ${W}$(kv_get "$f" link_color DEFAULT)${N}"
+    ui_sep
+    printf "  ${Y}│${N} \033[1;%sm%s\033[0m\n" "$(color_ansi "$(kv_get "$f" title_color DEFAULT)")" "$(kv_get "$f" title)"
+    printf "  ${Y}│${N} \033[%sm%s\033[0m\n" "$(color_ansi "$(kv_get "$f" link_color DEFAULT)")" "$(kv_get "$f" link)"
+    ui_bot
+}
+
+brand_apply() {   # make the SAVED settings live (or remove them if disabled). 0 ok | 1 error | 2 server check failed (auto-OFF)
+    local r
+    mkdir -p "$BRAND_DIR"
+    if [[ ! -s "$BRAND_SET" || "$(kv_get "$BRAND_SET" enabled 0)" != "1" ]]; then rm -f "$BRAND_REASON"; return 0; fi
+    r="$(brand_reason_from "$BRAND_SET")"
+    if [[ "$(printf '%s' "$r" | wc -c)" -gt 700 ]]; then err "The message is too long (max 700 bytes after formatting)."; return 1; fi
+    brand_ensure_bridge || { err "The SSH-WebSocket bridge could not be updated safely (the old one is untouched)."; return 1; }
+    printf '%s' "$r" > "$BRAND_REASON.new" && mv -f "$BRAND_REASON.new" "$BRAND_REASON" && chmod 644 "$BRAND_REASON"
+    if ! brand_verify "$r"; then
+        rm -f "$BRAND_REASON"; kv_set "$BRAND_SET" enabled 0 >/dev/null
+        return 2
+    fi
+    BRAND_V443=""
+    if tls_up; then
+        local out; out="$(ws_reason_probe 127.0.0.1 443 tls "$(get_host)")"
+        if [[ "$(sed -n 1p <<<"$out")" == "$r" && "$(sed -n 2p <<<"$out")" == "SSH-OK" ]]; then BRAND_V443="ok"; else BRAND_V443="fail"; fi
+    fi
+    return 0
+}
+
+brand_edit_field() {   # <key> <label>   (readline, prefilled with the current value)
+    local cur new
+    cur="$(kv_get "$BRAND_DRAFT" "$1")"
+    read -e -i "$cur" -rp "  › $2 : " new
+    new="$(clean_line "$new")"
+    if [[ -z "${new// /}" ]]; then warn "$2 cannot be empty - unchanged."; return 1; fi
+    if (( ${#new} > 150 )); then err "Too long (max 150 characters)."; return 1; fi
+    if [[ "$1" == "link" ]] && ! brand_valid_link "$new"; then err "The link must start with https:// , http:// or t.me/"; return 1; fi
+    if kv_set "$BRAND_DRAFT" "$1" "$new"; then ok "$2 updated (not saved yet)."; else err "Could not update the draft."; return 1; fi
+}
+
+brand_edit() {
+    brand_draft_init
+    ui_page "CHANNEL BRANDING  ›  EDIT CHANNEL MESSAGE"
+    brand_edit_field title "Title"
+    brand_edit_field link "Link"
+}
+
+brand_colors() {
+    local c
+    brand_draft_init
+    ui_page "CHANNEL BRANDING  ›  CHANGE COLORS"
+    ui_opts "1:Title color" "2:Link color" "0:Back"
+    ui_select c
+    case "$c" in
+        1|2) ui_page "CHANNEL BRANDING  ›  PICK A COLOR"
+             if color_list_pick; then
+                 if [[ "$c" == 1 ]]; then kv_set "$BRAND_DRAFT" title_color "$PICKED_COLOR"; else kv_set "$BRAND_DRAFT" link_color "$PICKED_COLOR"; fi
+                 ok "Color set to $PICKED_COLOR (not saved yet)."; echo; brand_preview_frame "$BRAND_DRAFT"
+             else warn "Invalid number - color unchanged."; fi
+             pause ;;
+    esac
+}
+
+brand_change_title() {
+    brand_draft_init
+    ui_page "CHANNEL BRANDING  ›  CHANGE TITLE"
+    brand_edit_field title "Title"
+    echo; brand_preview_frame "$BRAND_DRAFT"; pause
+}
+
+brand_change_link() {
+    local nm
+    brand_draft_init
+    ui_page "CHANNEL BRANDING  ›  CHANGE LINK"
+    if brand_edit_field link "Link"; then
+        if confirm "Also make this the official channel default (used by new messages)?"; then
+            read -e -i "$(channel_name)" -rp "  › Channel name : " nm; nm="$(clean_line "$nm")"
+            [[ -n "${nm// /}" ]] || nm="$(channel_name)"
+            if kv_set "$CHANNEL_CONF" name "$nm" && kv_set "$CHANNEL_CONF" link "$(kv_get "$BRAND_DRAFT" link)"; then ok "Official channel default saved."; else err "Could not save the default."; fi
+        fi
+    fi
+    echo; brand_preview_frame "$BRAND_DRAFT"; pause
+}
+
+brand_save() {
+    local t l k rc
+    if [[ ! -f "$BRAND_DRAFT" ]]; then info "No unsaved changes. Use CREATE / EDIT / CHANGE first."; return 1; fi
+    t="$(kv_get "$BRAND_DRAFT" title)"; l="$(kv_get "$BRAND_DRAFT" link)"
+    [[ -n "$t" ]] || { err "The title is empty."; return 1; }
+    brand_valid_link "$l" || { err "Invalid link."; return 1; }
+    [[ -f "$BRAND_SET" ]] && cp -f "$BRAND_SET" "$BRAND_SET.prev"
+    for k in title link title_color link_color enabled; do
+        local dflt; case "$k" in title_color) dflt="RED" ;; link_color) dflt="GREEN" ;; enabled) dflt="0" ;; *) dflt="" ;; esac
+        if ! kv_set "$BRAND_SET" "$k" "$(kv_get "$BRAND_DRAFT" "$k" "$(kv_get "$BRAND_SET" "$k" "$dflt")")"; then
+            err "Could not write the settings file."
+            [[ -f "$BRAND_SET.prev" ]] && cp -f "$BRAND_SET.prev" "$BRAND_SET"
+            return 1
+        fi
+    done
+    if [[ "$(kv_get "$BRAND_SET" title)" != "$t" || "$(kv_get "$BRAND_SET" link)" != "$l" ]]; then
+        err "Verification of the saved settings failed."; return 1
+    fi
+    rm -f "$BRAND_DRAFT"
+    brand_apply; rc=$?
+    case "$rc" in
+        0) if [[ "$(kv_get "$BRAND_SET" enabled 0)" == "1" ]]; then
+               ok "Settings saved and ENABLED - verified on the server (port 80: 101 reply + SSH banner)."
+               [[ "$BRAND_V443" == "fail" ]] && warn "Port 443 did not return the same reply (HAProxy path) - check SERVER TOOLS → self-test."
+           else
+               ok "Settings saved. Branding is OFF - use ENABLE / DISABLE to turn it on."
+           fi ;;
+        2) warn "Saved, but the server check FAILED, so branding was turned OFF automatically."
+           info "Your SSH / SSL / V2ray connections were NOT touched. Server replied: ${BRAND_V80:-nothing}" ;;
+        *) err "Saved, but it could not be applied. Branding stays OFF." ;;
+    esac
+    return 0
+}
+
+brand_review() {
+    local c
+    while true; do
+        ui_page "CHANNEL BRANDING  ›  REVIEW"
+        brand_preview_frame "$BRAND_DRAFT"; echo
+        warn "NOT SAVED yet - choose 1 (SAVE SETTINGS) to keep it."
+        ui_opts "1:SAVE SETTINGS" "2:EDIT MESSAGE" "3:CHANGE COLORS" "4:CANCEL"
+        ui_select c
+        case "$c" in
+            1) brand_save; pause; return ;;
+            2) brand_edit ;;
+            3) brand_colors ;;
+            4) if confirm "Discard the unsaved changes?"; then rm -f "$BRAND_DRAFT"; info "Cancelled."; pause; return; fi ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+brand_create() {
+    mkdir -p "$BRAND_DIR"
+    ui_page "CHANNEL BRANDING  ›  CREATE CHANNEL MESSAGE"
+    info "Default message from the official channel settings:"
+    rm -f "$BRAND_DRAFT"
+    brand_defaults_into "$BRAND_DRAFT" || { err "Could not create the draft."; pause; return; }
+    [[ -s "$BRAND_SET" ]] && kv_set "$BRAND_DRAFT" enabled "$(kv_get "$BRAND_SET" enabled 0)" >/dev/null
+    echo; brand_preview_frame "$BRAND_DRAFT"; pause
+    brand_review
+}
+
+brand_toggle() {
+    ui_page "CHANNEL BRANDING  ›  ENABLE / DISABLE"
+    [[ -s "$BRAND_SET" ]] || { warn "Nothing saved yet - create the message and SAVE it first."; pause; return; }
+    if [[ "$(kv_get "$BRAND_SET" enabled 0)" == "1" ]]; then
+        kv_set "$BRAND_SET" enabled 0 >/dev/null; brand_apply; ok "Branding DISABLED (settings kept; the bridge replies with the standard 101 line)."
+    else
+        info "Enabling changes only the TEXT of the '101' line of the SSH-WebSocket reply."
+        info "It is verified through Nginx and switched OFF automatically if the check fails."
+        if confirm "Enable CHANNEL BRANDING now?"; then
+            kv_set "$BRAND_SET" enabled 1 >/dev/null
+            brand_apply; local rc=$?
+            case "$rc" in
+                0) ok "Branding ENABLED and verified on the server (port 80)." ;;
+                2) warn "The server check FAILED - branding was turned OFF again. Protocols are untouched (reply: ${BRAND_V80:-nothing})." ;;
+                *) err "Could not enable branding (it stays OFF)." ;;
+            esac
+        fi
+    fi
+    pause
+}
+
+brand_delete() {
+    ui_page "CHANNEL BRANDING  ›  DELETE MESSAGE"
+    if [[ ! -e "$BRAND_SET" && ! -e "$BRAND_DRAFT" ]]; then warn "Nothing to delete."; pause; return; fi
+    confirm "Delete the saved channel message and any draft?" || { info "Cancelled."; pause; return; }
+    rm -f "$BRAND_SET" "$BRAND_SET.prev" "$BRAND_DRAFT" "$BRAND_REASON"
+    ok "Channel message deleted (the bridge replies with the standard 101 line)."
+    pause
+}
+
+brand_preview() {
+    ui_page "CHANNEL BRANDING  ›  PREVIEW"
+    if [[ -s "$BRAND_SET" ]]; then
+        info "SAVED settings (state: $([[ "$(kv_get "$BRAND_SET" enabled 0)" == 1 ]] && echo ENABLED || echo DISABLED))"
+        brand_preview_frame "$BRAND_SET"
+    else warn "Nothing saved yet."; fi
+    if [[ -f "$BRAND_DRAFT" ]]; then echo; info "UNSAVED draft:"; brand_preview_frame "$BRAND_DRAFT"; fi
+    if [[ -s "$BRAND_SET" ]]; then
+        echo; info "Exact status line the server sends:"
+        ui_top; ui_rowr "HTTP/1.1 101 $(brand_reason_from "$BRAND_SET")"; ui_bot
+    fi
+    echo
+    if [[ -f "$BRAND_REASON" ]]; then
+        if brand_verify "$(cat "$BRAND_REASON")"; then ok "Server check: delivered on port 80 and SSH still answers."
+        else err "Server check FAILED - run:  menu --branding off"; fi
+    fi
+    warn "Display inside the HTTP Custom LOG is confirmed only when YOU connect and see it there."
+    pause
+}
+
+brand_menu() {
+    local c
+    mkdir -p "$BRAND_DIR"
+    while true; do
+        ui_page "CHANNEL BRANDING"
+        ui_top
+        ui_row "${Y}Saved  ${N}: $([[ -s "$BRAND_SET" ]] && echo "${G}yes${N}" || echo "${Y}no${N}")"
+        ui_row "${Y}State  ${N}: $([[ "$(kv_get "$BRAND_SET" enabled 0)" == 1 && -f "$BRAND_REASON" ]] && echo "${G}ENABLED${N}" || echo "${Y}disabled${N}")"
+        ui_row "${Y}Draft  ${N}: $([[ -f "$BRAND_DRAFT" ]] && echo "${Y}unsaved changes${N}" || echo none)"
+        ui_bot; echo
+        ui_opts "1:CREATE CHANNEL MESSAGE" "2:EDIT CHANNEL MESSAGE" "3:CHANGE TITLE" "4:CHANGE LINK" "5:CHANGE COLORS" "6:PREVIEW MESSAGE" "7:SAVE SETTINGS" "8:ENABLE / DISABLE" "9:DELETE MESSAGE" "10:BACK"
+        ui_select c
+        case "$c" in
+            1) brand_create ;;
+            2) brand_edit && brand_review ;;
+            3) brand_change_title ;;
+            4) brand_change_link ;;
+            5) brand_colors ;;
+            6) brand_preview ;;
+            7) ui_page "CHANNEL BRANDING  ›  SAVE SETTINGS"; brand_save; pause ;;
+            8) brand_toggle ;;
+            9) brand_delete ;;
+            10|0) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+selftest_brand() {
+    [[ -f "$BRAND_REASON" ]] || return 0
+    if brand_verify "$(cat "$BRAND_REASON")"; then echo -e "  ${G}[OK]${N}   channel branding delivered on port 80 (101 reply + SSH banner)"
+    else echo -e "  ${R}[FAIL]${N} channel branding NOT delivered - run:  menu --branding off"; bad=$((bad+1)); fi
+}
+
+# ---------------------------------------------------------------- SERVER MESSAGE : independent text / link colors
+msg_saved_link_color() { local c; c="$(cat "$MSG_DIR/link_color" 2>/dev/null)"; echo "${c:-DEFAULT}"; }
+msg_draft_link_color() { local c; c="$(cat "$MSG_DIR/draft_link_color" 2>/dev/null)"; echo "${c:-DEFAULT}"; }
+msg_is_link()          { [[ "$1" == *"://"* || "$1" == t.me/* || "$1" == *" t.me/"* ]]; }
+msg_default_text()     { printf 'WELCOME TO %s\n\nTelegram:\n%s\n\nEnjoy Your Connection!\n' "$(channel_name)" "$(channel_link)"; }
+
+msg_paint() {   # msg_paint <text-color> <link-color> <file>
+    local line code
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if msg_is_link "$line"; then code="$(color_ansi "$2")"; else code="$(color_ansi "$1")"; fi
+        printf "  ${Y}│${N} \033[%sm%s\033[0m\n" "$code" "$line"
+    done < "$3"
+}
+
+msg_render() {  # saved raw text + colors -> the file sshd sends (HTML <font> only for colored lines)
+    local th lh h line out="" raw="$MSG_DIR/ssh_raw.txt"
+    th="$(color_html "$(msg_saved_color)")"; lh="$(color_html "$(msg_saved_link_color)")"
+    if [[ -z "$th" && -z "$lh" ]]; then cp "$raw" "$MSG_DIR/ssh_default.txt"
+    else
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if msg_is_link "$line"; then h="$lh"; else h="$th"; fi
+            if [[ -n "$h" ]]; then out+="<font color=\"${h}\">${line}</font><br>"$'\n'; else out+="${line}<br>"$'\n'; fi
+        done < "$raw"
+        printf '%s' "$out" > "$MSG_DIR/ssh_default.txt"
+    fi
+    chmod 644 "$MSG_DIR/ssh_default.txt"
+}
+
+msg_draft_init() {
+    mkdir -p "$MSG_DIR"
+    [[ -f "$MSG_DIR/draft.txt" ]] && return 0
+    if [[ -s "$MSG_DIR/ssh_raw.txt" ]]; then
+        cp "$MSG_DIR/ssh_raw.txt" "$MSG_DIR/draft.txt"; msg_saved_color > "$MSG_DIR/draft_color"; msg_saved_link_color > "$MSG_DIR/draft_link_color"
+    else
+        : > "$MSG_DIR/draft.txt"; echo DEFAULT > "$MSG_DIR/draft_color"; echo GREEN > "$MSG_DIR/draft_link_color"
+    fi
+}
+
+msg_draft_preview() {
+    local tc lc; tc="$(msg_draft_color)"; lc="$(msg_draft_link_color)"
+    ui_top; ui_row "${W}PREVIEW${N}   text: ${W}${tc}${N}   link: ${W}${lc}${N}"; ui_sep
+    if [[ -s "$MSG_DIR/draft.txt" ]]; then msg_paint "$tc" "$lc" "$MSG_DIR/draft.txt"; else ui_row "${Y}(empty)${N}"; fi
+    ui_bot
+}
+
+msg_save() {
+    if [[ ! -s "$MSG_DIR/draft.txt" ]]; then
+        if [[ -f "$MSG_DIR/draft.txt" ]]; then err "The message is empty - nothing to save."; else info "No unsaved changes. Use CREATE NEW MESSAGE first."; fi
+        return 1
+    fi
+    cp "$MSG_DIR/draft.txt" "$MSG_DIR/ssh_raw.txt" && cmp -s "$MSG_DIR/draft.txt" "$MSG_DIR/ssh_raw.txt" || { err "Could not write the message to disk."; return 1; }
+    msg_draft_color > "$MSG_DIR/color"; msg_draft_link_color > "$MSG_DIR/link_color"
+    msg_render
+    [[ -s "$MSG_DIR/ssh_default.txt" ]] || { err "Could not build the message file."; return 1; }
+    if [[ ! -f "$MSG_DIR/state_init" ]]; then
+        touch "$MSG_DIR/state_init"
+        if confirm "Enable it now? (adds a 'Banner' line to the SSH config, checked with sshd -t)"; then touch "$MSG_DIR/global_on"; fi
+    fi
+    rm -f "$MSG_DIR/draft.txt" "$MSG_DIR/draft_color" "$MSG_DIR/draft_link_color"
+    if msg_apply_banner; then
+        ok "Message saved  (text: $(msg_saved_color), link: $(msg_saved_link_color), state: $([[ -f "$MSG_DIR/global_on" ]] && echo ENABLED || echo DISABLED))"
+    else
+        err "Saved to disk but the SSH server rejected the configuration (it was removed - SSH is unchanged)."; return 1
+    fi
+}
+
+msg_colors_pick() {
+    local c
+    ui_page "SERVER MESSAGE  ›  CHANGE COLORS"
+    ui_opts "1:Text / title color" "2:Link color" "0:Back"
+    ui_select c
+    case "$c" in
+        1|2) ui_page "SERVER MESSAGE  ›  PICK A COLOR"
+             if color_list_pick; then
+                 msg_draft_init
+                 if [[ "$c" == 1 ]]; then echo "$PICKED_COLOR" > "$MSG_DIR/draft_color"; else echo "$PICKED_COLOR" > "$MSG_DIR/draft_link_color"; fi
+                 ok "Color set to $PICKED_COLOR (not saved yet)."
+             else warn "Invalid number - color unchanged."; fi ;;
+        *) return ;;
+    esac
+}
+
+msg_create_new() {
+    local c
+    mkdir -p "$MSG_DIR"
+    ui_page "SERVER MESSAGE  ›  CREATE NEW MESSAGE"
+    ui_opts "1:Write / paste my own message" "2:Use the default message" "0:Back"
+    ui_select c
+    case "$c" in
+        1) info "Type or paste your message (Arabic, English, links, symbols, emoji)."
+           read_multiline ;;
+        2) REPLY_TEXT="$(msg_default_text)"$'\n' ;;
+        *) return ;;
+    esac
+    if [[ -z "${REPLY_TEXT//[[:space:]]/}" ]]; then warn "Empty message - nothing created."; pause; return; fi
+    printf '%s' "$REPLY_TEXT" > "$MSG_DIR/draft.txt"
+    msg_saved_color > "$MSG_DIR/draft_color"
+    if [[ -s "$MSG_DIR/ssh_raw.txt" ]]; then msg_saved_link_color > "$MSG_DIR/draft_link_color"; else echo GREEN > "$MSG_DIR/draft_link_color"; fi
+    msg_review
+}
+
+msg_preview() {
+    ui_page "SERVER MESSAGE  ›  PREVIEW"
+    info "SAVED message (state: $([[ -f "$MSG_DIR/global_on" ]] && echo ENABLED || echo DISABLED))"
+    if [[ -s "$MSG_DIR/ssh_raw.txt" ]]; then
+        ui_top; ui_row "${W}text: $(msg_saved_color)   link: $(msg_saved_link_color)${N}"; ui_sep
+        msg_paint "$(msg_saved_color)" "$(msg_saved_link_color)" "$MSG_DIR/ssh_raw.txt"; ui_bot
+    else warn "No saved message yet."; fi
+    if [[ -s "$MSG_DIR/draft.txt" ]]; then echo; info "UNSAVED draft:"; msg_draft_preview; fi
+    if [[ -s "$MSG_DIR/ssh_default.txt" ]]; then
+        echo; info "Exact text sent by sshd (HTML tags are rendered by HTTP Custom):"
+        ui_top; sed 's/^/  │ /' "$MSG_DIR/ssh_default.txt"; ui_bot
+    fi
+    echo
+    if [[ -s "$MSG_DIR/ssh_raw.txt" ]] && confirm "Test now against the local SSH server?"; then msg_test; return; fi
+    pause
+}
+
+msg_delete() {
+    ui_page "SERVER MESSAGE  ›  DELETE MESSAGE"
+    if [[ ! -s "$MSG_DIR/ssh_raw.txt" && ! -s "$MSG_DIR/draft.txt" ]]; then warn "Nothing to delete."; pause; return; fi
+    confirm "Delete the saved message and any draft?" || { info "Cancelled."; pause; return; }
+    rm -f "$MSG_DIR/ssh_raw.txt" "$MSG_DIR/color" "$MSG_DIR/link_color" "$MSG_DIR/ssh_default.txt" "$MSG_DIR/global_on" \
+          "$MSG_DIR/draft.txt" "$MSG_DIR/draft_color" "$MSG_DIR/draft_link_color"
+    msg_apply_banner && ok "Message deleted."
+    pause
+}
+
+msg_menu() {
+    local c
+    mkdir -p "$MSG_DIR"
+    while true; do
+        ui_page "SERVER MESSAGE"
+        ui_top
+        ui_row "${Y}Saved  ${N}: $([[ -s "$MSG_DIR/ssh_raw.txt" ]] && echo "${G}yes${N} (text $(msg_saved_color), link $(msg_saved_link_color))" || echo "${Y}no${N}")"
+        ui_row "${Y}State  ${N}: $([[ -f "$MSG_DIR/global_on" && -s "$MSG_DIR/ssh_raw.txt" ]] && echo "${G}ENABLED${N}" || echo "${Y}disabled${N}")"
+        ui_row "${Y}Draft  ${N}: $([[ -s "$MSG_DIR/draft.txt" ]] && echo "${Y}unsaved changes${N}" || echo "none")"
+        ui_bot; echo
+        ui_opts "1:CREATE NEW MESSAGE" "2:EDIT MESSAGE" "3:CHANGE COLORS" "4:PREVIEW MESSAGE" "5:SAVE MESSAGE" "6:DELETE MESSAGE" "7:ENABLE / DISABLE" "8:BACK"
+        ui_select c
+        case "$c" in
+            1) msg_create_new ;;
+            2) msg_edit_entry ;;
+            3) msg_colors_entry ;;
+            4) msg_preview ;;
+            5) msg_save; pause ;;
+            6) msg_delete ;;
+            7) msg_toggle ;;
+            8|0) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------- EYAD TECH menu (CHANNEL BRANDING lives here, option 6 only)
+eyad_menu() {
+    local c
+    while true; do
+        ui_page "EYAD TECH  ${SCRIPT_VERSION}"
+        ui_opts "1:SSH" "2:VMESS" "3:VLESS" "4:TROJAN" "5:SHADOWSOCKS" "6:DOMAIN & SSL" "7:SYSTEM MONITOR" "8:SECURITY" "9:BACKUP & RESTORE" "10:FIREWALL" "11:LOGS" "12:SERVER TOOLS" "13:SERVER MESSAGE" "14:CHANNEL BRANDING" "15:BACK TO MAIN MENU"
+        info "0 also returns to the main menu."
+        ui_select c
+        case "$c" in
+            1) ssh_menu ;;
+            2) xray_menu vmess  "VMess" ;;
+            3) xray_menu vless  "VLESS" ;;
+            4) xray_menu trojan "Trojan" ;;
+            5) xray_menu ss     "Shadowsocks" ;;
+            6) domain_menu ;;
+            7) monitor_menu ;;
+            8) security_menu ;;
+            9) backup_menu ;;
+            10) firewall_menu ;;
+            11) logs_menu ;;
+            12) tools_menu ;;
+            13) msg_menu ;;
+            14) brand_menu ;;
+            15|0) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
 }
 
 main "$@"
