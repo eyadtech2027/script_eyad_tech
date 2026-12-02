@@ -1,19 +1,31 @@
 #!/bin/bash
 # ============================================================================
-#  EYAD TECH - VPN Manager (SSH / VLESS / VMess / Trojan / Shadowsocks)
+#  EYAD TECH - VPN Manager (SSH / VLESS / VMess / Trojan / Shadowsocks / UDP Custom / SlowDNS)
 #  Supported: Ubuntu 20.04 / 22.04 (Debian 10+ also works)
 #  Usage    : bash <(curl -sL https://raw.githubusercontent.com/USER/REPO/main/install.sh)
 #  After install, type:  menu
 # ============================================================================
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
-SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r2"   # bump to force the auto-update on existing servers
+SCRIPT_VERSION="v3.0"
+SCRIPT_BUILD="${SCRIPT_VERSION}-r1"   # bump to force the auto-update on existing servers
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
-R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
-M='\033[1;35m'; C='\033[1;36m'; W='\033[1;37m'; N='\033[0m'
+# 256-colour premium palette when the terminal supports it, classic 16 colours otherwise.
+_ncol="$(tput colors 2>/dev/null)"; [[ "$_ncol" =~ ^[0-9]+$ ]] || _ncol=8
+if (( _ncol >= 256 )); then
+    HC=1
+    R='\033[1;38;5;203m'; G='\033[1;38;5;84m';  Y='\033[38;5;221m'; B='\033[1;38;5;75m'
+    M='\033[1;38;5;177m'; C='\033[1;38;5;87m';  W='\033[1;97m';     N='\033[0m'
+    D='\033[38;5;245m'
+else
+    HC=0
+    R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
+    M='\033[1;35m'; C='\033[1;36m'; W='\033[1;37m'; N='\033[0m'
+    D='\033[0;37m'
+fi
+unset _ncol
 
 # ---------------------------- Paths / Constants -----------------------------
 APP_DIR="/etc/eyadtech"
@@ -54,7 +66,7 @@ check_os() {
 
 run_step() {
     local msg="$1"; shift
-    printf "${C}[*]${N} %-45s" "$msg ..."
+    printf "  ${C}◆${N} %-44s" "$msg ..."
     if "$@" >>"$LOG_FILE" 2>&1; then
         echo -e "${G}DONE${N}"
     else
@@ -318,9 +330,8 @@ EOF
 
 upgrade_ssh_ws() {
     clear
-    echo -e "${Y}  ──────────────────────────────────────────────${N}"
-    echo -e "${G}        .:::::.  EYAD TECH UPDATE  .:::::.${N}"
-    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    ui_banner
+    echo -e "  ${W}UPDATE${N}\n"
     : >> "$LOG_FILE"
     run_step "Installing SSH WebSocket bridge" setup_ssh_ws  || { sleep 3; return 1; }
     run_step "Opening ports (UFW)"             setup_firewall || true
@@ -382,9 +393,8 @@ ask_install_domain() {
 
 full_install() {
     clear
-    echo -e "${Y}  ──────────────────────────────────────────────${N}"
-    echo -e "${G}        .:::::.  EYAD TECH INSTALLER  .:::::.${N}"
-    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    ui_banner
+    echo -e "  ${W}INSTALLER${N}\n"
     : > "$LOG_FILE"
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
     ask_install_domain
@@ -405,6 +415,7 @@ full_install() {
     touch "$FLAG_FILE"; echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
     echo
     ok "Installation finished. Type ${W}menu${N} any time to open the panel."
+    info "Optional protocols: main menu → 7 (UDP Custom) and 8 (SlowDNS)."
     sleep 2
 }
 
@@ -417,37 +428,55 @@ count_xray() {
     jq -r --arg t "$1" '[.inbounds[] | select(.tag==$t) | .settings.clients | length] | add // 0' "$XRAY_CONF" 2>/dev/null || echo 0
 }
 
-_row() { printf "  ${Y}│${N} ${R}%-11s${N}: ${G}%s${N}\n" "$1" "$2"; }
+_row() { printf "  ${Y}│${N} ${D}%-9s${N} ${Y}›${N} ${W}%s${N}\n" "$1" "$2"; }
+
+mem_bar() {   # mem_bar <used_mb> <total_mb>
+    local used="${1:-0}" total="${2:-1}" w=14 pct f i bar="" col="$G"
+    [[ "$used" =~ ^[0-9]+$ ]] || used=0
+    [[ "$total" =~ ^[0-9]+$ ]] && (( total > 0 )) || total=1
+    pct=$(( used * 100 / total )); (( pct > 100 )) && pct=100
+    f=$(( pct * w / 100 ))
+    for (( i = 0; i < w; i++ )); do if (( i < f )); then bar+="█"; else bar+="░"; fi; done
+    (( pct >= 70 )) && col="$Y"
+    (( pct >= 90 )) && col="$R"
+    printf '%b%s%b %s%%' "$col" "$bar" "$N" "$pct"
+}
+
+svc_chip() {   # svc_chip <label> <optional 0|1> <unit> [unit...]   green = running
+    local label="$1" opt="$2" u; shift 2
+    for u in "$@"; do
+        if systemctl is-active --quiet "$u" 2>/dev/null; then printf '%b●%b %s' "$G" "$N" "$label"; return; fi
+    done
+    if [[ "$opt" == 1 ]]; then printf '%b○ %s%b' "$D" "$label" "$N"; else printf '%b●%b %s' "$R" "$N" "$label"; fi
+}
 
 draw_header() {
     clear
-    local os exp ram up dom
+    local os exp ru rt up dom
     load_server_info
     os="$(lsb_release -ds 2>/dev/null)"; [[ -z "$os" ]] && os="$(. /etc/os-release; echo "$PRETTY_NAME")"
     os="${os//\"/}"
     exp="$(chage -l root 2>/dev/null | awk -F': ' '/Account expires/{print $2}')"; [[ -z "$exp" ]] && exp="Unknown"
-    ram="$(free -m | awk '/^Mem:/{printf "%s MB/%s MB", $3, $2}')"
+    read -r rt ru < <(free -m | awk '/^Mem:/{print $2, $3}')
     up="$(uptime -p | sed 's/^up //')"
     dom="$(get_domain)"; [[ -z "$dom" ]] && dom="Not Set"
 
-    echo -e "${Y}  ──────────────────────────────────────────────${N}"
-    echo -e "${G}            .:::::.  EYAD TECH  .:::::.${N}"
-    echo -e "${Y}  ──────────────────────────────────────────────${N}"
-    echo
-    echo -e "  ${Y}┌──────────────────────────────────────────${N}"
-    _row "SYS OS"     "$os"
-    _row "Expiration" "$exp"
-    _row "RAM"        "$ram"
-    _row "UP"         "$up"
-    _row "ISP"        "$SERVER_ISP"
-    _row "CITY"       "$SERVER_CITY"
-    _row "IP"         "$SERVER_IP"
-    _row "DOMAIN"     "$dom"
-    _row "OWNER"      "$OWNER_NAME"
-    echo -e "  ${Y}└──────────────────────────────────────────${N}"
-    echo
-    printf "        ${G}SSH: %s   VMESS: %s${N}\n" "$(count_ssh)" "$(count_xray vmess-ws)"
-    printf "      ${G}VLESS: %s  TROJAN: %s  SHADWSK: %s${N}\n" "$(count_xray vless-ws)" "$(count_xray trojan-ws)" "$(count_xray ss-ws)"
+    ui_banner
+    ui_top
+    _row "SYSTEM"  "$os"
+    _row "UPTIME"  "$up"
+    ui_row "${D}MEMORY   ${N} ${Y}›${N} $(mem_bar "$ru" "$rt") ${D}${ru}/${rt} MB${N}"
+    _row "SERVER"  "$SERVER_IP"
+    _row "DOMAIN"  "$dom"
+    _row "NETWORK" "$SERVER_ISP · $SERVER_CITY"
+    _row "EXPIRES" "$exp"
+    _row "OWNER"   "$OWNER_NAME"
+    ui_sep
+    ui_row "$(svc_chip SSH 0 ssh sshd)   $(svc_chip WS 0 eyad-ws-ssh)   $(svc_chip NGINX 0 nginx)   $(svc_chip XRAY 0 xray)"
+    ui_row "$(svc_chip HAPROXY 1 haproxy)   $(svc_chip UDP 1 udp-custom udp_custom udpcustom)   $(svc_chip SLOWDNS 1 eyad-slowdns)"
+    ui_sep
+    ui_row "${D}ACCOUNTS${N}  ${W}SSH${N} ${G}$(count_ssh)${N}  ${W}VMESS${N} ${G}$(count_xray vmess-ws)${N}  ${W}VLESS${N} ${G}$(count_xray vless-ws)${N}  ${W}TROJAN${N} ${G}$(count_xray trojan-ws)${N}  ${W}SS${N} ${G}$(count_xray ss-ws)${N}"
+    ui_bot
     echo
 }
 
@@ -669,19 +698,8 @@ main_menu() {
     local c
     while true; do
         draw_header
-        echo -e "  ${Y}┌──────────────────────────────────────────${N}"
-        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
-" "1.SSH MANAGER"   "4.TROJAN MANAGER"
-        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
-" "2.VMESS MANAGER" "5.SHDWSK MANAGER"
-        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
-" "3.VLESS MANAGER" "6.SETTINGS"
-        printf "  ${Y}│${N} ${R}%-20s${N}
-" "0.EXIT"
-        echo -e "  ${Y}└──────────────────────────────────────────${N}"
-        echo -e "     ${M}━━━━${C}━━━━${W}━━━━${B}━━━━${R}━━━━${Y}━━━━${G}━━━${N}"
-        echo
-        read -rp "$(echo -e "  ${G}Select From Options [ 0 - 6 ] : ${N}")" c
+        ui_opts "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks" "6:Settings" "7:UDP Custom" "8:SlowDNS" "0:Exit"
+        ui_select c
         case "$c" in
             1) ssh_menu ;;
             2) xray_menu vmess  "VMess" ;;
@@ -689,6 +707,8 @@ main_menu() {
             4) xray_menu trojan "Trojan" ;;
             5) xray_menu ss     "Shadowsocks" ;;
             6) eyad_menu ;;
+            7) udpc_menu ;;
+            8) sdns_menu ;;
             0) clear; exit 0 ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -2018,9 +2038,9 @@ msg_user_remove() {   # called when an SSH user is deleted
 }
 
 msg_frame() {   # preview of a message file
-    echo -e "  ${Y}┌──────────── Server Message ────────────${N}"
+    echo -e "  ${Y}╭──────────── Server Message ────────────${N}"
     sed 's/^/  │ /' "$1"
-    echo -e "  ${Y}└────────────────────────────────────────${N}"
+    echo -e "  ${Y}╰────────────────────────────────────────${N}"
 }
 
 
@@ -2060,8 +2080,8 @@ msg_test() {
     out="$(ssh -o PreferredAuthentications=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                -o ConnectTimeout=6 -p "$sp" "${u}@127.0.0.1" true 2>&1 | grep -v -E '^Warning: Permanently|Permission denied|^$' )"
     if [[ -n "$out" ]]; then
-        echo -e "  ${Y}┌──────────── received banner ───────────${N}"; sed 's/^/  │ /' <<<"$out"
-        echo -e "  ${Y}└────────────────────────────────────────${N}"; ok "The server sends this message."
+        echo -e "  ${Y}╭──────────── received banner ───────────${N}"; sed 's/^/  │ /' <<<"$out"
+        echo -e "  ${Y}╰────────────────────────────────────────${N}"; ok "The server sends this message."
     else
         warn "No banner received. Is the global message enabled?"
     fi
@@ -2112,10 +2132,10 @@ setup_v2_components() {
 #    ok / err / warn / info              SUCCESS green, ERROR red, WARNING yellow, INFO blue
 #    confirm "Question?" / pause
 # ============================================================================
-ok()   { echo -e "  ${G}✔ SUCCESS${N}  $*"; }
-err()  { echo -e "  ${R}✖ ERROR${N}    $*"; }
-warn() { echo -e "  ${Y}⚠ WARNING${N}  $*"; }
-info() { echo -e "  ${B}ℹ INFO${N}     $*"; }
+ok()   { echo -e "  ${G}●${N} ${G}SUCCESS${N}  $*"; }
+err()  { echo -e "  ${R}●${N} ${R}ERROR${N}    $*"; }
+warn() { echo -e "  ${Y}●${N} ${Y}WARNING${N}  $*"; }
+info() { echo -e "  ${B}●${N} ${B}INFO${N}     $*"; }
 
 ui_cols() {
     local c; c="$(tput cols 2>/dev/null)"
@@ -2124,29 +2144,52 @@ ui_cols() {
     (( c < 36 )) && c=36
     echo "$c"
 }
-ui_hr()   { printf '─%.0s' $(seq 1 $(( $(ui_cols) - 5 ))); }
+_ui_dash() { local n="$1" s; (( n < 1 )) && return; printf -v s '%*s' "$n" ''; printf '%s' "${s// /─}"; }
+ui_hr()   { _ui_dash $(( $(ui_cols) - 5 )); }
 ui_rule() { printf "${Y}  %s${N}\n" "$(ui_hr)"; }
-ui_top()  { printf "  ${Y}┌%s${N}\n" "$(ui_hr)"; }
+ui_top()  { printf "  ${Y}╭%s${N}\n" "$(ui_hr)"; }
 ui_sep()  { printf "  ${Y}├%s${N}\n" "$(ui_hr)"; }
-ui_bot()  { printf "  ${Y}└%s${N}\n" "$(ui_hr)"; }
+ui_bot()  { printf "  ${Y}╰%s${N}\n" "$(ui_hr)"; }
 ui_row()  { printf "  ${Y}│${N} %b\n" "$*"; }
 
+ui_gradient() {   # ui_gradient "plain text"  -> per-letter gradient (256 colours) or plain green
+    local t="$1" i n=${#1} k
+    local -a pal=(51 45 39 75 111 147 183 177 171 207 201)
+    if (( HC == 1 && n > 0 )); then
+        for (( i = 0; i < n; i++ )); do
+            k=$(( i * ${#pal[@]} / n ))
+            printf '\033[1;38;5;%sm%s' "${pal[$k]}" "${t:i:1}"
+        done
+        printf '\033[0m'
+    else
+        printf '%b%s%b' "$G" "$t" "$N"
+    fi
+}
+
+_ui_boxline() {   # _ui_boxline "<plain text>" "<coloured text>"   centred line inside the banner box
+    local plain="$1" colored="$2" iw lp rp
+    iw=$(( $(ui_cols) - 6 )); lp=$(( (iw - ${#plain}) / 2 )); (( lp < 0 )) && lp=0
+    rp=$(( iw - ${#plain} - lp )); (( rp < 0 )) && rp=0
+    printf "  ${Y}│${N}%*s%b%*s${Y}│${N}\n" "$lp" "" "$colored" "$rp" ""
+}
+
 ui_banner() {
-    local t=".:::::.  EYAD TECH  .:::::." pad
-    pad=$(( ( $(ui_cols) - ${#t} ) / 2 )); (( pad < 0 )) && pad=0
-    ui_rule
-    printf "${G}%*s%s${N}\n" "$pad" "" "$t"
-    ui_rule
+    local iw logo="E Y A D   T E C H" sub="SSH | V2RAY | UDP | SLOWDNS"
+    iw=$(( $(ui_cols) - 6 ))
+    printf "  ${Y}╭%s╮${N}\n" "$(_ui_dash "$iw")"
+    _ui_boxline "$logo" "$(ui_gradient "$logo")"
+    _ui_boxline "$sub" "${D}${sub}${N}"
+    printf "  ${Y}╰%s╯${N}\n" "$(_ui_dash "$iw")"
 }
 
 ui_page() {   # ui_page "SECTION TITLE"
-    local dom; dom="$(get_domain)"; [[ -z "$dom" ]] && dom="Not Set"
+    local dom ip title="$1" n; dom="$(get_domain)"; [[ -z "$dom" ]] && dom="not set"
+    ip="$(get_ip)"
     clear
     ui_banner
-    printf "  ${R}IP${N}: ${G}%s${N}   ${R}DOMAIN${N}: ${G}%s${N}\n\n" "$(get_ip)" "$dom"
-    ui_top
-    printf "  ${Y}│${N} ${M}◆${N} ${W}%s${N}\n" "$1"
-    ui_bot
+    printf "  ${G}●${N} ${D}IP${N} ${W}%s${N}    ${M}◈${N} ${D}DOMAIN${N} ${W}%s${N}\n\n" "$ip" "$dom"
+    n=$(( $(ui_cols) - 9 - ${#title} )); (( n < 3 )) && n=3
+    printf "  ${Y}╭─${N} ${M}◆${N} ${W}%s${N} ${Y}%s${N}\n" "$title" "$(_ui_dash "$n")"
     echo
 }
 draw_header_mini() { ui_page "EYAD TECH"; }   # kept for old call sites
@@ -2159,10 +2202,10 @@ ui_opts() {   # ui_opts "1:Create user" "2:Delete user" ... "0:Back"
         k="${item%%:*}"; l="${item#*:}"
         if [[ "$k" == "0" ]]; then zero="$l"; continue; fi
         if (( cols < 58 )); then
-            printf "  ${Y}│${N} ${G}%3s${N}${Y} ›${N} %s\n" "$k" "$l"
+            printf "  ${Y}│${N} ${G}%3s${N} ${Y}▸${N} %s\n" "$k" "$l"
             continue
         fi
-        cell="$(printf "%b%3s%b%b ›%b %-*s" "$G" "$k" "$N" "$Y" "$N" "$lw" "${l:0:$lw}")"
+        cell="$(printf "%b%3s%b %b▸%b %-*s" "$G" "$k" "$N" "$Y" "$N" "$lw" "${l:0:$lw}")"
         if (( i % 2 == 0 )); then
             left="$cell"
         else
@@ -2171,23 +2214,26 @@ ui_opts() {   # ui_opts "1:Create user" "2:Delete user" ... "0:Back"
         i=$((i+1))
     done
     [[ -n "$left" ]] && printf "  ${Y}│${N} %s\n" "$left"
-    [[ -n "$zero" ]] && printf "  ${Y}│${N} ${R}%3s${N}${Y} ›${N} ${R}%s${N}\n" "0" "$zero"
+    if [[ -n "$zero" ]]; then
+        printf "  ${Y}├%s${N}\n" "$(ui_hr)"
+        printf "  ${Y}│${N} ${R}%3s ✕ %s${N}\n" "0" "$zero"
+    fi
     ui_bot
 }
 
-ui_select() { read -rp "$(printf '%b' "  ${G}▸${N} ${W}Select${N} ${Y}›${N} ")" "$1"; }
+ui_select() { read -rp "$(printf '%b' "  ${G}❯${N} ${W}Select${N} ${Y}›${N} ")" "$1"; }
 ui_in()     { read -rp "$(printf '%b' "  ${C}›${N} $1 ${Y}:${N} ")" "$2"; }
 
 confirm() {
     local a
-    read -rp "$(printf '%b' "  ${Y}?${N} $1 ${Y}[y/N]${N} ")" a
+    read -rp "$(printf '%b' "  ${Y}?${N} $1 ${D}[y/N]${N} ")" a
     [[ "${a,,}" == "y" || "${a,,}" == "yes" ]]
 }
-pause() { echo; read -rp "$(printf '%b' "  ${Y}↵${N} Press ENTER to continue ")" _; }
+pause() { echo; read -rp "$(printf '%b' "  ${D}↵ Press ENTER to continue${N} ")" _; }
 
 ui_rowr() { printf "  ${Y}│${N} %s\n" "$*"; }                       # user text, printed literally
-ui_kv()   { printf "  ${Y}│${N} ${Y}%-9s${N} : ${W}%s${N}\n" "$1" "$2"; }
-ui_val()  { printf "  ${Y}│${N} %b%s%b\n" "$1" "$2" "$N"; }          # colored literal value
+ui_kv()   { printf "  ${Y}│${N} ${D}%-9s${N} ${Y}›${N} ${W}%s${N}\n" "$1" "$2"; }
+ui_val()  { printf "  ${Y}│${N} %b%s%b\n" "$1" "$2" "$N"; }          # coloured literal value
 
 # ============================================================================
 #  HAProxy front on 443 / 8443
@@ -2470,9 +2516,9 @@ udp_available() {   # 0 only if a UDP-Custom compatible service is really runnin
 }
 
 ssh_formats() {     # ssh_formats <user> <pass>  -> prints 3 verified blocks, sets FMT_WS/FMT_SSL/FMT_UDP
-    local u="$1" p="$2" dom host r1 r2
+    local u="$1" p="$2" dom host r1 r2 l
     dom="$(get_domain)"; host="${dom:-$(get_ip)}"
-    FMT_WS="${host}:80@${u}:${p}"; FMT_SSL="${host}:443@${u}:${p}"; FMT_UDP=""
+    FMT_WS="${host}:80@${u}:${p}"; FMT_SSL="${host}:443@${u}:${p}"; FMT_UDP=""; FMT_SDNS=""
     [[ -z "$dom" ]] && warn "No domain configured - the server IP is used (SSL needs a domain)."
     info "Verifying the connection paths on this server..."
     r1="$(ws_probe 127.0.0.1 80 plain "$host" /)"
@@ -2494,14 +2540,22 @@ ssh_formats() {     # ssh_formats <user> <pass>  -> prints 3 verified blocks, se
         ui_row "${Y}1-65535 is a port RANGE for the client, not a list of open ports.${N}"
     else
         ui_row "${W}UDP${N}      ${Y}✖ NOT AVAILABLE${N}  no UDP Custom service is installed here"
-        ui_row "${Y}No UDP line is shown because it would not work. (SSH → 13)${N}"
+        ui_row "${Y}Install it from the main menu → 7 (UDP CUSTOM).${N}"
+    fi
+    ui_sep
+    if sdns_available; then
+        FMT_SDNS="NS: $(sdns_ns)"$'\n'"KEY: $(sdns_pub)"$'\n'"USER: ${u}"$'\n'"PASS: ${p}"
+        ui_row "${W}SlowDNS${N}  ${G}✔ SERVICE ACTIVE${N}  (DNS tunnel → SSH)"
+        while IFS= read -r l; do ui_val "$G" "$l"; done <<<"$FMT_SDNS"
+    else
+        ui_row "${W}SlowDNS${N}  ${Y}✖ NOT AVAILABLE${N}  not installed here (main menu → 8)"
     fi
     ui_bot
 }
 
 ui_copy() {         # ui_copy "label" "text"  (OSC52 clipboard + a clean line to long-press)
     printf '\033]52;c;%s\a' "$(printf '%s' "$2" | base64 -w0)"
-    echo; ui_top; ui_row "${W}$1${N}"; ui_val "$G" "$2"; ui_bot
+    echo; ui_top; ui_row "${W}$1${N}"; while IFS= read -r l; do ui_val "$G" "$l"; done <<<"$2"; ui_bot
     info "Copied to your terminal clipboard if it supports it - otherwise long-press the green line."
 }
 
@@ -2509,15 +2563,20 @@ ssh_copy_menu() {   # uses FMT_*
     local c all
     while true; do
         echo
-        if [[ -n "$FMT_UDP" ]]; then ui_opts "1:Copy SSH WS" "2:Copy SSL" "3:Copy UDP" "4:Copy ALL" "0:Continue"
-        else ui_opts "1:Copy SSH WS" "2:Copy SSL" "4:Copy ALL" "0:Continue"; fi
+        local -a mo=("1:Copy SSH WS" "2:Copy SSL")
+        [[ -n "$FMT_UDP"  ]] && mo+=("3:Copy UDP")
+        [[ -n "$FMT_SDNS" ]] && mo+=("4:Copy SlowDNS")
+        mo+=("5:Copy ALL" "0:Continue")
+        ui_opts "${mo[@]}"
         ui_select c
         case "$c" in
             1) ui_copy "SSH WS" "$FMT_WS" ;;
             2) ui_copy "SSL" "$FMT_SSL" ;;
             3) [[ -n "$FMT_UDP" ]] && ui_copy "UDP" "$FMT_UDP" || warn "UDP is not available." ;;
-            4) all="SSH WS:"$'\n'"$FMT_WS"$'\n\n'"SSL:"$'\n'"$FMT_SSL"
+            4) [[ -n "$FMT_SDNS" ]] && ui_copy "SlowDNS" "$FMT_SDNS" || warn "SlowDNS is not available." ;;
+            5) all="SSH WS:"$'\n'"$FMT_WS"$'\n\n'"SSL:"$'\n'"$FMT_SSL"
                [[ -n "$FMT_UDP" ]] && all+=$'\n\n'"UDP:"$'\n'"$FMT_UDP"
+               [[ -n "$FMT_SDNS" ]] && all+=$'\n\n'"SlowDNS:"$'\n'"$FMT_SDNS"
                printf '\033]52;c;%s\a' "$(printf '%s' "$all" | base64 -w0)"
                echo; ui_top; while IFS= read -r l; do ui_val "$G" "$l"; done <<<"$all"; ui_bot
                info "Copied to your terminal clipboard if supported - otherwise long-press to select." ;;
@@ -2616,7 +2675,7 @@ udp_menu() {
         ui_top
         if udp_available; then ui_row "${G}✔${N} UDP Custom service: ${W}${UDP_SVC}${N} (active)"
         else ui_row "${Y}✖${N} UDP Custom (DOMAIN:1-65535@user:pass): ${Y}not installed${N}"
-             ui_row "  This script cannot fake it - it needs a UDP Custom server binary."; fi
+             ui_row "  Install it from the main menu → 7 (UDP CUSTOM)."; fi
         if systemctl is-active --quiet eyad-udpgw 2>/dev/null; then ui_row "${G}✔${N} UDPGW (UDP over SSH): ${W}127.0.0.1:7300${N} (active)"
         else ui_row "${Y}✖${N} UDPGW (UDP over SSH): not running"; fi
         ui_bot; echo
@@ -3174,5 +3233,491 @@ haproxy_apply() {   # (re)build the TLS front end; never leaves 443 closed when 
     write_nginx_conf "${names:-_}" >/dev/null 2>&1
     return 1
 }
+
+# ============================================================================
+#  UDP CUSTOM  -  client format  DOMAIN:1-65535@user:pass
+#  Third-party closed-source binary (the same one every UDP-Custom script uses).
+#  Users are the normal SSH accounts of this panel (the tunnel carries SSH).
+#  The service is named "udp-custom" so udp_available() / ssh_formats() see it.
+# ============================================================================
+UDPC_DIR="$APP_DIR/udp-custom"
+UDPC_BIN="$UDPC_DIR/udp-custom"
+UDPC_CONF="$UDPC_DIR/config.json"
+UDPC_UNIT="/etc/systemd/system/udp-custom.service"
+UDPC_EXCL_FILE="$APP_DIR/udpc_exclude"      # extra excluded UDP ports (comma list)
+UDPC_URL_FILE="$APP_DIR/udpc_url"           # optional custom download URL
+UDPC_DEFAULT_PORT=36712
+UDPC_URLS=(
+    "https://github.com/noobconner21/UDP-Custom-Script/raw/main/udp-custom-linux-amd64"
+    "https://github.com/Rerechan02/UDP/raw/main/bin/udp-custom-linux-amd64"
+)
+
+elf_ok() { [[ "$(head -c4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]]; }
+
+udpc_installed() { [[ -x "$UDPC_BIN" && -f "$UDPC_UNIT" ]]; }
+udpc_running()   { systemctl is-active --quiet udp-custom 2>/dev/null; }
+udpc_port()      { grep -oE '"listen"[[:space:]]*:[[:space:]]*"[^"]*"' "$UDPC_CONF" 2>/dev/null | grep -oE '[0-9]+' | tail -1; }
+udpc_write_conf() {   # udpc_write_conf <port>
+    cat > "$UDPC_CONF" <<UEOF
+{
+  "listen": ":$1",
+  "stream_buffer": 33554432,
+  "receive_buffer": 83886080,
+  "auth": {
+    "mode": "passwords"
+  }
+}
+UEOF
+    chmod 644 "$UDPC_CONF"
+}
+
+udpc_exclude_list() {   # 53 and 5300 are always excluded (SlowDNS) + the extra ports, unique and sorted
+    { echo 53; echo 5300; cat "$UDPC_EXCL_FILE" 2>/dev/null | tr ',' '\n' | tr -d ' '; } \
+        | awk '/^[0-9]+$/ && $1>=1 && $1<=65535 && !s[$1]++' | sort -n | paste -sd, -
+}
+
+udpc_write_unit() {
+    local ex; ex="$(udpc_exclude_list)"
+    cat > "$UDPC_UNIT" <<UEOF
+[Unit]
+Description=EYAD TECH UDP Custom
+After=network.target
+
+[Service]
+User=root
+Type=simple
+ExecStart=$UDPC_BIN server -exclude $ex
+WorkingDirectory=$UDPC_DIR/
+Restart=always
+RestartSec=2s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+UEOF
+    systemctl daemon-reload
+}
+
+udpc_firewall() {   # udpc_firewall open|close   (the client hops over the whole UDP range)
+    command -v ufw >/dev/null 2>&1 || return 0
+    ufw status 2>/dev/null | grep -q '^Status: active' || return 0
+    if [[ "$1" == open ]]; then ufw allow 1:65535/udp >/dev/null 2>&1
+    else ufw --force delete allow 1:65535/udp >/dev/null 2>&1; fi
+    return 0
+}
+
+udpc_download() {   # tries: custom URL -> $UDPC_URL -> built-in mirrors; keeps only a real ELF binary
+    local tmp="$UDPC_DIR/.dl.tmp" u size; local -a list=()
+    mkdir -p "$UDPC_DIR"
+    [[ -s "$UDPC_URL_FILE" ]] && list+=("$(head -1 "$UDPC_URL_FILE")")
+    [[ -n "${UDPC_URL:-}" ]] && list+=("$UDPC_URL")
+    list+=("${UDPC_URLS[@]}")
+    for u in "${list[@]}"; do
+        rm -f "$tmp"
+        curl -fsSL --max-time 120 -o "$tmp" "$u" || continue
+        size="$(stat -c %s "$tmp" 2>/dev/null || echo 0)"
+        if (( size > 200000 )) && elf_ok "$tmp"; then
+            chmod +x "$tmp"; mv -f "$tmp" "$UDPC_BIN"; echo "$u" > "$UDPC_DIR/.source"; return 0
+        fi
+    done
+    rm -f "$tmp"; return 1
+}
+
+udpc_configure() {   # udpc_configure <port>
+    mkdir -p "$UDPC_DIR"
+    udpc_write_conf "$1" || return 1
+    udpc_write_unit || return 1
+    udpc_firewall open
+}
+
+udpc_start() {
+    systemctl enable udp-custom >/dev/null 2>&1
+    systemctl restart udp-custom || return 1
+    sleep 3
+    [[ "$(systemctl show -p SubState --value udp-custom 2>/dev/null)" == "running" ]]
+}
+
+udpc_install() {   # udpc_install <port>
+    local port="${1:-$UDPC_DEFAULT_PORT}"
+    case "$(uname -m)" in x86_64|amd64) ;; *) err "The UDP Custom binary exists only for x86_64 (this server: $(uname -m))."; return 1 ;; esac
+    mkdir -p "$UDPC_DIR"; : >> "$LOG_FILE"
+    run_step "Downloading UDP Custom binary"   udpc_download   || { err "Download failed. Set a working URL with option 6, then retry."; return 1; }
+    run_step "Writing config, service, firewall" udpc_configure "$port" || return 1
+    run_step "Starting service"                 udpc_start      || { err "Service did not stay running:"; journalctl -u udp-custom --no-pager -n 8 2>/dev/null | sed 's/^/    /'; return 1; }
+    return 0
+}
+
+udpc_uninstall() {
+    systemctl disable --now udp-custom >/dev/null 2>&1
+    rm -f "$UDPC_UNIT"; rm -rf "$UDPC_DIR"; rm -f "$UDPC_EXCL_FILE" "$UDPC_URL_FILE"
+    systemctl daemon-reload
+    udpc_firewall close
+}
+
+udpc_do_install() {
+    local port
+    ui_page "UDP CUSTOM  ›  INSTALL"
+    case "$(uname -m)" in x86_64|amd64) ;; *) err "The UDP Custom binary exists only for x86_64 (this server: $(uname -m))."; pause; return ;; esac
+    if udp_available && ! udpc_installed; then
+        warn "A UDP Custom service ($UDP_SVC) already exists and is not managed by this panel."
+        confirm "Replace it with the panel-managed one?" || { pause; return; }
+        [[ "$UDP_SVC" == "udp-custom" ]] || systemctl disable --now "$UDP_SVC" >/dev/null 2>&1
+    fi
+    udpc_installed && systemctl stop udp-custom >/dev/null 2>&1
+    ask_num "Listen port (UDP)" "${UDPC_DEFAULT_PORT}" 1 65535 || { pause; return; }; port="$NUM"
+    if ss -Hulnp "( sport = :$port )" 2>/dev/null | grep -q .; then
+        err "UDP port $port is already in use by another program."; pause; return
+    fi
+    echo
+    if udpc_install "$port"; then
+        echo; ok "UDP Custom is running on port ${port}/udp."
+        info "Client (HTTP Custom): ${W}$(get_host):1-65535@user:pass${N}  - users are your SSH accounts."
+    fi
+    pause
+}
+
+udpc_do_port() {
+    local port
+    udpc_installed || { err "UDP Custom is not installed."; pause; return; }
+    ask_num "New listen port (UDP)" "$(udpc_port)" 1 65535 || { pause; return; }; port="$NUM"
+    if [[ "$port" != "$(udpc_port)" ]] && ss -Hulnp "( sport = :$port )" 2>/dev/null | grep -q .; then
+        err "UDP port $port is already in use."; pause; return
+    fi
+    udpc_write_conf "$port"
+    if udpc_start; then ok "Port changed to $port."; else err "Service failed to restart."; fi
+    pause
+}
+
+udpc_do_exclude() {
+    local cur v p bad=0 clean=""
+    udpc_installed || { err "UDP Custom is not installed."; pause; return; }
+    cur="$(cat "$UDPC_EXCL_FILE" 2>/dev/null)"
+    info "Always excluded: 53 and 5300 (SlowDNS). Add other UDP ports used by OpenVPN/WireGuard/etc."
+    info "Current extra ports: ${W}${cur:-none}${N}"
+    ui_in "Extra ports, comma separated (empty = none)" v
+    for p in ${v//,/ }; do
+        valid_port "$p" || { bad=1; break; }
+        clean+="${clean:+,}$p"
+    done
+    (( bad )) && { err "Invalid port list."; pause; return; }
+    printf '%s' "$clean" > "$UDPC_EXCL_FILE"
+    udpc_write_unit
+    if udpc_start; then ok "Excluded ports: $(udpc_exclude_list)"; else err "Service failed to restart."; fi
+    pause
+}
+
+udpc_do_url() {
+    local u tmp size
+    ui_page "UDP CUSTOM  ›  DOWNLOAD URL"
+    info "Current: ${W}$(head -1 "$UDPC_URL_FILE" 2>/dev/null || echo 'built-in mirrors')${N}"
+    info "Paste a direct link to a linux-amd64 udp-custom binary (empty = use the built-in mirrors)."
+    ui_in "URL" u
+    if [[ -z "$u" ]]; then rm -f "$UDPC_URL_FILE"; ok "Using the built-in mirrors."; pause; return; fi
+    [[ "$u" =~ ^https?://[^[:space:]]+$ ]] || { err "Invalid URL."; pause; return; }
+    mkdir -p "$UDPC_DIR"; tmp="$UDPC_DIR/.test.tmp"
+    if curl -fsSL --max-time 120 -o "$tmp" "$u" && elf_ok "$tmp" && size="$(stat -c %s "$tmp")" && (( size > 200000 )); then
+        printf '%s' "$u" > "$UDPC_URL_FILE"; ok "URL saved (valid Linux binary)."
+    else
+        err "That link is not a valid Linux binary. Nothing changed."
+    fi
+    rm -f "$tmp"; pause
+}
+
+udpc_menu() {
+    local c
+    while true; do
+        ui_page "UDP CUSTOM"
+        ui_top
+        if udpc_installed; then
+            if udpc_running; then ui_row "${G}● RUNNING${N}   port ${W}$(udpc_port)/udp${N}"
+            else ui_row "${R}● STOPPED${N}   (installed)"; fi
+            ui_row "${D}Excluded${N} ${W}$(udpc_exclude_list)${N}"
+            ui_row "${D}Client  ${N} ${G}$(get_host):1-65535@user:pass${N}"
+        elif udp_available; then
+            ui_row "${Y}● External service${N}  ${W}${UDP_SVC}${N} is running (not managed here)"
+        else
+            ui_row "${D}○ Not installed${N}"
+        fi
+        ui_bot; echo
+        info "Users = your SSH accounts (SSH Manager). Port range 1-65535 is chosen by the client."
+        echo
+        ui_opts "1:Install / Reinstall" "2:Restart" "3:Stop" "4:Change port" "5:Excluded ports" "6:Download URL" "7:Logs" "8:Uninstall" "0:Back"
+        ui_select c
+        case "$c" in
+            1) udpc_do_install ;;
+            2) if udpc_installed; then if udpc_start; then ok "Restarted."; else err "Failed to start."; fi; else err "Not installed."; fi; pause ;;
+            3) if udpc_installed; then systemctl stop udp-custom && ok "Stopped."; else err "Not installed."; fi; pause ;;
+            4) udpc_do_port ;;
+            5) udpc_do_exclude ;;
+            6) udpc_do_url ;;
+            7) ui_page "UDP CUSTOM  ›  LOGS"; journalctl -u udp-custom --no-pager -n 40 -o short 2>/dev/null | cut -c1-150 | sed 's/^/  /'; pause ;;
+            8) if confirm "Remove UDP Custom completely?"; then udpc_uninstall; ok "Removed."; fi; pause ;;
+            0) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+# ============================================================================
+#  SLOWDNS  (dnstt: DNS tunnel -> local SSH)   client needs: NS domain + public key
+#  DNS:  A   <ns-host>  -> server IP      NS  <tunnel-domain> -> <ns-host>
+#  UDP 53 is redirected to 127.0.0.1:5300 where dnstt-server listens as "nobody".
+# ============================================================================
+SDNS_DIR="/etc/eyadtech-slowdns"
+SDNS_BIN="$SDNS_DIR/dnstt-server"
+SDNS_KEY="$SDNS_DIR/server.key"
+SDNS_PUB="$SDNS_DIR/server.pub"
+SDNS_NS_FILE="$SDNS_DIR/ns_domain"
+SDNS_HOST_FILE="$SDNS_DIR/ns_host"
+SDNS_BINURL_FILE="$SDNS_DIR/bin_url"
+SDNS_UNIT="/etc/systemd/system/eyad-slowdns.service"
+SDNS_NAT_UNIT="/etc/systemd/system/eyad-slowdns-nat.service"
+SDNS_NAT_SCRIPT="/usr/local/bin/eyad-slowdns-nat"
+SDNS_PORT=5300
+SDNS_GO_VERSION="1.22.5"
+SDNS_REPOS=("https://www.bamsoftware.com/git/dnstt.git" "https://github.com/tladesignz/dnstt")
+
+sdns_installed() { [[ -x "$SDNS_BIN" && -f "$SDNS_UNIT" && -s "$SDNS_PUB" ]]; }
+sdns_running()   { systemctl is-active --quiet eyad-slowdns 2>/dev/null; }
+sdns_available() { sdns_installed && sdns_running; }
+sdns_ns()        { cat "$SDNS_NS_FILE" 2>/dev/null | tr -d '[:space:]'; }
+sdns_nshost()    { cat "$SDNS_HOST_FILE" 2>/dev/null | tr -d '[:space:]'; }
+sdns_pub()       { cat "$SDNS_PUB" 2>/dev/null | tr -d '[:space:]'; }
+ssh_port_now()   { local p; p="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config 2>/dev/null)"; echo "${p:-22}"; }
+
+sdns_get_binary() {
+    local goarch gobin tmp repo built=1 url
+    case "$(uname -m)" in x86_64|amd64) goarch=amd64 ;; aarch64|arm64) goarch=arm64 ;; *) echo "unsupported CPU: $(uname -m)"; return 1 ;; esac
+    mkdir -p "$SDNS_DIR"
+    if [[ -s "$SDNS_BINURL_FILE" ]]; then       # 1) a prebuilt binary supplied by the owner
+        url="$(head -1 "$SDNS_BINURL_FILE")"
+        if curl -fsSL --max-time 180 -o "$SDNS_BIN.tmp" "$url" && elf_ok "$SDNS_BIN.tmp"; then
+            chmod +x "$SDNS_BIN.tmp"; mv -f "$SDNS_BIN.tmp" "$SDNS_BIN"; return 0
+        fi
+        rm -f "$SDNS_BIN.tmp"
+    fi
+    export DEBIAN_FRONTEND=noninteractive       # 2) build the official dnstt-server with a private Go toolchain
+    apt-get install -y git ca-certificates curl tar || return 1
+    gobin=/usr/local/eyad-go/go/bin/go
+    if [[ ! -x "$gobin" ]]; then
+        mkdir -p /usr/local/eyad-go
+        curl -fsSL --max-time 600 "https://go.dev/dl/go${SDNS_GO_VERSION}.linux-${goarch}.tar.gz" | tar -xz -C /usr/local/eyad-go
+    fi
+    if [[ ! -x "$gobin" ]]; then                # fallback: distro Go
+        apt-get install -y golang-go || return 1
+        gobin="$(command -v go)" || return 1
+    fi
+    tmp="$(mktemp -d)"
+    for repo in "${SDNS_REPOS[@]}"; do
+        rm -rf "$tmp/src"
+        git clone --depth 1 "$repo" "$tmp/src" || continue
+        if ( cd "$tmp/src/dnstt-server" && GOPATH="$tmp/gopath" GOCACHE="$tmp/gocache" GOFLAGS=-mod=mod "$gobin" build -o "$SDNS_BIN.tmp" . ); then built=0; break; fi
+    done
+    rm -rf "$tmp"
+    (( built == 0 )) || return 1
+    chmod +x "$SDNS_BIN.tmp"; mv -f "$SDNS_BIN.tmp" "$SDNS_BIN"
+}
+
+sdns_gen_keys() {
+    "$SDNS_BIN" -gen-keypair -privkey-file "$SDNS_KEY" -pubkey-file "$SDNS_PUB" || return 1
+    [[ -s "$SDNS_KEY" && -s "$SDNS_PUB" ]] || return 1
+    chown nobody:nogroup "$SDNS_KEY" "$SDNS_PUB"; chmod 600 "$SDNS_KEY"; chmod 644 "$SDNS_PUB"
+}
+
+sdns_write_units() {   # sdns_write_units <ns-domain>
+    local ns="$1" sp; sp="$(ssh_port_now)"
+    cat > "$SDNS_UNIT" <<UEOF
+[Unit]
+Description=EYAD TECH SlowDNS (dnstt)
+After=network.target eyad-slowdns-nat.service
+
+[Service]
+User=nobody
+Group=nogroup
+ExecStart=$SDNS_BIN -udp :$SDNS_PORT -privkey-file $SDNS_KEY $ns 127.0.0.1:$sp
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UEOF
+    cat > "$SDNS_NAT_SCRIPT" <<'UEOF'
+#!/bin/bash
+# EYAD TECH - redirect external UDP/53 to the SlowDNS server (port 5300)
+for ipt in iptables ip6tables; do
+    command -v "$ipt" >/dev/null 2>&1 || continue
+    "$ipt" -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null \
+        || "$ipt" -t nat -I PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null
+    "$ipt" -C INPUT -p udp --dport 5300 -j ACCEPT 2>/dev/null \
+        || "$ipt" -I INPUT -p udp --dport 5300 -j ACCEPT 2>/dev/null
+done
+exit 0
+UEOF
+    chmod +x "$SDNS_NAT_SCRIPT"
+    cat > "$SDNS_NAT_UNIT" <<UEOF
+[Unit]
+Description=EYAD TECH SlowDNS NAT (53 -> $SDNS_PORT)
+After=network-online.target
+Wants=network-online.target
+Before=eyad-slowdns.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$SDNS_NAT_SCRIPT
+
+[Install]
+WantedBy=multi-user.target
+UEOF
+    systemctl daemon-reload
+}
+
+sdns_firewall() {   # open|close
+    command -v ufw >/dev/null 2>&1 || return 0
+    ufw status 2>/dev/null | grep -q '^Status: active' || return 0
+    if [[ "$1" == open ]]; then ufw allow 53/udp >/dev/null 2>&1; ufw allow "${SDNS_PORT}/udp" >/dev/null 2>&1
+    else ufw --force delete allow 53/udp >/dev/null 2>&1; ufw --force delete allow "${SDNS_PORT}/udp" >/dev/null 2>&1; fi
+    return 0
+}
+
+sdns_start() {
+    systemctl enable eyad-slowdns-nat eyad-slowdns >/dev/null 2>&1
+    systemctl restart eyad-slowdns-nat || return 1
+    systemctl restart eyad-slowdns || return 1
+    sleep 2
+    [[ "$(systemctl show -p SubState --value eyad-slowdns 2>/dev/null)" == "running" ]]
+}
+
+sdns_dns_check() {   # sdns_dns_check <tunnel-domain> <ns-host>   (warnings only - DNS can take time)
+    local t="$1" h="$2" ip a parent pns ref good=0
+    ip="$(get_ip)"
+    a="$(dig +short A "$h" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)"
+    if [[ "$a" == "$ip" ]]; then ok "A    $h → $ip"; else warn "A record of $h is '${a:-missing}' (must be $ip)"; good=1; fi
+    parent="${t#*.}"
+    pns="$(dig +short NS "$parent" 2>/dev/null | head -1)"
+    ref=""
+    [[ -n "$pns" ]] && ref="$(dig +norecurse +noall +authority NS "$t" @"$pns" 2>/dev/null | awk '$4=="NS"{print $5}' | head -1 | sed 's/\.$//')"
+    if [[ "${ref,,}" == "${h,,}" && -n "$ref" ]]; then ok "NS   $t → $h"; else warn "NS record of $t is '${ref:-missing}' (must point to $h)"; good=1; fi
+    return $good
+}
+
+sdns_records_box() {   # sdns_records_box <tunnel-domain> <ns-host>
+    ui_top
+    ui_row "${W}Create these 2 DNS records at your DNS provider${N}"
+    ui_row "${D}(Cloudflare: set both to \"DNS only\", never proxied)${N}"
+    ui_sep
+    ui_row "${Y}A  ${N}  ${W}$2${N}   →  ${G}$(get_ip)${N}"
+    ui_row "${Y}NS ${N}  ${W}$1${N}   →  ${G}$2${N}"
+    ui_bot
+}
+
+sdns_show_info() {
+    ui_top
+    ui_row "${W}SlowDNS client settings${N}"
+    ui_sep
+    ui_row "${Y}NS DOMAIN ${N} ${G}$(sdns_ns)${N}"
+    ui_row "${Y}PUBLIC KEY${N} ${G}$(sdns_pub)${N}"
+    ui_row "${Y}DNS       ${N} ${W}8.8.8.8 / 1.1.1.1${N}  ${D}(or the operator's DNS)${N}"
+    ui_row "${Y}LOGIN     ${N} ${W}any SSH account of this panel${N}"
+    ui_bot
+}
+
+sdns_do_install() {
+    local ns host root def
+    ui_page "SLOWDNS  ›  SETUP"
+    ui_top
+    ui_row "SlowDNS needs a domain you control and two DNS records."
+    ui_row "${D}Example: tunnel domain ${W}t.example.com${D}, name-server host ${W}tns.example.com${N}"
+    ui_bot; echo
+    if sdns_installed; then
+        warn "SlowDNS is already installed (NS: $(sdns_ns))."
+        confirm "Reinstall / change the domain? (the public key is kept)" || { pause; return; }
+    fi
+    ui_in "Tunnel domain (NS), e.g. t.example.com" ns
+    ns="${ns,,}"; ns="${ns// /}"
+    valid_domain "$ns" || { err "Invalid domain."; pause; return; }
+    root="${ns#*.}"; def="tns.${root}"
+    ui_in "Name-server host [$def]" host
+    host="${host:-$def}"; host="${host,,}"; host="${host// /}"
+    valid_domain "$host" || { err "Invalid host name."; pause; return; }
+    if [[ "$host" == *".$ns" || "$host" == "$ns" ]]; then
+        err "The name-server host must NOT be inside the tunnel domain."; pause; return
+    fi
+    echo; sdns_records_box "$ns" "$host"; echo
+    confirm "Continue with the installation?" || { pause; return; }
+    echo
+    if ss -Hulnp "( sport = :53 )" 2>/dev/null | grep -vE '127\.0\.0\.(53|54)' | grep -q .; then
+        warn "Another program listens on public UDP 53 - it will lose external queries (the redirect takes priority)."
+    fi
+    : >> "$LOG_FILE"; mkdir -p "$SDNS_DIR"; chmod 755 "$SDNS_DIR"
+    if [[ ! -x "$SDNS_BIN" ]]; then
+        info "Building dnstt-server (Go toolchain + source) - 1 to 3 minutes."
+        run_step "Getting dnstt-server" sdns_get_binary || { err "Could not get dnstt-server. See $LOG_FILE"; pause; return; }
+    fi
+    if [[ ! -s "$SDNS_KEY" || ! -s "$SDNS_PUB" ]]; then
+        run_step "Generating key pair" sdns_gen_keys || { err "Key generation failed."; pause; return; }
+    fi
+    printf '%s' "$ns" > "$SDNS_NS_FILE"; printf '%s' "$host" > "$SDNS_HOST_FILE"
+    run_step "Writing services (dnstt + 53→${SDNS_PORT} NAT)" sdns_write_units "$ns" || { pause; return; }
+    run_step "Opening firewall (UDP 53 / ${SDNS_PORT})" sdns_firewall open || true
+    run_step "Starting SlowDNS" sdns_start || { err "Service failed:"; journalctl -u eyad-slowdns --no-pager -n 8 2>/dev/null | sed 's/^/    /'; pause; return; }
+    echo; ok "SlowDNS is running."; echo
+    sdns_show_info; echo
+    sdns_dns_check "$ns" "$host" || info "DNS changes can take a few minutes - re-check with option 5."
+    pause
+}
+
+sdns_do_uninstall() {
+    local ipt
+    systemctl disable --now eyad-slowdns eyad-slowdns-nat >/dev/null 2>&1
+    for ipt in iptables ip6tables; do
+        command -v "$ipt" >/dev/null 2>&1 || continue
+        while "$ipt" -t nat -D PREROUTING -p udp --dport 53 -j REDIRECT --to-ports 5300 2>/dev/null; do :; done
+        while "$ipt" -D INPUT -p udp --dport 5300 -j ACCEPT 2>/dev/null; do :; done
+    done
+    rm -f "$SDNS_UNIT" "$SDNS_NAT_UNIT" "$SDNS_NAT_SCRIPT"; rm -rf "$SDNS_DIR"
+    systemctl daemon-reload; sdns_firewall close
+}
+
+sdns_menu() {
+    local c u
+    while true; do
+        ui_page "SLOWDNS"
+        ui_top
+        if sdns_installed; then
+            if sdns_running; then ui_row "${G}● RUNNING${N}   ${W}$(sdns_ns)${N}  →  SSH :$(ssh_port_now)"
+            else ui_row "${R}● STOPPED${N}   (installed)"; fi
+            ui_row "${D}NS host   ${N} ${W}$(sdns_nshost)${N}"
+            ui_row "${D}Public key${N} ${G}$(sdns_pub)${N}"
+        else
+            ui_row "${D}○ Not installed${N}"
+        fi
+        ui_bot; echo
+        info "Engine: dnstt (DNS tunnel). Users = your SSH accounts. Needs UDP 53 free on this server."
+        echo
+        ui_opts "1:Install / Change domain" "2:Show client info" "3:Restart" "4:Stop" "5:Check DNS records" "6:Prebuilt binary URL" "7:Logs" "8:Uninstall" "0:Back"
+        ui_select c
+        case "$c" in
+            1) sdns_do_install ;;
+            2) if sdns_installed; then echo; sdns_show_info; else err "Not installed."; fi; pause ;;
+            3) if sdns_installed; then if sdns_start; then ok "Restarted."; else err "Failed to start."; fi; else err "Not installed."; fi; pause ;;
+            4) if sdns_installed; then systemctl stop eyad-slowdns && ok "Stopped."; else err "Not installed."; fi; pause ;;
+            5) if sdns_installed; then echo; sdns_records_box "$(sdns_ns)" "$(sdns_nshost)"; echo; sdns_dns_check "$(sdns_ns)" "$(sdns_nshost)"; else err "Not installed."; fi; pause ;;
+            6) ui_page "SLOWDNS  ›  PREBUILT BINARY"
+               info "Optional: direct link to a linux dnstt-server binary (used instead of building from source)."
+               ui_in "URL (empty = build from source)" u
+               mkdir -p "$SDNS_DIR"
+               if [[ -z "$u" ]]; then rm -f "$SDNS_BINURL_FILE"; ok "Will build from source."
+               elif [[ "$u" =~ ^https?://[^[:space:]]+$ ]]; then printf '%s' "$u" > "$SDNS_BINURL_FILE"; ok "Saved (used on the next install)."
+               else err "Invalid URL."; fi
+               pause ;;
+            7) ui_page "SLOWDNS  ›  LOGS"; journalctl -u eyad-slowdns --no-pager -n 40 -o short 2>/dev/null | cut -c1-150 | sed 's/^/  /'; pause ;;
+            8) if confirm "Remove SlowDNS completely (keys included)?"; then sdns_do_uninstall; ok "Removed."; fi; pause ;;
+            0) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
 
 main "$@"
