@@ -8,9 +8,9 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r6"   # bump to force the auto-update on existing servers
-BRAND_TITLE="NEXORA VPN"    # الاسم لي كيبان فراس كل صفحة (البانر، العناوين...) - بدّلو بالاسم ديالك
-OWNER_NAME="t.me/yourchannel"      # يظهر فـ خانة OWNER فالمينو الرئيسي فقط (بدّلو بـ t.me/اسمك إلا بغيتي)
+SCRIPT_BUILD="${SCRIPT_VERSION}-r7"   # bump to force the auto-update on existing servers
+BRAND_TITLE="EYAD TECH"    # الاسم لي كيبان فراس كل صفحة (البانر، العناوين...) - بدّلو بالاسم ديالك
+OWNER_NAME="https://t.me/alvintechvps"      # يظهر فـ خانة OWNER فالمينو الرئيسي
 
 # ---------------------------- Colors ----------------------------------------
 R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
@@ -752,11 +752,14 @@ ensure_pkg() {   # ensure_pkg <package> [command]
         && command -v "$cmd" >/dev/null 2>&1
 }
 
-ask_num() {      # ask_num "prompt" default min max  ->  NUM
-    local v
-    ui_in "$1 [$2]" v; v="${v:-$2}"
-    if [[ "$v" =~ ^[0-9]+$ ]] && (( v >= $3 && v <= $4 )); then NUM="$v"; return 0; fi
-    err "Enter a number between $3 and $4."; return 1
+ask_num() {      # ask_num "prompt" default min max  ->  NUM   (3 tries, accepts 030 / "30 ")
+    local v tries=0
+    while (( tries < 3 )); do
+        ui_in "$1 [$2]" v; v="${v:-$2}"
+        if [[ "$v" =~ ^[0-9]{1,6}$ ]] && (( 10#$v >= $3 && 10#$v <= $4 )); then NUM=$((10#$v)); return 0; fi
+        err "Enter a number between $3 and $4."; tries=$((tries+1))
+    done
+    return 1
 }
 
 rand_pass() { tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-10; }
@@ -844,7 +847,7 @@ ssh_bulk() {
         if ssh_add_user "$u" "$p" "$days" "$lim"; then
             out+="${u} | ${p} | $(ssh_exp_text "$u")"$'\n'
         else
-            err "failed: $u"
+            err "failed: $u  ${SSH_ADD_ERR}"
         fi
     done
     echo; echo -e "  ${W}Username | Password | Expires${N}"; echo -e "${G}${out}${N}"
@@ -2203,7 +2206,8 @@ ui_opts() {   # ui_opts "1:Create user" "2:Delete user" ... "0:Back"
 }
 
 ui_select() { read -rp "$(printf '%b' "  ${M}➜${N} ${W}Select${N} ${C}→${N} ")" "$1"; }
-ui_in()     { read -rp "$(printf '%b' "  ${C}→${N} $1 ${C}:${N} ")" "$2"; }
+ui_trim()   { local _t="$1"; _t="${_t//$'\r'/}"; _t="${_t//$'\xc2\xa0'/ }"; _t="${_t#"${_t%%[![:space:]]*}"}"; _t="${_t%"${_t##*[![:space:]]}"}"; printf '%s' "$_t"; }
+ui_in()     { local _v; read -rp "$(printf '%b' "  ${C}→${N} $1 ${C}:${N} ")" _v; printf -v "$2" '%s' "$(ui_trim "$_v")"; }
 
 confirm() {
     local a
@@ -2487,14 +2491,29 @@ ssh_acc_pass()    { grep "^${1}|" "$SSH_ACC_DB" 2>/dev/null | head -1 | cut -d'|
 ssh_acc_created() { grep "^${1}|" "$SSH_ACC_DB" 2>/dev/null | head -1 | cut -d'|' -f2; }
 ssh_acc_forget()  { [[ -f "$SSH_ACC_DB" ]] && sed -i "/^${1}|/d" "$SSH_ACC_DB"; return 0; }
 
-ssh_add_user() {     # user pass days limit
-    local u="$1" p="$2" days="$3" lim="$4" exp
-    exp="$(date -d "+${days} days" +%F)"
-    useradd -M -s /bin/false "$u" || return 1
-    echo "${u}:${p}" | chpasswd || { userdel "$u" 2>/dev/null; return 1; }
-    chage -E "$exp" "$u"
+ssh_valid_name() {   # stricter than valid_name: useradd refuses all-digit names and names starting with "-"
+    valid_name "$1" && [[ ! "$1" =~ ^[0-9]+$ && "$1" != -* ]]
+}
+
+ssh_add_user() {     # user pass days limit      (on failure: SSH_ADD_ERR holds the real reason)
+    local u="$1" p="$2" days="$3" lim="$4" exp out
+    SSH_ADD_ERR=""
+    exp="$(date -d "+${days} days" +%F 2>/dev/null)" || { SSH_ADD_ERR="invalid number of days"; return 1; }
+    if ! out="$(useradd -M -s /bin/false "$u" 2>&1)"; then
+        if grep -qiE "group .*exists|already exists" <<<"$out" && getent group users >/dev/null; then
+            # a leftover group has the same name -> create the account without a private group
+            out="$(useradd -M -N -g users -s /bin/false "$u" 2>&1)" || { SSH_ADD_ERR="$out"; return 1; }
+        else
+            SSH_ADD_ERR="$out"; return 1
+        fi
+    fi
+    if ! out="$(printf '%s:%s\n' "$u" "$p" | chpasswd 2>&1)"; then
+        SSH_ADD_ERR="$out"; userdel "$u" >/dev/null 2>&1; return 1
+    fi
+    chage -E "$exp" "$u" 2>/dev/null
     ssh_limit_set "$u" "$lim"
     ssh_acc_save "$u" "$p"
+    return 0
 }
 
 udp_available() {   # 0 only if a UDP-Custom compatible service is really running
@@ -2567,13 +2586,14 @@ ssh_create() {
     local u p days lim
     ui_page "SSH  ›  CREATE USER"
     ui_in "Username" u
-    valid_name "$u" || { err "Invalid name (3-32 chars: letters, numbers, _ -)"; pause; return; }
+    ssh_valid_name "$u" || { err "Invalid name: 3-32 chars (letters, numbers, _ -), not only digits, not starting with -"; pause; return; }
     id "$u" &>/dev/null && { err "User already exists on the system."; pause; return; }
-    read -rp "$(printf '%b' "  ${C}›${N} Password ${Y}(empty = random)${N} ${Y}:${N} ")" p
+    getent group "$u" >/dev/null 2>&1 && info "A group named '$u' already exists - it will be handled automatically."
+    ui_in "Password ${Y}(empty = random)${N}" p
     [[ -z "$p" ]] && p="$(rand_pass)"
     ask_num "Days valid" 30 1 3650 || { pause; return; }; days="$NUM"
     ask_num "Max simultaneous connections (0 = unlimited)" 0 0 100 || { pause; return; }; lim="$NUM"
-    ssh_add_user "$u" "$p" "$days" "$lim" || { err "Failed to create the account."; pause; return; }
+    ssh_add_user "$u" "$p" "$days" "$lim" || { err "Failed to create the account."; [[ -n "$SSH_ADD_ERR" ]] && info "Reason: $SSH_ADD_ERR"; pause; return; }
     echo; ok "SSH account created"
     ui_top
     ui_kv "Username" "$u"
