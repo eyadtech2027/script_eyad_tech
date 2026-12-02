@@ -1,18 +1,21 @@
 #!/bin/bash
-#  VPN Manager - SSH / VLESS / VMess / Trojan / Shadowsocks, one panel (see BRAND_TITLE below)
+# ============================================================================
+#  EYAD TECH - VPN Manager (SSH / VLESS / VMess / Trojan / Shadowsocks)
 #  Supported: Ubuntu 20.04 / 22.04 (Debian 10+ also works)
 #  Usage    : bash <(curl -sL https://raw.githubusercontent.com/USER/REPO/main/install.sh)
 #  After install, type:  menu
+# ============================================================================
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r8"   # bump to force the auto-update on existing servers
-BRAND_TITLE="EYAD TECH"    # الاسم لي كيبان فراس كل صفحة (البانر، العناوين...) - بدّلو بالاسم ديالك
-OWNER_NAME="https://t.me/alvintechvps"      # يظهر فـ خانة OWNER فالمينو الرئيسي
+SCRIPT_BUILD="${SCRIPT_VERSION}-r10"   # bump to force the auto-update on existing servers
+OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
+# ---------------------------- Colors ----------------------------------------
 R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
 M='\033[1;35m'; C='\033[1;36m'; W='\033[1;37m'; N='\033[0m'
 
+# ---------------------------- Paths / Constants -----------------------------
 APP_DIR="/etc/eyadtech"
 DOMAIN_FILE="/etc/eyadtech_domain"
 DB_FILE="$APP_DIR/xray_users.db"          # proto|name|expiry
@@ -30,6 +33,7 @@ TLS_EXTRA_PORTS="8443"                              # extra TLS port served by H
 
 SS_METHOD="aes-256-gcm"
 
+# ---------------------------- Small helpers ---------------------------------
 
 check_root() {
     if [[ $EUID -ne 0 ]]; then
@@ -47,33 +51,55 @@ check_os() {
     esac
 }
 
-STEP_CUR=0
-STEP_TOTAL=0
-step_reset() { STEP_CUR=0; STEP_TOTAL="${1:-0}"; }
-
 run_step() {
-    local msg="$1" tag pid rc i=0
-    local spin='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
-    shift
-    STEP_CUR=$((STEP_CUR+1))
-    if (( STEP_TOTAL > 0 )); then tag="$(printf '[%d/%d]' "$STEP_CUR" "$STEP_TOTAL")"; else tag=""; fi
-    "$@" >>"$LOG_FILE" 2>&1 &
-    pid=$!
-    while kill -0 "$pid" 2>/dev/null; do
-        printf "\r  ${C}%-7s${N} ${M}%s${N}  %-44s" "$tag" "${spin:i++%${#spin}:1}" "$msg"
-        sleep 0.12
-    done
-    wait "$pid"; rc=$?
-    if [[ $rc -eq 0 ]]; then
-        printf "\r  ${C}%-7s${N} ${G}✓${N}  %-44s ${G}done${N}\n" "$tag" "$msg"
+    local msg="$1"; shift
+    printf "${C}[*]${N} %-45s" "$msg ..."
+    if "$@" >>"$LOG_FILE" 2>&1; then
+        echo -e "${G}DONE${N}"
     else
-        printf "\r  ${C}%-7s${N} ${R}✗${N}  %-44s ${R}failed${N}\n" "$tag" "$msg"
-        echo -e "      ${R}└─ see $LOG_FILE for details${N}"
-        return $rc
+        echo -e "${R}FAILED${N}  (see $LOG_FILE)"
+        return 1
     fi
 }
 
 valid_name() { [[ "$1" =~ ^[A-Za-z0-9_-]{3,32}$ ]]; }
+
+ssh_port() {   # the port sshd really listens on (Port may live in a drop-in or be indented)
+    local p
+    p="$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}')"
+    [[ -z "$p" ]] && p="$(grep -hE '^[[:space:]]*Port[[:space:]]' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk '{print $2; exit}')"
+    echo "${p:-22}"
+}
+
+ssh_valid_name() {   # useradd refuses all-digit names and names starting with "-"
+    valid_name "$1" && [[ ! "$1" =~ ^[0-9]+$ && "$1" != -* ]]
+}
+
+sshd_put_global() {   # add a global sshd option above the first Match block (below a Match it is ignored)
+    local line="$1" f=/etc/ssh/sshd_config
+    grep -qxF "$line" "$f" && return 0
+    if grep -qE '^Match ' "$f"; then
+        awk -v l="$line" '!done && /^Match /{print l; done=1} {print}' "$f" > "$f.eyad_tmp" \
+            && cat "$f.eyad_tmp" > "$f"
+        rm -f "$f.eyad_tmp"
+    else
+        echo "$line" >> "$f"
+    fi
+}
+
+ensure_sshd_dropin() {   # make sure /etc/ssh/sshd_config.d/*.conf is really read (needed for the banner)
+    mkdir -p /etc/ssh/sshd_config.d
+    grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config && return 0
+    local tmp="/etc/ssh/sshd_config.eyadtech_tmp"
+    { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat /etc/ssh/sshd_config; } > "$tmp"
+    if sshd -t -f "$tmp" 2>/dev/null; then
+        cp -a /etc/ssh/sshd_config "/etc/ssh/sshd_config.bak_eyadtech" 2>/dev/null
+        mv -f "$tmp" /etc/ssh/sshd_config
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
 
 load_server_info() {
     [[ -n "$SERVER_IP" ]] && return
@@ -133,7 +159,9 @@ get_host() {
     [[ -n "$d" ]] && echo "$d" || get_ip
 }
 
+# ============================================================================
 #  INSTALLATION
+# ============================================================================
 install_packages() {
     export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
     apt-get update -y &&
@@ -147,29 +175,15 @@ install_xray() {
         && [[ -x /usr/local/bin/xray ]]
 }
 
-ensure_sshd_dropin() {   # make sure /etc/ssh/sshd_config.d/*.conf is really read by sshd (needed for the SSH banner feature)
-    mkdir -p /etc/ssh/sshd_config.d
-    grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config && return 0
-    local tmp="/etc/ssh/sshd_config.eyadtech_tmp"
-    { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat /etc/ssh/sshd_config; } > "$tmp"
-    if sshd -t -f "$tmp" 2>/dev/null; then
-        cp -a /etc/ssh/sshd_config "/etc/ssh/sshd_config.bak_eyadtech" 2>/dev/null
-        mv -f "$tmp" /etc/ssh/sshd_config
-        return 0
-    fi
-    rm -f "$tmp"
-    return 1   # this sshd build does not understand "Include" at all (very old OpenSSH) - caller must fall back
-}
-
 configure_ssh() {
     local f
     for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
         [[ -f "$f" ]] || continue
         sed -i -E 's/^\s*#?\s*PasswordAuthentication\s+.*/PasswordAuthentication yes/' "$f"
     done
-    grep -qE '^PasswordAuthentication yes' /etc/ssh/sshd_config || echo "PasswordAuthentication yes" >> /etc/ssh/sshd_config
-    grep -qE '^\s*AllowTcpForwarding' /etc/ssh/sshd_config || echo "AllowTcpForwarding yes" >> /etc/ssh/sshd_config
-    ensure_sshd_dropin || true   # if this fails, msg_apply_banner falls back to writing the banner straight into sshd_config
+    sshd_put_global "PasswordAuthentication yes"
+    grep -qE '^\s*AllowTcpForwarding' /etc/ssh/sshd_config || sshd_put_global "AllowTcpForwarding yes"
+    ensure_sshd_dropin || true
     sshd -t && { systemctl restart ssh 2>/dev/null || systemctl restart sshd; }
 }
 
@@ -235,7 +249,7 @@ write_nginx_conf() {
         echo "    server_name $sn;"
         echo '    location ^~ /.well-known/acme-challenge/ { root /var/www/eyad-acme; default_type text/plain; }'
         # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
-        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "%s\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$BRAND_TITLE" "$PORT_SSHWS"
+        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
         for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS"; do
             printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
@@ -246,10 +260,10 @@ write_nginx_conf() {
 
 setup_ssh_ws() {
     local sp
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_port)"; sp="${sp:-22}"
     cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
 #!/usr/bin/env python3
-# bridge - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
+# EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
 import asyncio
 LISTEN = ("127.0.0.1", __LPORT__)
 SSH = ("127.0.0.1", __SSHPORT__)
@@ -305,7 +319,7 @@ PYEOF
     chmod +x /usr/local/bin/eyad-ws-ssh.py
     cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
 [Unit]
-Description=$BRAND_TITLE SSH WebSocket bridge
+Description=EYAD TECH SSH WebSocket bridge
 After=network.target
 
 [Service]
@@ -324,14 +338,14 @@ EOF
 
 upgrade_ssh_ws() {
     clear
-    ui_banner
-    echo -e "  ${C}Applying update...${N}\n"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    echo -e "${G}        .:::::.  EYAD TECH UPDATE  .:::::.${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
     : >> "$LOG_FILE"
-    step_reset 4
     run_step "Installing SSH WebSocket bridge" setup_ssh_ws  || { sleep 3; return 1; }
     run_step "Opening ports (UFW)"             setup_firewall || true
     run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE"; sleep 4; return 1; }
-    run_step "Installing extra tools (limiter/stats/msg)" setup_v2_components || true
+    run_step "Installing V2 tools (limiter/stats/msg)" setup_v2_components || true
     echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
     echo; ok "Update done: SSH + all protocols on 80 / 443 / 8080 ..."
     sleep 2
@@ -339,7 +353,7 @@ upgrade_ssh_ws() {
 
 setup_firewall() {
     local sp p
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_port)"; sp="${sp:-22}"
     ufw allow "${sp}/tcp"
     for p in 22 80 443 8080 10000 $NGINX_EXTRA_PORTS $TLS_EXTRA_PORTS; do ufw allow "${p}/tcp"; done
     ufw --force enable
@@ -388,10 +402,10 @@ ask_install_domain() {
 
 full_install() {
     clear
-    ui_banner
-    echo -e "  ${C}Setting things up - this takes a few minutes, grab a coffee.${N}\n"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    echo -e "${G}        .:::::.  EYAD TECH INSTALLER  .:::::.${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
     : > "$LOG_FILE"
-    step_reset 10
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
     ask_install_domain
     run_step "Updating system & installing packages" install_packages || return 1
@@ -400,7 +414,7 @@ full_install() {
     run_step "Installing SSH WebSocket bridge"       setup_ssh_ws     || return 1
     run_step "Writing Xray config"                   write_xray_config|| return 1
     run_step "Configuring firewall (UFW)"            setup_firewall   || return 1
-    run_step "Installing extra tools (limiter/stats/msg)" setup_v2_components || true
+    run_step "Installing V2 tools (limiter/stats/msg)" setup_v2_components || true
     if ! run_step "Nginx + SSL certificate" issue_ssl "$INSTALL_DOMAIN" "$INSTALL_EMAIL"; then
         warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE"
         warn "Retry later: menu -> 6) Domain Setup (check ports 80/443 at your VPS provider)."
@@ -414,14 +428,16 @@ full_install() {
     sleep 2
 }
 
+# ============================================================================
 #  UI
+# ============================================================================
 count_ssh() { awk -F: '$3>=1000 && $1!="nobody"{c++} END{print c+0}' /etc/passwd; }
 count_xray() {
     [[ -f "$XRAY_CONF" ]] || { echo 0; return; }
     jq -r --arg t "$1" '[.inbounds[] | select(.tag==$t) | .settings.clients | length] | add // 0' "$XRAY_CONF" 2>/dev/null || echo 0
 }
 
-_row() { printf "  ${C}│${N} ${W}%-11s${N} ${C}·${N} ${G}%s${N}\n" "$1" "$2"; }
+_row() { printf "  ${Y}│${N} ${R}%-11s${N}: ${G}%s${N}\n" "$1" "$2"; }
 
 draw_header() {
     clear
@@ -434,27 +450,31 @@ draw_header() {
     up="$(uptime -p | sed 's/^up //')"
     dom="$(get_domain)"; [[ -z "$dom" ]] && dom="Not Set"
 
-    ui_banner
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
+    echo -e "${G}            .:::::.  EYAD TECH  .:::::.${N}"
+    echo -e "${Y}  ──────────────────────────────────────────────${N}"
     echo
-    ui_top
-    _row "SYSTEM"     "$os"
-    _row "EXPIRES"    "$exp"
+    echo -e "  ${Y}┌──────────────────────────────────────────${N}"
+    _row "SYS OS"     "$os"
+    _row "Expiration" "$exp"
     _row "RAM"        "$ram"
-    _row "UPTIME"     "$up"
+    _row "UP"         "$up"
     _row "ISP"        "$SERVER_ISP"
     _row "CITY"       "$SERVER_CITY"
     _row "IP"         "$SERVER_IP"
     _row "DOMAIN"     "$dom"
     _row "OWNER"      "$OWNER_NAME"
-    ui_bot
+    echo -e "  ${Y}└──────────────────────────────────────────${N}"
     echo
-    printf "  ${M}◆${N} ${W}SSH${N} ${G}%s${N}    ${M}◆${N} ${W}VMESS${N} ${G}%s${N}    ${M}◆${N} ${W}VLESS${N} ${G}%s${N}\n" "$(count_ssh)" "$(count_xray vmess-ws)" "$(count_xray vless-ws)"
-    printf "  ${M}◆${N} ${W}TROJAN${N} ${G}%s${N}  ${M}◆${N} ${W}SHADOWSOCKS${N} ${G}%s${N}\n" "$(count_xray trojan-ws)" "$(count_xray ss-ws)"
+    printf "        ${G}SSH: %s   VMESS: %s${N}\n" "$(count_ssh)" "$(count_xray vmess-ws)"
+    printf "      ${G}VLESS: %s  TROJAN: %s  SHADWSK: %s${N}\n" "$(count_xray vless-ws)" "$(count_xray trojan-ws)" "$(count_xray ss-ws)"
     echo
 }
 
 
+# ============================================================================
 #  LINKS
+# ============================================================================
 # make_link <proto> <secret> <name> <tls|none>
 make_link() {
     local proto="$1" id="$2" name="$3" mode="$4" host port sec tlsq="" ui tlsflag=""
@@ -494,7 +514,9 @@ print_links() {
     echo -e "${G}$(make_link "$proto" "$id" "$name" none)${N}"
 }
 
+# ============================================================================
 #  XRAY USER MANAGEMENT (generic for vless / vmess / trojan / ss)
+# ============================================================================
 xray_edit() {   # xray_edit <jq args...> <filter>
     local tmp
     tmp="$(mktemp "$XRAY_CONF.XXXXXX")" || return 1
@@ -632,10 +654,17 @@ cleanup_expired() {
     return 0
 }
 
+# ============================================================================
 #  SSH MANAGER
+# ============================================================================
 
 
+
+
+
+# ============================================================================
 #  DOMAIN + SSL
+# ============================================================================
 domain_setup() {
     local d email
     ui_page "DOMAIN & SSL  ›  SET MAIN DOMAIN"
@@ -653,14 +682,27 @@ domain_setup() {
     pause
 }
 
+# ============================================================================
 #  MAIN MENU
+# ============================================================================
 main_menu() {
     local c
     while true; do
         draw_header
-        ui_opts "1:SSH MANAGER" "2:VMESS MANAGER" "3:VLESS MANAGER" "4:TROJAN MANAGER" "5:SHADOWSOCKS" "6:SETTINGS" "0:EXIT"
+        echo -e "  ${Y}┌──────────────────────────────────────────${N}"
+        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
+" "1.SSH MANAGER"   "4.TROJAN MANAGER"
+        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
+" "2.VMESS MANAGER" "5.SHDWSK MANAGER"
+        printf "  ${Y}│${N} ${B}%-20s${N} ${B}%s${N}
+" "3.VLESS MANAGER" "6.EYAD TECH"
+        printf "  ${Y}│${N} ${R}%-20s${N}
+" "0.EXIT"
+        echo -e "  ${Y}└──────────────────────────────────────────${N}"
+        echo -e "        ${W}SCRIPT VERSION${N} ${G}${SCRIPT_VERSION}${N}"
+        echo -e "     ${M}━━━━${C}━━━━${W}━━━━${B}━━━━${R}━━━━${Y}━━━━${G}━━━${N}"
         echo
-        ui_select c
+        read -rp "$(echo -e "  ${G}Select From Options [ 0 - 6 ] : ${N}")" c
         case "$c" in
             1) ssh_menu ;;
             2) xray_menu vmess  "VMess" ;;
@@ -686,17 +728,6 @@ main() {
         esac
     fi
     if [[ "$1" == "--selftest" ]]; then selftest_run; exit $?; fi
-    if [[ "$1" == "--setmsg" ]]; then
-        shift
-        if [[ -z "$1" ]]; then echo "usage: menu --setmsg \"text to show\""; exit 1; fi
-        mkdir -p "$MSG_DIR"
-        printf '%s' "$1" > "$MSG_DIR/ssh_raw.txt"
-        [[ -f "$MSG_DIR/color" ]] || echo DEFAULT > "$MSG_DIR/color"
-        touch "$MSG_DIR/global_on" "$MSG_DIR/state_init"
-        msg_render
-        if msg_apply_banner; then echo "Saved and applied - try a new connection now."; exit 0
-        else echo "Saved to disk but sshd rejected it - check $LOG_FILE"; exit 1; fi
-    fi
     check_os
     mkdir -p "$APP_DIR"; touch "$DB_FILE"
     if [[ ! -f "$FLAG_FILE" ]]; then
@@ -710,7 +741,9 @@ main() {
     main_menu
 }
 
-#  helpers + SSH tools + Xray tools
+# ============================================================================
+#  V2 MODULE A : helpers + SSH tools + Xray tools
+# ============================================================================
 EXPORT_DIR="/root/eyad-exports"
 BACKUP_DIR="/root/eyad-backups"
 MSG_DIR="$APP_DIR/messages"
@@ -728,7 +761,7 @@ ensure_pkg() {   # ensure_pkg <package> [command]
         && command -v "$cmd" >/dev/null 2>&1
 }
 
-ask_num() {      # ask_num "prompt" default min max  ->  NUM   (3 tries, accepts 030 / "30 ")
+ask_num() {      # ask_num "prompt" default min max  ->  NUM   (3 tries, accepts 030)
     local v tries=0
     while (( tries < 3 )); do
         ui_in "$1 [$2]" v; v="${v:-$2}"
@@ -737,6 +770,7 @@ ask_num() {      # ask_num "prompt" default min max  ->  NUM   (3 tries, accepts
     done
     return 1
 }
+
 
 rand_pass() { tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-10; }
 mb() { awk -v b="${1:-0}" 'BEGIN{printf "%.1f MB", b/1048576}'; }
@@ -747,7 +781,9 @@ save_export() {  # save_export <file> <text>   (root-only file, never logged)
 }
 
 
+# ---------------------------------------------------------------------------
 #  SSH helpers
+# ---------------------------------------------------------------------------
 ssh_users() { awk -F: '$3>=1000 && $1!="nobody"{print $1}' /etc/passwd; }
 
 ssh_is_managed() {   # tunnel-only account (never an admin / login user)
@@ -804,6 +840,7 @@ ssh_table() {        # ssh_table <all|active|expired|online> [search]
 ssh_list_inline() { ssh_table all; echo; }
 
 
+
 ssh_bulk() {
     local prefix cnt days lim i u p out="" f
     ui_page "Bulk create SSH users"
@@ -820,7 +857,7 @@ ssh_bulk() {
         if ssh_add_user "$u" "$p" "$days" "$lim"; then
             out+="${u} | ${p} | $(ssh_exp_text "$u")"$'\n'
         else
-            err "failed: $u  ${SSH_ADD_ERR}"
+            err "failed: $u"
         fi
     done
     echo; echo -e "  ${W}Username | Password | Expires${N}"; echo -e "${G}${out}${N}"
@@ -871,7 +908,7 @@ ssh_edit() {
         4) if passwd -S "$u" 2>/dev/null | awk '{print $2}' | grep -q '^L'; then
                usermod -U "$u" && ok "Account unlocked."
            else
-               if usermod -L "$u"; then pkill -KILL -u "$u" 2>/dev/null; ok "Account locked."; else err "Lock failed."; fi
+               usermod -L "$u" && pkill -KILL -u "$u" 2>/dev/null; ok "Account locked."
            fi ;;
         *) warn "Invalid option" ;;
     esac
@@ -903,7 +940,7 @@ ssh_search() {
 setup_ssh_limiter() {
     cat > /usr/local/bin/eyad-limiter.sh <<'LIMEOF'
 #!/bin/bash
-# limiter - enforce max simultaneous SSH connections per user
+# EYAD TECH - enforce max simultaneous SSH connections per user
 DB=/etc/eyadtech/ssh_limits.db
 while true; do
     if [[ -s "$DB" ]]; then
@@ -920,9 +957,9 @@ while true; do
 done
 LIMEOF
     chmod +x /usr/local/bin/eyad-limiter.sh
-    cat > /etc/systemd/system/eyad-limiter.service <<EOF
+    cat > /etc/systemd/system/eyad-limiter.service <<'EOF'
 [Unit]
-Description=$BRAND_TITLE SSH connection limiter
+Description=EYAD TECH SSH connection limiter
 After=network.target ssh.service
 
 [Service]
@@ -936,7 +973,9 @@ EOF
     systemctl daemon-reload && systemctl enable eyad-limiter && systemctl restart eyad-limiter
 }
 
+# ---------------------------------------------------------------------------
 #  Xray helpers (VMess / VLESS / Trojan / Shadowsocks)
+# ---------------------------------------------------------------------------
 xray_stats_enabled() { jq -e '.api' "$XRAY_CONF" >/dev/null 2>&1; }
 
 xray_enable_stats() {    # idempotent: per-user traffic counters
@@ -970,7 +1009,7 @@ xray_status_list() {   # proto label mode(all|active|expired|suspended)
 
 xray_account_text() {  # proto secret name
     local proto="$1" id="$2" name="$3"
-    echo "$BRAND_TITLE - ${proto^^} account"
+    echo "EYAD TECH - ${proto^^} account"
     echo "Username : $name"
     echo "Secret   : $id"
     echo "Host     : $(get_host)"
@@ -1114,8 +1153,11 @@ xray_export_all() {   # proto label
 }
 
 
-#  DOMAIN & SSL  /  SYSTEM MONITOR  /  SECURITY
+# ============================================================================
+#  V2 MODULE B : DOMAIN & SSL  /  SYSTEM MONITOR  /  SECURITY
+# ============================================================================
 
+# ---------------------------- DOMAIN & SSL ----------------------------------
 is_cf_ip() {   # 0 if the IP is (very likely) a Cloudflare proxy address
     case "$1" in
         104.1[6-9].*|104.2[0-9].*|104.3[01].*|172.6[4-9].*|172.7[01].*|162.15[89].*|141.101.*|108.162.*|\
@@ -1258,6 +1300,7 @@ dm_https() {
 }
 
 
+# ---------------------------- SYSTEM MONITOR --------------------------------
 cpu_usage() {
     local u1 n1 s1 i1 w1 x1 y1 z1 u2 n2 s2 i2 w2 x2 y2 z2 t1 t2
     read -r _ u1 n1 s1 i1 w1 x1 y1 z1 _ < /proc/stat; sleep 1
@@ -1348,7 +1391,7 @@ mon_live() {
     while true; do
         clear
         cpu="$(cpu_usage)"
-        echo -e "${Y}  ${BRAND_TITLE} - live monitor  (press any key to exit)${N}\n"
+        echo -e "${Y}  EYAD TECH - live monitor  (press any key to exit)${N}\n"
         echo -e "  ${Y}CPU     :${N} ${cpu}%    ${Y}Load:${N} $(cut -d' ' -f1-3 /proc/loadavg)"
         echo -e "  ${Y}RAM     :${N} $(free -m | awk '/^Mem:/{printf "%s / %s MB (%.0f%%)", $3, $2, $3*100/$2}')"
         echo -e "  ${Y}Disk /  :${N} $(df -h / | awk 'NR==2{print $5" used"}')"
@@ -1361,6 +1404,7 @@ mon_live() {
 }
 
 
+# ------------------------------- SECURITY -----------------------------------
 auth_lines() {   # recent sshd auth lines (journal or auth.log)
     if [[ -f /var/log/auth.log ]]; then tail -n 30000 /var/log/auth.log
     else journalctl -u ssh -u sshd --no-pager -o cat -n 30000 2>/dev/null; fi
@@ -1420,7 +1464,7 @@ f2b_install() {   # [maxretry] [bantime]
     local ign="127.0.0.1/8 ::1" sp
     ensure_pkg fail2ban fail2ban-client || { err "Could not install fail2ban."; return 1; }
     [[ -n "$SSH_CLIENT" ]] && ign+=" ${SSH_CLIENT%% *}"
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_port)"; sp="${sp:-22}"
     cat > /etc/fail2ban/jail.d/eyadtech.local <<EOF
 [DEFAULT]
 ignoreip = $ign
@@ -1493,8 +1537,11 @@ sec_users() {
 }
 
 
-#  BACKUP & RESTORE  /  FIREWALL  /  LOGS  /  SERVER TOOLS
+# ============================================================================
+#  V2 MODULE C : BACKUP & RESTORE  /  FIREWALL  /  LOGS  /  SERVER TOOLS
+# ============================================================================
 
+# ---------------------------- BACKUP & RESTORE ------------------------------
 backup_keep() {
     local k; k="$(awk -F= '/^KEEP=/{print $2}' "$APP_DIR/backup.conf" 2>/dev/null)"
     [[ "$k" =~ ^[0-9]+$ ]] && echo "$k" || echo 7
@@ -1572,7 +1619,7 @@ backup_create_ui() {
 }
 
 backup_restore() {
-    local f plain st u line h exp ex scope n pw
+    local f plain st u line h exp ex scope n
     ui_page "Restore backup"
     backup_pick || { pause; return; }
     f="$PICKED"; plain="$f"
@@ -1613,7 +1660,7 @@ backup_restore() {
         fi
         if [[ -f "$st/x/ssh/$(basename "$BANNER_CONF")" ]]; then
             cp -a "$st/x/ssh/$(basename "$BANNER_CONF")" "$BANNER_CONF"
-            if sshd -t 2>/dev/null; then systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; else rm -f "$BANNER_CONF"; fi
+            sshd -t 2>/dev/null && { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; } || rm -f "$BANNER_CONF"
         fi
     fi
     if [[ "$scope" == 1 || "$scope" == 3 ]] && [[ -s "$st/x/ssh/accounts.passwd" ]]; then
@@ -1709,9 +1756,10 @@ backup_manage() {
 }
 
 
+# ------------------------------- FIREWALL -----------------------------------
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 valid_ip()   { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; }
-protected_port() { [[ "$1" == 22 || "$1" == 80 || "$1" == 443 || "$1" == "$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)" ]]; }
+protected_port() { [[ "$1" == 22 || "$1" == 80 || "$1" == 443 || "$1" == "$(ssh_port)" ]]; }
 
 fw_open() {
     local p pr
@@ -1761,7 +1809,7 @@ fw_toggle() {
     ui_page "Enable / Disable firewall"
     echo -e "  ${Y}Status:${N} $(ufw status | head -1)"
     if ufw status | grep -q inactive; then
-        sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+        sp="$(ssh_port)"; sp="${sp:-22}"
         confirm "Enable UFW (SSH port $sp, 80, 443 stay open)?" && { ufw allow "${sp}/tcp" >/dev/null; ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw --force enable | sed 's/^/  /'; }
     else
         confirm "DISABLE the firewall (all ports become reachable)?" && ufw disable | sed 's/^/  /'
@@ -1770,6 +1818,7 @@ fw_toggle() {
 }
 
 
+# --------------------------------- LOGS -------------------------------------
 log_lines() { ask_num "Lines to show" 40 5 500 || return 1; LINES_N="$NUM"; }
 
 logs_search() {
@@ -1807,6 +1856,7 @@ logs_live() {
 }
 
 
+# ------------------------------ SERVER TOOLS --------------------------------
 SVC_LIST="xray nginx haproxy ssh eyad-ws-ssh eyad-limiter fail2ban"
 
 tools_restart() {
@@ -1911,7 +1961,12 @@ tools_services() {
     ui_in "Action" a
     case "$a" in
         1) systemctl start "$s" && ok "started" ;;
-        2) [[ "$s" == ssh ]] && warn "Stopping SSH disconnects every SSH user."; confirm "Stop $s?" && systemctl stop "$s" && ok "stopped" ;;
+        2) if confirm "Stop $s?"; then
+               [[ "$s" == ssh ]] && { warn "Stopping SSH disconnects every SSH user."; systemctl stop ssh.socket >/dev/null 2>&1; }
+               systemctl stop "$s" >/dev/null 2>&1; sleep 1
+               if systemctl is-active --quiet "$s"; then err "$s is still running - see: systemctl status $s"
+               else ok "stopped"; fi
+           fi ;;
         3) systemctl restart "$s" && ok "restarted" ;;
         4) systemctl enable "$s" >/dev/null 2>&1 && ok "enabled" ;;
         5) confirm "Disable $s?" && systemctl disable "$s" >/dev/null 2>&1 && ok "disabled" ;;
@@ -1926,7 +1981,7 @@ tools_report() {
     ui_page "Server report"
     mkdir -p /root/eyad-reports; f="/root/eyad-reports/report-$(date +%F-%H%M).txt"
     {
-        echo "$BRAND_TITLE - server report - $(date)"
+        echo "EYAD TECH ${SCRIPT_VERSION} - server report - $(date)"
         echo "OS       : $(lsb_release -ds 2>/dev/null) / kernel $(uname -r)"
         echo "IP       : $(get_ip)   ISP: $SERVER_ISP   City: $SERVER_CITY"
         echo "Domain   : $(get_domain)   (extra: $(tr '\n' ' ' < "$APP_DIR/domains" 2>/dev/null))"
@@ -1946,54 +2001,53 @@ tools_report() {
 }
 
 
-#  SERVER MESSAGE  /  SETTINGS MENU  /  COMPONENT SETUP
+# ============================================================================
+#  V2 MODULE D : SERVER MESSAGE  /  EYAD TECH MENU  /  V2 SETUP
+# ============================================================================
 #  How the message reaches the client: it is the SSH login banner. HTTP Custom /
 #  HTTP Injector show the SSH banner as "Server Message" as soon as the SSH
 #  handshake with the server succeeds (the banner is sent by sshd itself).
 #  VMess / VLESS / Trojan / Shadowsocks have no such channel in their protocols.
 
 msg_apply_banner() {
-    local tmp="$BANNER_CONF.new" u st body dropin_ok=1
+    local dropin="$BANNER_CONF" tmp="$BANNER_CONF.new" u st blk="$MSG_DIR/.user_match.tmp"
+    local mark_a="# >>> EYADTECH USER MESSAGES >>>" mark_b="# <<< EYADTECH USER MESSAGES <<<"
     mkdir -p "$MSG_DIR"
+    # 1) the global banner goes to the drop-in (read before any Match block)
     {
+        echo "# generated by EYAD TECH - do not edit by hand"
         if [[ -f "$MSG_DIR/global_on" && -s "$MSG_DIR/ssh_default.txt" ]]; then
             echo "Banner $MSG_DIR/ssh_default.txt"
         fi
-        if [[ -s "$MSG_DIR/users.db" ]]; then
-            while IFS='|' read -r u st; do
-                [[ -n "$u" ]] || continue
-                echo "Match User $u"
-                if [[ "$st" == "on" && -s "$MSG_DIR/user_${u}.txt" ]]; then
-                    echo "    Banner $MSG_DIR/user_${u}.txt"
-                else
-                    echo "    Banner none"
-                fi
-            done < "$MSG_DIR/users.db"
-        fi
     } > "$tmp"
-    body="$(cat "$tmp")"
-    ensure_sshd_dropin || dropin_ok=0
-    sed -i '/^# >>> EYADTECH BANNER >>>$/,/^# <<< EYADTECH BANNER <<<$/d' /etc/ssh/sshd_config   # clear any previous fallback block
-
-    if [[ $dropin_ok -eq 1 ]]; then
-        if [[ -z "$body" ]]; then rm -f "$tmp" "$BANNER_CONF"
-        else { echo "# generated by $BRAND_TITLE - do not edit by hand"; cat "$tmp"; } > "$BANNER_CONF"; rm -f "$tmp"; fi
-    else
-        # very old sshd with no "Include" support: the drop-in file above would never be read, so write straight into sshd_config
-        rm -f "$tmp" "$BANNER_CONF"
-        if [[ -n "$body" ]]; then
-            { echo "# >>> EYADTECH BANNER >>>"; printf '%s\n' "$body"; echo "# <<< EYADTECH BANNER <<<"; } >> /etc/ssh/sshd_config
-        fi
+    if [[ "$(grep -cv '^#' "$tmp")" -eq 0 ]]; then rm -f "$tmp" "$dropin"; else mv -f "$tmp" "$dropin"; fi
+    # 2) per-account banners: one Match block at the very END of sshd_config,
+    #    so it can never swallow the options that come after it
+    : > "$blk"
+    if [[ -s "$MSG_DIR/users.db" ]]; then
+        while IFS='|' read -r u st; do
+            [[ -n "$u" ]] || continue
+            echo "Match User $u" >> "$blk"
+            if [[ "$st" == "on" && -s "$MSG_DIR/user_${u}.txt" ]]; then
+                echo "    Banner $MSG_DIR/user_${u}.txt" >> "$blk"
+            else
+                echo "    Banner none" >> "$blk"
+            fi
+        done < "$MSG_DIR/users.db"
     fi
-
+    sed -i "/^${mark_a}\$/,/^${mark_b}\$/d" /etc/ssh/sshd_config
+    if [[ -s "$blk" ]]; then
+        { echo "$mark_a"; cat "$blk"; echo "$mark_b"; } >> /etc/ssh/sshd_config
+    fi
+    rm -f "$blk"
     if ! sshd -t 2>>"$LOG_FILE"; then
-        rm -f "$BANNER_CONF"
-        sed -i '/^# >>> EYADTECH BANNER >>>$/,/^# <<< EYADTECH BANNER <<<$/d' /etc/ssh/sshd_config
+        rm -f "$dropin"; sed -i "/^${mark_a}\$/,/^${mark_b}\$/d" /etc/ssh/sshd_config
         err "sshd rejected the banner config - removed it."; return 1
     fi
     systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
     return 0
 }
+
 
 msg_user_remove() {   # called when an SSH user is deleted
     local u="$1"
@@ -2034,11 +2088,13 @@ msg_set_user() {
 }
 
 
+
+
 msg_test() {
     local sp out u="eyad-msg-test"
     ui_page "Test: what an SSH client receives"
     command -v ssh >/dev/null 2>&1 || { err "ssh client not installed."; pause; return; }
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_port)"; sp="${sp:-22}"
     echo -e "  ${Y}Connecting to 127.0.0.1:$sp as '$u' (auth will fail on purpose)...${N}\n"
     out="$(ssh -o PreferredAuthentications=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                -o ConnectTimeout=6 -p "$sp" "${u}@127.0.0.1" true 2>&1 | grep -v -E '^Warning: Permanently|Permission denied|^$' )"
@@ -2072,7 +2128,9 @@ msg_proto_note() {
 }
 
 
-# background pieces (used by the installer and the updater)
+# ------------------------------ EYAD TECH MENU ------------------------------
+
+# V2 background pieces (used by the installer and the updater)
 setup_v2_components() {
     mkdir -p "$MSG_DIR" "$EXPORT_DIR" "$BACKUP_DIR"
     chmod 700 "$EXPORT_DIR" "$BACKUP_DIR"
@@ -2084,19 +2142,26 @@ setup_v2_components() {
 }
 
 
-#  UI COMPONENTS  -  one visual system for every page
+# ============================================================================
+#  V2 MODULE E : END-TO-END SELF-TEST  (menu --selftest  or  SERVER TOOLS -> 10)
+# ============================================================================
+
+
+
+
+# ============================================================================
+#  V2.1 UI COMPONENTS  -  one visual system for every page
 #    ui_page "TITLE"            banner + status line + framed title
 #    ui_opts "1:Label" ... "0:Back"   framed option list (2 columns / 1 on narrow terminals)
 #    ui_select VAR / ui_in "Label" VAR   styled prompts
-#    ui_top / ui_sep / ui_bot / ui_row   rounded frame pieces
-#    ok / err / warn / info              SUCCESS green, ERROR red, WARNING yellow, INFO cyan
+#    ui_top / ui_sep / ui_bot / ui_row   frame pieces
+#    ok / err / warn / info              SUCCESS green, ERROR red, WARNING yellow, INFO blue
 #    confirm "Question?" / pause
-#  Everything here feeds off one accent color ($C) and $BRAND_TITLE, so the
-#  whole script's look (and its name) comes from these few lines.
-ok()   { echo -e "  ${G}✓${N} ${G}DONE${N}     $*"; }
-err()  { echo -e "  ${R}✗${N} ${R}ERROR${N}    $*"; }
-warn() { echo -e "  ${Y}▲${N} ${Y}WARNING${N}  $*"; }
-info() { echo -e "  ${C}i${N} ${C}INFO${N}     $*"; }
+# ============================================================================
+ok()   { echo -e "  ${G}✔ SUCCESS${N}  $*"; }
+err()  { echo -e "  ${R}✖ ERROR${N}    $*"; }
+warn() { echo -e "  ${Y}⚠ WARNING${N}  $*"; }
+info() { echo -e "  ${B}ℹ INFO${N}     $*"; }
 
 ui_cols() {
     local c; c="$(tput cols 2>/dev/null)"
@@ -2106,33 +2171,31 @@ ui_cols() {
     echo "$c"
 }
 ui_hr()   { printf '─%.0s' $(seq 1 $(( $(ui_cols) - 5 ))); }
-ui_rule() { printf "${C}  %s${N}\n" "$(ui_hr)"; }
-ui_top()  { printf "  ${C}╭%s${N}\n" "$(ui_hr)"; }
-ui_sep()  { printf "  ${C}├%s${N}\n" "$(ui_hr)"; }
-ui_bot()  { printf "  ${C}╰%s${N}\n" "$(ui_hr)"; }
-ui_row()  { printf "  ${C}│${N} %b\n" "$*"; }
+ui_rule() { printf "${Y}  %s${N}\n" "$(ui_hr)"; }
+ui_top()  { printf "  ${Y}┌%s${N}\n" "$(ui_hr)"; }
+ui_sep()  { printf "  ${Y}├%s${N}\n" "$(ui_hr)"; }
+ui_bot()  { printf "  ${Y}└%s${N}\n" "$(ui_hr)"; }
+ui_row()  { printf "  ${Y}│${N} %b\n" "$*"; }
 
 ui_banner() {
-    local label="${BRAND_TITLE:-VPN MANAGER}" inner w pad line
-    w=$(( ${#label} + 4 ))
-    pad=$(( ( $(ui_cols) - w ) / 2 )); (( pad < 0 )) && pad=0
-    line="$(printf '─%.0s' $(seq 1 "$w"))"
-    printf "%*s${M}╭%s╮${N}\n" "$pad" "" "$line"
-    printf "%*s${M}│${N}  ${W}%s${N}  ${M}│${N}\n" "$pad" "" "$label"
-    printf "%*s${M}╰%s╯${N}\n" "$pad" "" "$line"
+    local t=".:::::.  EYAD TECH  .:::::." pad
+    pad=$(( ( $(ui_cols) - ${#t} ) / 2 )); (( pad < 0 )) && pad=0
+    ui_rule
+    printf "${G}%*s%s${N}\n" "$pad" "" "$t"
+    ui_rule
 }
 
 ui_page() {   # ui_page "SECTION TITLE"
     local dom; dom="$(get_domain)"; [[ -z "$dom" ]] && dom="Not Set"
     clear
     ui_banner
-    echo
-    printf "  ${C}IP${N} ${W}%s${N}   ${C}DOMAIN${N} ${W}%s${N}\n\n" "$(get_ip)" "$dom"
+    printf "  ${R}IP${N}: ${G}%s${N}   ${R}DOMAIN${N}: ${G}%s${N}\n\n" "$(get_ip)" "$dom"
     ui_top
-    printf "  ${C}│${N} ${M}✦${N} ${W}%s${N}\n" "$1"
+    printf "  ${Y}│${N} ${M}◆${N} ${W}%s${N}\n" "$1"
     ui_bot
     echo
 }
+draw_header_mini() { ui_page "EYAD TECH"; }   # kept for old call sites
 
 ui_opts() {   # ui_opts "1:Create user" "2:Delete user" ... "0:Back"
     local cols colw lw item k l cell left="" i=0 zero=""
@@ -2142,40 +2205,41 @@ ui_opts() {   # ui_opts "1:Create user" "2:Delete user" ... "0:Back"
         k="${item%%:*}"; l="${item#*:}"
         if [[ "$k" == "0" ]]; then zero="$l"; continue; fi
         if (( cols < 58 )); then
-            printf "  ${C}│${N} ${G}%3s${N}${C} →${N} %s\n" "$k" "$l"
+            printf "  ${Y}│${N} ${G}%3s${N}${Y} ›${N} %s\n" "$k" "$l"
             continue
         fi
-        cell="$(printf "%b%3s%b%b →%b %-*s" "$G" "$k" "$N" "$C" "$N" "$lw" "${l:0:$lw}")"
+        cell="$(printf "%b%3s%b%b ›%b %-*s" "$G" "$k" "$N" "$Y" "$N" "$lw" "${l:0:$lw}")"
         if (( i % 2 == 0 )); then
             left="$cell"
         else
-            printf "  ${C}│${N} %s ${C}│${N} %s\n" "$left" "$cell"; left=""
+            printf "  ${Y}│${N} %s ${Y}│${N} %s\n" "$left" "$cell"; left=""
         fi
         i=$((i+1))
     done
-    [[ -n "$left" ]] && printf "  ${C}│${N} %s\n" "$left"
-    [[ -n "$zero" ]] && printf "  ${C}│${N} ${R}%3s${N}${C} →${N} ${R}%s${N}\n" "0" "$zero"
+    [[ -n "$left" ]] && printf "  ${Y}│${N} %s\n" "$left"
+    [[ -n "$zero" ]] && printf "  ${Y}│${N} ${R}%3s${N}${Y} ›${N} ${R}%s${N}\n" "0" "$zero"
     ui_bot
 }
 
-ui_select() { read -rp "$(printf '%b' "  ${M}➜${N} ${W}Select${N} ${C}→${N} ")" "$1"; }
-ui_trim()   { local _t="$1"; _t="${_t//$'\r'/}"; _t="${_t//$'\xc2\xa0'/ }"; _t="${_t#"${_t%%[![:space:]]*}"}"; _t="${_t%"${_t##*[![:space:]]}"}"; printf '%s' "$_t"; }
-ui_in()     { local _v; read -rp "$(printf '%b' "  ${C}→${N} $1 ${C}:${N} ")" _v; printf -v "$2" '%s' "$(ui_trim "$_v")"; }
+ui_select() { read -rp "$(printf '%b' "  ${G}▸${N} ${W}Select${N} ${Y}›${N} ")" "$1"; }
+ui_in()     { read -rp "$(printf '%b' "  ${C}›${N} $1 ${Y}:${N} ")" "$2"; }
 
 confirm() {
     local a
     read -rp "$(printf '%b' "  ${Y}?${N} $1 ${Y}[y/N]${N} ")" a
     [[ "${a,,}" == "y" || "${a,,}" == "yes" ]]
 }
-pause() { echo; read -rp "$(printf '%b' "  ${C}↵${N} Press ENTER to continue ")" _; }
+pause() { echo; read -rp "$(printf '%b' "  ${Y}↵${N} Press ENTER to continue ")" _; }
 
-ui_rowr() { printf "  ${C}│${N} %s\n" "$*"; }                       # user text, printed literally
-ui_kv()   { printf "  ${C}│${N} ${C}%-9s${N} : ${W}%s${N}\n" "$1" "$2"; }
-ui_val()  { printf "  ${C}│${N} %b%s%b\n" "$1" "$2" "$N"; }          # colored literal value
+ui_rowr() { printf "  ${Y}│${N} %s\n" "$*"; }                       # user text, printed literally
+ui_kv()   { printf "  ${Y}│${N} ${Y}%-9s${N} : ${W}%s${N}\n" "$1" "$2"; }
+ui_val()  { printf "  ${Y}│${N} %b%s%b\n" "$1" "$2" "$N"; }          # colored literal value
 
-#  HAProxy front on 443 / 8443
+# ============================================================================
+#  V2.1 MODULE H : HAProxy front on 443 / 8443
 #     TLS + WebSocket (VLESS / VMess / Trojan / SS / SSH-WS)  and  SSH over SSL
 #     certbot only issues the certificate (webroot) - it never edits Nginx.
+# ============================================================================
 HAP_PEM="/etc/haproxy/certs/eyad.pem"
 HAP_CFG="/etc/haproxy/haproxy.cfg"
 
@@ -2194,7 +2258,7 @@ install_cert_hook() {
     mkdir -p /etc/letsencrypt/renewal-hooks/deploy
     cat > /etc/letsencrypt/renewal-hooks/deploy/eyad-haproxy.sh <<'HOOKEOF'
 #!/bin/sh
-# haproxy: rebuild the HAProxy certificate after every renewal
+# EYAD TECH: rebuild the HAProxy certificate after every renewal
 D="$(tr -d '[:space:]' < /etc/eyadtech_domain 2>/dev/null)"
 L="/etc/letsencrypt/live/$D"
 [ -n "$D" ] && [ -f "$L/fullchain.pem" ] || exit 0
@@ -2210,11 +2274,11 @@ HOOKEOF
 
 write_haproxy_cfg() {   # -> $HAP_CFG.new
     local sp v6=0 p
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_port)"; sp="${sp:-22}"
     [[ -e /proc/net/if_inet6 ]] && v6=1
     if [[ -f "$HAP_CFG" && ! -f "$HAP_CFG.orig" ]]; then cp -a "$HAP_CFG" "$HAP_CFG.orig"; fi
     {
-        echo "# generated by $BRAND_TITLE - do not edit by hand"
+        echo "# generated by EYAD TECH - do not edit by hand"
         echo "global"
         echo "    maxconn 20000"
         echo "    user haproxy"
@@ -2288,6 +2352,7 @@ reissue_all() {   # Nginx server_name + one certificate for main + extra domains
     haproxy_apply >>"$LOG_FILE" 2>&1
 }
 
+# ------------------------------ SELF-TEST -----------------------------------
 ws_probe() {   # ws_probe <host> <port> <tls|plain> <sni/host> <path>
     python3 - "$@" <<'PYEOF'
 import sys, socket, ssl
@@ -2354,11 +2419,16 @@ PYEOF
 selftest_run() {
     local bad=0 host spec port mode path r d ip a
     host="$(get_host)"; ip="$(get_ip)"
-    echo -e "${W}${BRAND_TITLE} self-test   host: ${host}  ip: ${ip}${N}\n"
+    echo -e "${W}EYAD TECH self-test  ${SCRIPT_BUILD}   host: ${host}  ip: ${ip}${N}\n"
     for spec in xray nginx ssh eyad-ws-ssh eyad-limiter; do
         if systemctl is-active --quiet "$spec" 2>/dev/null; then echo -e "  ${G}[OK]${N}   service $spec"
         else echo -e "  ${R}[FAIL]${N} service $spec"; bad=$((bad+1)); fi
     done
+    if [[ "$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2}')" == yes ]]; then
+        echo -e "  ${G}[OK]${N}   SSH password login enabled"
+    else
+        echo -e "  ${R}[FAIL]${N} SSH password login is OFF - SSH accounts cannot log in"; bad=$((bad+1))
+    fi
     if has_tls; then
         echo -e "  ${G}[OK]${N}   certificate: $(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$(get_domain)/cert.pem" 2>/dev/null | sed 's/notAfter=/expires /')"
         if systemctl is-active --quiet haproxy 2>/dev/null; then echo -e "  ${G}[OK]${N}   service haproxy"
@@ -2377,15 +2447,6 @@ selftest_run() {
     fi
     xray run -test -c "$XRAY_CONF" >/dev/null 2>&1 && echo -e "  ${G}[OK]${N}   xray config valid" || { echo -e "  ${R}[FAIL]${N} xray config"; bad=$((bad+1)); }
     nginx -t >/dev/null 2>&1 && echo -e "  ${G}[OK]${N}   nginx config valid" || { echo -e "  ${R}[FAIL]${N} nginx config"; bad=$((bad+1)); }
-    if [[ -f "$MSG_DIR/global_on" || -s "$MSG_DIR/users.db" ]]; then
-        if grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config; then
-            echo -e "  ${G}[OK]${N}   SSH banner wiring (sshd_config includes sshd_config.d/*.conf)"
-        elif grep -q '^# >>> EYADTECH BANNER >>>$' /etc/ssh/sshd_config 2>/dev/null; then
-            echo -e "  ${Y}[--]${N}   SSH banner wiring: using fallback (written directly into sshd_config)"
-        else
-            echo -e "  ${R}[FAIL]${N} SSH banner is set but sshd_config does not Include sshd_config.d/ - re-save it (SERVER MESSAGE) to fix"; bad=$((bad+1))
-        fi
-    fi
     echo -e "\n  ${W}Listening ports:${N} $(ss -Htln | awk '{print $4}' | sed 's/.*://' | sort -un | tr '\n' ' ')"
     echo -e "\n  ${W}SSH over WebSocket (Nginx -> bridge -> sshd):${N}"
     r="$(ws_probe 127.0.0.1 "$PORT_SSHWS" plain "$host" /)"; echo -e "  bridge direct      : $r"; [[ "$r" == OK* ]] || bad=$((bad+1))
@@ -2417,7 +2478,7 @@ selftest_run() {
         elif [[ -n "$a" ]] && is_cf_ip "$a"; then echo -e "  ${Y}[CF]${N}   $d is proxied by Cloudflare ($a)"
         else echo -e "  ${R}[FAIL]${N} $d resolves to ${a:-nothing}"; fi
     fi
-    echo; if [[ $bad -eq 0 ]]; then echo -e "${G}ALL CHECKS PASSED${N}"; else echo -e "${R}${bad} CHECK(S) FAILED${N}  - check $LOG_FILE or contact support (${OWNER_NAME})"; fi
+    echo; if [[ $bad -eq 0 ]]; then echo -e "${G}ALL CHECKS PASSED${N}"; else echo -e "${R}${bad} CHECK(S) FAILED${N}  - send this screen to Claude"; fi
     return $bad
 }
 
@@ -2427,7 +2488,9 @@ tools_selftest() {
     pause
 }
 
-#  SSH accounts - verified connection formats, copy, UDP
+# ============================================================================
+#  V2.1 MODULE F : SSH accounts - verified connection formats, copy, UDP
+# ============================================================================
 SSH_ACC_DB="$APP_DIR/ssh_accounts.db"      # user|created|password   (root-only, chmod 600)
 
 ssh_acc_save() {   # user pass
@@ -2439,17 +2502,12 @@ ssh_acc_pass()    { grep "^${1}|" "$SSH_ACC_DB" 2>/dev/null | head -1 | cut -d'|
 ssh_acc_created() { grep "^${1}|" "$SSH_ACC_DB" 2>/dev/null | head -1 | cut -d'|' -f2; }
 ssh_acc_forget()  { [[ -f "$SSH_ACC_DB" ]] && sed -i "/^${1}|/d" "$SSH_ACC_DB"; return 0; }
 
-ssh_valid_name() {   # stricter than valid_name: useradd refuses all-digit names and names starting with "-"
-    valid_name "$1" && [[ ! "$1" =~ ^[0-9]+$ && "$1" != -* ]]
-}
-
 ssh_add_user() {     # user pass days limit      (on failure: SSH_ADD_ERR holds the real reason)
     local u="$1" p="$2" days="$3" lim="$4" exp out
     SSH_ADD_ERR=""
     exp="$(date -d "+${days} days" +%F 2>/dev/null)" || { SSH_ADD_ERR="invalid number of days"; return 1; }
     if ! out="$(useradd -M -s /bin/false "$u" 2>&1)"; then
         if grep -qiE "group .*exists|already exists" <<<"$out" && getent group users >/dev/null; then
-            # a leftover group has the same name -> create the account without a private group
             out="$(useradd -M -N -g users -s /bin/false "$u" 2>&1)" || { SSH_ADD_ERR="$out"; return 1; }
         else
             SSH_ADD_ERR="$out"; return 1
@@ -2463,6 +2521,7 @@ ssh_add_user() {     # user pass days limit      (on failure: SSH_ADD_ERR holds 
     ssh_acc_save "$u" "$p"
     return 0
 }
+
 
 udp_available() {   # 0 only if a UDP-Custom compatible service is really running
     local s
@@ -2536,8 +2595,7 @@ ssh_create() {
     ui_in "Username" u
     ssh_valid_name "$u" || { err "Invalid name: 3-32 chars (letters, numbers, _ -), not only digits, not starting with -"; pause; return; }
     id "$u" &>/dev/null && { err "User already exists on the system."; pause; return; }
-    getent group "$u" >/dev/null 2>&1 && info "A group named '$u' already exists - it will be handled automatically."
-    ui_in "Password ${Y}(empty = random)${N}" p
+    read -rp "$(printf '%b' "  ${C}›${N} Password ${Y}(empty = random)${N} ${Y}:${N} ")" p
     [[ -z "$p" ]] && p="$(rand_pass)"
     ask_num "Days valid" 30 1 3650 || { pause; return; }; days="$NUM"
     ask_num "Max simultaneous connections (0 = unlimited)" 0 0 100000 || { pause; return; }; lim="$NUM"
@@ -2568,7 +2626,7 @@ ssh_account_details() {
     ui_row "${Y}Limit   ${N} : ${W}${lim:-unlimited}${N}    ${Y}Online${N}: ${W}$(ssh_online "$u")${N}"
     ui_bot
     if [[ -z "$p" ]]; then
-        echo; warn "The password of this account is not stored (created with an older version, or restored)."
+        echo; warn "The password of this account is not stored (created before V2.1 or restored)."
         info "Set a new one with: SSH → 4 (Edit user) → 1, and the formats will be available."
         pause; return
     fi
@@ -2578,7 +2636,7 @@ ssh_account_details() {
 ssh_conn_info() {
     local port host
     host="$(get_host)"
-    port="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; port="${port:-22}"
+    port="$(ssh_port)"; port="${port:-22}"
     ui_top
     ui_row "${Y}Host${N}  : ${W}${host}${N}"
     ui_row "${Y}Ports${N} : ${port} direct | 80 WS | 443 SSL/TLS | 8080 WS | 8443 SSL"
@@ -2598,9 +2656,9 @@ ssh_conn_info() {
 
 udpgw_setup() {
     ensure_pkg badvpn badvpn-udpgw || { err "The 'badvpn' package is not available on this system."; return 1; }
-    cat > /etc/systemd/system/eyad-udpgw.service <<EOF
+    cat > /etc/systemd/system/eyad-udpgw.service <<'EOF'
 [Unit]
-Description=$BRAND_TITLE UDPGW (badvpn)
+Description=EYAD TECH UDPGW (badvpn)
 After=network.target
 
 [Service]
@@ -2637,9 +2695,11 @@ udp_menu() {
     done
 }
 
-#  SERVER MESSAGE  (draft -> review -> SAVE, colors, preview)
+# ============================================================================
+#  V2.1 MODULE G : SERVER MESSAGE  (draft -> review -> SAVE, colors, preview)
 #  Files in $MSG_DIR:  ssh_raw.txt (saved text)  color (saved color name)  global_on (enabled)
 #                      draft.txt / draft_color (unsaved work)   ssh_default.txt (what sshd sends)
+# ============================================================================
 MSG_COLOR_NAMES=("RED" "GREEN" "YELLOW" "BLUE" "MAGENTA" "CYAN" "WHITE" "BRIGHT RED" "BRIGHT GREEN" "BRIGHT YELLOW" "BRIGHT BLUE" "BRIGHT MAGENTA" "BRIGHT CYAN" "BRIGHT WHITE" "DEFAULT")
 MSG_COLOR_ANSI=(31 32 33 34 35 36 37 91 92 93 94 95 96 97 0)
 MSG_COLOR_HTML=("#FF3030" "#22B422" "#D2A000" "#3C64FF" "#C814C8" "#00B4B4" "#C8C8C8" "#FF6060" "#60FF60" "#FFFF60" "#7894FF" "#FF70FF" "#60FFFF" "#FFFFFF" "")
@@ -2839,7 +2899,9 @@ msg_menu() {
 }
 
 
-#  MENUS  -  every menu uses ui_page + ui_opts + ui_select
+# ============================================================================
+#  V2.1 MENUS  -  every menu uses ui_page + ui_opts + ui_select
+# ============================================================================
 ssh_menu() {
     local c
     while true; do
@@ -3037,7 +3099,7 @@ tools_menu() {
 eyad_menu() {
     local c
     while true; do
-        ui_page "SETTINGS"
+        ui_page "EYAD TECH  ${SCRIPT_VERSION}"
         ui_opts "1:SSH" "2:VMESS" "3:VLESS" "4:TROJAN" "5:SHADOWSOCKS" "6:DOMAIN & SSL" "7:SYSTEM MONITOR" "8:SECURITY" "9:BACKUP & RESTORE" "10:FIREWALL" "11:LOGS" "12:SERVER TOOLS" "13:SERVER MESSAGE" "14:BACK TO MAIN MENU"
         info "0 also returns to the main menu."
         ui_select c
@@ -3062,10 +3124,11 @@ eyad_menu() {
 }
 
 
+
 install_autostart() {
     mkdir -p "$APP_DIR"
     cat > /etc/profile.d/eyadtech.sh <<'PEOF'
-# autostart - open the panel automatically after every interactive root login
+# EYAD TECH - open the panel automatically after every interactive root login
 # turn off:  menu --autostart off      turn on:  menu --autostart on
 if [ -n "$PS1" ] && [ "$(id -u)" = "0" ] && [ -t 0 ] && [ -t 1 ] \
    && [ -x /usr/local/bin/menu ] && [ ! -f /etc/eyadtech/.no_autostart ] && [ -z "$EYAD_MENU_RUNNING" ]; then
