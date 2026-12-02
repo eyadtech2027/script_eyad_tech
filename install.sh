@@ -8,7 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v2.1"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r10"   # bump to force the auto-update on existing servers
+SCRIPT_BUILD="${SCRIPT_VERSION}-r2"   # bump to force the auto-update on existing servers
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -63,43 +63,6 @@ run_step() {
 }
 
 valid_name() { [[ "$1" =~ ^[A-Za-z0-9_-]{3,32}$ ]]; }
-
-ssh_port() {   # the port sshd really listens on (Port may live in a drop-in or be indented)
-    local p
-    p="$(sshd -T 2>/dev/null | awk '/^port /{print $2; exit}')"
-    [[ -z "$p" ]] && p="$(grep -hE '^[[:space:]]*Port[[:space:]]' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk '{print $2; exit}')"
-    echo "${p:-22}"
-}
-
-ssh_valid_name() {   # useradd refuses all-digit names and names starting with "-"
-    valid_name "$1" && [[ ! "$1" =~ ^[0-9]+$ && "$1" != -* ]]
-}
-
-sshd_put_global() {   # add a global sshd option above the first Match block (below a Match it is ignored)
-    local line="$1" f=/etc/ssh/sshd_config
-    grep -qxF "$line" "$f" && return 0
-    if grep -qE '^Match ' "$f"; then
-        awk -v l="$line" '!done && /^Match /{print l; done=1} {print}' "$f" > "$f.eyad_tmp" \
-            && cat "$f.eyad_tmp" > "$f"
-        rm -f "$f.eyad_tmp"
-    else
-        echo "$line" >> "$f"
-    fi
-}
-
-ensure_sshd_dropin() {   # make sure /etc/ssh/sshd_config.d/*.conf is really read (needed for the banner)
-    mkdir -p /etc/ssh/sshd_config.d
-    grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf([[:space:]]|$)' /etc/ssh/sshd_config && return 0
-    local tmp="/etc/ssh/sshd_config.eyadtech_tmp"
-    { echo "Include /etc/ssh/sshd_config.d/*.conf"; cat /etc/ssh/sshd_config; } > "$tmp"
-    if sshd -t -f "$tmp" 2>/dev/null; then
-        cp -a /etc/ssh/sshd_config "/etc/ssh/sshd_config.bak_eyadtech" 2>/dev/null
-        mv -f "$tmp" /etc/ssh/sshd_config
-        return 0
-    fi
-    rm -f "$tmp"
-    return 1
-}
 
 load_server_info() {
     [[ -n "$SERVER_IP" ]] && return
@@ -181,9 +144,8 @@ configure_ssh() {
         [[ -f "$f" ]] || continue
         sed -i -E 's/^\s*#?\s*PasswordAuthentication\s+.*/PasswordAuthentication yes/' "$f"
     done
-    sshd_put_global "PasswordAuthentication yes"
-    grep -qE '^\s*AllowTcpForwarding' /etc/ssh/sshd_config || sshd_put_global "AllowTcpForwarding yes"
-    ensure_sshd_dropin || true
+    grep -qE '^PasswordAuthentication yes' /etc/ssh/sshd_config || echo "PasswordAuthentication yes" >> /etc/ssh/sshd_config
+    grep -qE '^\s*AllowTcpForwarding' /etc/ssh/sshd_config || echo "AllowTcpForwarding yes" >> /etc/ssh/sshd_config
     sshd -t && { systemctl restart ssh 2>/dev/null || systemctl restart sshd; }
 }
 
@@ -260,7 +222,7 @@ write_nginx_conf() {
 
 setup_ssh_ws() {
     local sp
-    sp="$(ssh_port)"; sp="${sp:-22}"
+    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
     cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
 #!/usr/bin/env python3
 # EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
@@ -353,7 +315,7 @@ upgrade_ssh_ws() {
 
 setup_firewall() {
     local sp p
-    sp="$(ssh_port)"; sp="${sp:-22}"
+    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
     ufw allow "${sp}/tcp"
     for p in 22 80 443 8080 10000 $NGINX_EXTRA_PORTS $TLS_EXTRA_PORTS; do ufw allow "${p}/tcp"; done
     ufw --force enable
@@ -761,16 +723,12 @@ ensure_pkg() {   # ensure_pkg <package> [command]
         && command -v "$cmd" >/dev/null 2>&1
 }
 
-ask_num() {      # ask_num "prompt" default min max  ->  NUM   (3 tries, accepts 030)
-    local v tries=0
-    while (( tries < 3 )); do
-        ui_in "$1 [$2]" v; v="${v:-$2}"
-        if [[ "$v" =~ ^[0-9]{1,6}$ ]] && (( 10#$v >= $3 && 10#$v <= $4 )); then NUM=$((10#$v)); return 0; fi
-        err "Enter a number between $3 and $4."; tries=$((tries+1))
-    done
-    return 1
+ask_num() {      # ask_num "prompt" default min max  ->  NUM
+    local v
+    ui_in "$1 [$2]" v; v="${v:-$2}"
+    if [[ "$v" =~ ^[0-9]+$ ]] && (( v >= $3 && v <= $4 )); then NUM="$v"; return 0; fi
+    err "Enter a number between $3 and $4."; return 1
 }
-
 
 rand_pass() { tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-10; }
 mb() { awk -v b="${1:-0}" 'BEGIN{printf "%.1f MB", b/1048576}'; }
@@ -846,9 +804,9 @@ ssh_bulk() {
     ui_page "Bulk create SSH users"
     ui_in "Username prefix (e.g. eyad)" prefix
     valid_name "${prefix}01" || { err "Invalid prefix."; pause; return; }
-    ask_num "How many accounts" 5 1 5000 || { pause; return; }; cnt="$NUM"
+    ask_num "How many accounts" 5 1 100 || { pause; return; }; cnt="$NUM"
     ask_num "Days valid" 30 1 3650 || { pause; return; }; days="$NUM"
-    ask_num "Connection limit (0 = unlimited)" 0 0 100000 || { pause; return; }; lim="$NUM"
+    ask_num "Connection limit (0 = unlimited)" 0 0 100 || { pause; return; }; lim="$NUM"
     confirm "Create $cnt accounts (${prefix}01 ...)?" || { warn "Cancelled."; pause; return; }
     for ((i=1; i<=cnt; i++)); do
         u="$(printf '%s%02d' "$prefix" "$i")"
@@ -903,7 +861,7 @@ ssh_edit() {
            if echo "${u}:${p}" | chpasswd; then ssh_acc_save "$u" "$p"; ok "Password changed."; echo -e "  ${Y}New password:${N} $p"; else err "Failed."; fi ;;
         2) ask_num "Days from today" 30 1 3650 || { pause; return; }
            chage -E "$(date -d "+${NUM} days" +%F)" "$u" && ok "Expires: $(ssh_exp_text "$u")" ;;
-        3) ask_num "Max connections (0 = unlimited)" 0 0 100000 || { pause; return; }
+        3) ask_num "Max connections (0 = unlimited)" 0 0 100 || { pause; return; }
            ssh_limit_set "$u" "$NUM" && ok "Limit saved (enforced every ~20s)." ;;
         4) if passwd -S "$u" 2>/dev/null | awk '{print $2}' | grep -q '^L'; then
                usermod -U "$u" && ok "Account unlocked."
@@ -1312,7 +1270,7 @@ cpu_usage() {
 main_iface() { ip route show default 2>/dev/null | awk '{print $5; exit}'; }
 
 net_bytes() {   # iface -> "rx tx"
-    sed 's/:/ /' /proc/net/dev | awk -v i="$1" '$1==i {print $2, $10}'
+    awk -v i="$1:" '$1==i {print $2, $10}' /proc/net/dev
 }
 
 net_rate() {    # iface -> prints "down/s up/s" (1s sample)
@@ -1464,7 +1422,7 @@ f2b_install() {   # [maxretry] [bantime]
     local ign="127.0.0.1/8 ::1" sp
     ensure_pkg fail2ban fail2ban-client || { err "Could not install fail2ban."; return 1; }
     [[ -n "$SSH_CLIENT" ]] && ign+=" ${SSH_CLIENT%% *}"
-    sp="$(ssh_port)"; sp="${sp:-22}"
+    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
     cat > /etc/fail2ban/jail.d/eyadtech.local <<EOF
 [DEFAULT]
 ignoreip = $ign
@@ -1759,7 +1717,7 @@ backup_manage() {
 # ------------------------------- FIREWALL -----------------------------------
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
 valid_ip()   { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; }
-protected_port() { [[ "$1" == 22 || "$1" == 80 || "$1" == 443 || "$1" == "$(ssh_port)" ]]; }
+protected_port() { [[ "$1" == 22 || "$1" == 80 || "$1" == 443 || "$1" == "$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)" ]]; }
 
 fw_open() {
     local p pr
@@ -1809,7 +1767,7 @@ fw_toggle() {
     ui_page "Enable / Disable firewall"
     echo -e "  ${Y}Status:${N} $(ufw status | head -1)"
     if ufw status | grep -q inactive; then
-        sp="$(ssh_port)"; sp="${sp:-22}"
+        sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
         confirm "Enable UFW (SSH port $sp, 80, 443 stay open)?" && { ufw allow "${sp}/tcp" >/dev/null; ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw --force enable | sed 's/^/  /'; }
     else
         confirm "DISABLE the firewall (all ports become reachable)?" && ufw disable | sed 's/^/  /'
@@ -1866,7 +1824,7 @@ tools_restart() {
     ui_select c
     case "$c" in
         1) s="xray" ;; 2) s="nginx" ;; 3) s="ssh" ;; 4) s="eyad-ws-ssh" ;;
-        5) s="xray nginx eyad-ws-ssh eyad-limiter"; has_tls && s="xray nginx haproxy eyad-ws-ssh eyad-limiter" ;;
+        5) s="xray nginx haproxy eyad-ws-ssh eyad-limiter" ;;
         *) warn "Invalid option"; pause; return ;;
     esac
     if [[ "$s" == "nginx" ]] && ! nginx -t >/dev/null 2>&1; then err "nginx config test failed - not restarting."; pause; return; fi
@@ -1891,7 +1849,6 @@ tools_health() {
     local s v bad=0 d m
     ui_page "Server health check"
     for s in $SVC_LIST; do
-        [[ "$s" == haproxy ]] && ! has_tls && continue
         if systemctl is-active --quiet "$s" 2>/dev/null; then echo -e "  ${G}[OK]${N}   service $s"
         else echo -e "  ${R}[FAIL]${N} service $s"; bad=$((bad+1)); fi
     done
@@ -1961,12 +1918,7 @@ tools_services() {
     ui_in "Action" a
     case "$a" in
         1) systemctl start "$s" && ok "started" ;;
-        2) if confirm "Stop $s?"; then
-               [[ "$s" == ssh ]] && { warn "Stopping SSH disconnects every SSH user."; systemctl stop ssh.socket >/dev/null 2>&1; }
-               systemctl stop "$s" >/dev/null 2>&1; sleep 1
-               if systemctl is-active --quiet "$s"; then err "$s is still running - see: systemctl status $s"
-               else ok "stopped"; fi
-           fi ;;
+        2) confirm "Stop $s?" && systemctl stop "$s" && ok "stopped" ;;
         3) systemctl restart "$s" && ok "restarted" ;;
         4) systemctl enable "$s" >/dev/null 2>&1 && ok "enabled" ;;
         5) confirm "Disable $s?" && systemctl disable "$s" >/dev/null 2>&1 && ok "disabled" ;;
@@ -2010,44 +1962,36 @@ tools_report() {
 #  VMess / VLESS / Trojan / Shadowsocks have no such channel in their protocols.
 
 msg_apply_banner() {
-    local dropin="$BANNER_CONF" tmp="$BANNER_CONF.new" u st blk="$MSG_DIR/.user_match.tmp"
-    local mark_a="# >>> EYADTECH USER MESSAGES >>>" mark_b="# <<< EYADTECH USER MESSAGES <<<"
+    local tmp="$BANNER_CONF.new" u st
     mkdir -p "$MSG_DIR"
-    # 1) the global banner goes to the drop-in (read before any Match block)
     {
         echo "# generated by EYAD TECH - do not edit by hand"
         if [[ -f "$MSG_DIR/global_on" && -s "$MSG_DIR/ssh_default.txt" ]]; then
             echo "Banner $MSG_DIR/ssh_default.txt"
         fi
+        if [[ -s "$MSG_DIR/users.db" ]]; then
+            while IFS='|' read -r u st; do
+                [[ -n "$u" ]] || continue
+                echo "Match User $u"
+                if [[ "$st" == "on" && -s "$MSG_DIR/user_${u}.txt" ]]; then
+                    echo "    Banner $MSG_DIR/user_${u}.txt"
+                else
+                    echo "    Banner none"
+                fi
+            done < "$MSG_DIR/users.db"
+        fi
     } > "$tmp"
-    if [[ "$(grep -cv '^#' "$tmp")" -eq 0 ]]; then rm -f "$tmp" "$dropin"; else mv -f "$tmp" "$dropin"; fi
-    # 2) per-account banners: one Match block at the very END of sshd_config,
-    #    so it can never swallow the options that come after it
-    : > "$blk"
-    if [[ -s "$MSG_DIR/users.db" ]]; then
-        while IFS='|' read -r u st; do
-            [[ -n "$u" ]] || continue
-            echo "Match User $u" >> "$blk"
-            if [[ "$st" == "on" && -s "$MSG_DIR/user_${u}.txt" ]]; then
-                echo "    Banner $MSG_DIR/user_${u}.txt" >> "$blk"
-            else
-                echo "    Banner none" >> "$blk"
-            fi
-        done < "$MSG_DIR/users.db"
+    if [[ "$(grep -cv '^#' "$tmp")" -eq 0 ]]; then
+        rm -f "$tmp" "$BANNER_CONF"
+    else
+        mv -f "$tmp" "$BANNER_CONF"
     fi
-    sed -i "/^${mark_a}\$/,/^${mark_b}\$/d" /etc/ssh/sshd_config
-    if [[ -s "$blk" ]]; then
-        { echo "$mark_a"; cat "$blk"; echo "$mark_b"; } >> /etc/ssh/sshd_config
-    fi
-    rm -f "$blk"
     if ! sshd -t 2>>"$LOG_FILE"; then
-        rm -f "$dropin"; sed -i "/^${mark_a}\$/,/^${mark_b}\$/d" /etc/ssh/sshd_config
-        err "sshd rejected the banner config - removed it."; return 1
+        rm -f "$BANNER_CONF"; err "sshd rejected the banner config - removed it."; return 1
     fi
     systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
     return 0
 }
-
 
 msg_user_remove() {   # called when an SSH user is deleted
     local u="$1"
@@ -2094,7 +2038,7 @@ msg_test() {
     local sp out u="eyad-msg-test"
     ui_page "Test: what an SSH client receives"
     command -v ssh >/dev/null 2>&1 || { err "ssh client not installed."; pause; return; }
-    sp="$(ssh_port)"; sp="${sp:-22}"
+    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
     echo -e "  ${Y}Connecting to 127.0.0.1:$sp as '$u' (auth will fail on purpose)...${N}\n"
     out="$(ssh -o PreferredAuthentications=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                -o ConnectTimeout=6 -p "$sp" "${u}@127.0.0.1" true 2>&1 | grep -v -E '^Warning: Permanently|Permission denied|^$' )"
@@ -2274,7 +2218,7 @@ HOOKEOF
 
 write_haproxy_cfg() {   # -> $HAP_CFG.new
     local sp v6=0 p
-    sp="$(ssh_port)"; sp="${sp:-22}"
+    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
     [[ -e /proc/net/if_inet6 ]] && v6=1
     if [[ -f "$HAP_CFG" && ! -f "$HAP_CFG.orig" ]]; then cp -a "$HAP_CFG" "$HAP_CFG.orig"; fi
     {
@@ -2424,11 +2368,6 @@ selftest_run() {
         if systemctl is-active --quiet "$spec" 2>/dev/null; then echo -e "  ${G}[OK]${N}   service $spec"
         else echo -e "  ${R}[FAIL]${N} service $spec"; bad=$((bad+1)); fi
     done
-    if [[ "$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2}')" == yes ]]; then
-        echo -e "  ${G}[OK]${N}   SSH password login enabled"
-    else
-        echo -e "  ${R}[FAIL]${N} SSH password login is OFF - SSH accounts cannot log in"; bad=$((bad+1))
-    fi
     if has_tls; then
         echo -e "  ${G}[OK]${N}   certificate: $(openssl x509 -enddate -noout -in "/etc/letsencrypt/live/$(get_domain)/cert.pem" 2>/dev/null | sed 's/notAfter=/expires /')"
         if systemctl is-active --quiet haproxy 2>/dev/null; then echo -e "  ${G}[OK]${N}   service haproxy"
@@ -2502,26 +2441,15 @@ ssh_acc_pass()    { grep "^${1}|" "$SSH_ACC_DB" 2>/dev/null | head -1 | cut -d'|
 ssh_acc_created() { grep "^${1}|" "$SSH_ACC_DB" 2>/dev/null | head -1 | cut -d'|' -f2; }
 ssh_acc_forget()  { [[ -f "$SSH_ACC_DB" ]] && sed -i "/^${1}|/d" "$SSH_ACC_DB"; return 0; }
 
-ssh_add_user() {     # user pass days limit      (on failure: SSH_ADD_ERR holds the real reason)
-    local u="$1" p="$2" days="$3" lim="$4" exp out
-    SSH_ADD_ERR=""
-    exp="$(date -d "+${days} days" +%F 2>/dev/null)" || { SSH_ADD_ERR="invalid number of days"; return 1; }
-    if ! out="$(useradd -M -s /bin/false "$u" 2>&1)"; then
-        if grep -qiE "group .*exists|already exists" <<<"$out" && getent group users >/dev/null; then
-            out="$(useradd -M -N -g users -s /bin/false "$u" 2>&1)" || { SSH_ADD_ERR="$out"; return 1; }
-        else
-            SSH_ADD_ERR="$out"; return 1
-        fi
-    fi
-    if ! out="$(printf '%s:%s\n' "$u" "$p" | chpasswd 2>&1)"; then
-        SSH_ADD_ERR="$out"; userdel "$u" >/dev/null 2>&1; return 1
-    fi
-    chage -E "$exp" "$u" 2>/dev/null
+ssh_add_user() {     # user pass days limit
+    local u="$1" p="$2" days="$3" lim="$4" exp
+    exp="$(date -d "+${days} days" +%F)"
+    useradd -M -s /bin/false "$u" || return 1
+    echo "${u}:${p}" | chpasswd || { userdel "$u" 2>/dev/null; return 1; }
+    chage -E "$exp" "$u"
     ssh_limit_set "$u" "$lim"
     ssh_acc_save "$u" "$p"
-    return 0
 }
-
 
 udp_available() {   # 0 only if a UDP-Custom compatible service is really running
     local s
@@ -2593,13 +2521,13 @@ ssh_create() {
     local u p days lim
     ui_page "SSH  ›  CREATE USER"
     ui_in "Username" u
-    ssh_valid_name "$u" || { err "Invalid name: 3-32 chars (letters, numbers, _ -), not only digits, not starting with -"; pause; return; }
+    valid_name "$u" || { err "Invalid name (3-32 chars: letters, numbers, _ -)"; pause; return; }
     id "$u" &>/dev/null && { err "User already exists on the system."; pause; return; }
     read -rp "$(printf '%b' "  ${C}›${N} Password ${Y}(empty = random)${N} ${Y}:${N} ")" p
     [[ -z "$p" ]] && p="$(rand_pass)"
     ask_num "Days valid" 30 1 3650 || { pause; return; }; days="$NUM"
-    ask_num "Max simultaneous connections (0 = unlimited)" 0 0 100000 || { pause; return; }; lim="$NUM"
-    ssh_add_user "$u" "$p" "$days" "$lim" || { err "Failed to create the account."; [[ -n "$SSH_ADD_ERR" ]] && info "Reason: $SSH_ADD_ERR"; pause; return; }
+    ask_num "Max simultaneous connections (0 = unlimited)" 0 0 100 || { pause; return; }; lim="$NUM"
+    ssh_add_user "$u" "$p" "$days" "$lim" || { err "Failed to create the account."; pause; return; }
     echo; ok "SSH account created"
     ui_top
     ui_kv "Username" "$u"
@@ -2636,7 +2564,7 @@ ssh_account_details() {
 ssh_conn_info() {
     local port host
     host="$(get_host)"
-    port="$(ssh_port)"; port="${port:-22}"
+    port="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; port="${port:-22}"
     ui_top
     ui_row "${Y}Host${N}  : ${W}${host}${N}"
     ui_row "${Y}Ports${N} : ${port} direct | 80 WS | 443 SSL/TLS | 8080 WS | 8443 SSL"
