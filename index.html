@@ -9,31 +9,31 @@
 <style>
 :root{
   --bg:#07070d;--bg2:#0d0d1a;--card:#11111f;--line:#25253d;--tx:#eceaf7;--mut:#9a98b5;
-  --gold:#f2c46d;--vio:#8b5cf6;--cy:#22d3ee;--ok:#4ade80;--glow:rgba(139,92,246,.35);
+  --gold:#ff5a66;--vio:#2f6bff;--cy:#6cb0ff;--ok:#ffffff;--glow:rgba(47,107,255,.38);
   color-scheme:dark;box-sizing:border-box;
   padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);
 }
 @media (prefers-color-scheme:light){
-  :root:not([data-theme="dark"]){--bg:#f7f6fc;--bg2:#ecebf7;--card:#fff;--line:#dcdaf0;--tx:#17152b;--mut:#5c5a78;--gold:#a8741a;--vio:#6d3df0;--cy:#0891b2;--ok:#15803d;--glow:rgba(109,61,240,.18);color-scheme:light}
+  :root:not([data-theme="dark"]){--bg:#f7f6fc;--bg2:#ecebf7;--card:#fff;--line:#dcdaf0;--tx:#17152b;--mut:#5c5a78;--gold:#d62839;--vio:#1d4ed8;--cy:#2563eb;--ok:#1e3a8a;--glow:rgba(29,78,216,.18);color-scheme:light}
 }
 :root[data-theme="dark"]{color-scheme:dark}
 *{box-sizing:border-box;margin:0}
 html{scroll-behavior:smooth;scroll-padding-top:env(safe-area-inset-top,0px)}
 body{background:var(--bg);color:var(--tx);font:16px/1.7 system-ui,-apple-system,"Segoe UI",Tahoma,"Noto Sans Arabic",sans-serif;
-  background-image:radial-gradient(60rem 30rem at 85% -10%,var(--glow),transparent 60%),radial-gradient(40rem 25rem at 0% 20%,rgba(34,211,238,.10),transparent 60%);
+  background-image:radial-gradient(60rem 30rem at 85% -10%,var(--glow),transparent 60%),radial-gradient(40rem 25rem at 0% 20%,rgba(255,90,102,.10),transparent 60%);
   overflow-x:hidden}
 .wrap{max-width:1040px;margin:0 auto;padding:0 20px}
 nav{display:flex;justify-content:space-between;align-items:center;padding:22px 0}
-.logo{font-weight:800;letter-spacing:.28em;font-size:15px;background:linear-gradient(90deg,var(--cy),var(--vio),var(--gold));-webkit-background-clip:text;background-clip:text;color:transparent}
+.logo{font-weight:800;letter-spacing:.28em;font-size:15px;background:linear-gradient(90deg,var(--gold),#fff,var(--vio));-webkit-background-clip:text;background-clip:text;color:transparent}
 .pill{border:1px solid var(--line);border-radius:99px;padding:5px 14px;font-size:13px;color:var(--mut);background:var(--card)}
 .hero{text-align:center;padding:56px 0 40px}
 .badge{display:inline-block;border:1px solid var(--line);background:var(--card);padding:6px 16px;border-radius:99px;font-size:13px;color:var(--gold);margin-bottom:22px}
 h1{font-size:clamp(34px,7vw,64px);line-height:1.15;font-weight:800;letter-spacing:-.01em}
-h1 span{background:linear-gradient(90deg,var(--cy),var(--vio) 50%,var(--gold));-webkit-background-clip:text;background-clip:text;color:transparent}
+h1 span{background:linear-gradient(90deg,var(--gold),#ffffff 50%,var(--vio));-webkit-background-clip:text;background-clip:text;color:transparent}
 .lead{max-width:640px;margin:20px auto 0;color:var(--mut);font-size:18px}
 .cmd{direction:ltr;text-align:left;max-width:760px;margin:34px auto 0;display:flex;gap:10px;align-items:center;background:var(--bg2);border:1px solid var(--line);border-radius:16px;padding:10px 10px 10px 18px;box-shadow:0 0 0 1px rgba(255,255,255,.02),0 20px 60px -20px var(--glow)}
 .cmd code{flex:1;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--ok);overflow-x:auto;white-space:nowrap;padding:6px 0}
-.btn{cursor:pointer;border:0;border-radius:12px;padding:12px 20px;font:700 14px system-ui,sans-serif;color:#0b0b14;background:linear-gradient(90deg,var(--gold),#ffdf9f);white-space:nowrap}
+.btn{cursor:pointer;border:0;border-radius:12px;padding:12px 20px;font:700 14px system-ui,sans-serif;color:#fff;background:linear-gradient(90deg,#ff5a66,#2f6bff);white-space:nowrap}
 .btn:active{transform:scale(.97)}
 .btn.alt{background:transparent;color:var(--tx);border:1px solid var(--line)}
 .cta{display:flex;gap:12px;justify-content:center;margin-top:22px;flex-wrap:wrap}
@@ -47,21 +47,21 @@ h2{font-size:clamp(24px,4vw,34px);font-weight:800;margin-bottom:8px}
 .card b{display:block;font-size:17px;margin-bottom:4px}
 .card p{font-size:14px;color:var(--mut)}
 .tag{display:inline-block;font-size:11px;padding:2px 10px;border-radius:99px;margin-bottom:10px;border:1px solid var(--line);color:var(--cy)}
-.tag.new{color:#0b0b14;background:linear-gradient(90deg,var(--gold),#ffdf9f);border:0;font-weight:700}
+.tag.new{color:#fff;background:linear-gradient(90deg,#ff5a66,#2f6bff);border:0;font-weight:700}
 .term{direction:ltr;text-align:left;background:#0a0a12;color:#d7d5ee;border:1px solid var(--line);border-radius:18px;overflow:hidden;box-shadow:0 30px 80px -30px var(--glow)}
 .term .bar{display:flex;gap:7px;padding:12px 16px;background:#13132a;border-bottom:1px solid #25253d}
 .term .bar i{width:11px;height:11px;border-radius:50%;background:#ff5f57}.term .bar i:nth-child(2){background:#febc2e}.term .bar i:nth-child(3){background:#28c840}
 .term pre{padding:18px 20px;font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;overflow-x:auto}
-.y{color:#f2c46d}.g{color:#4ade80}.c{color:#22d3ee}.p{color:#b794f6}.d{color:#7c7a99}.r{color:#ff7b7b}
+.y{color:#3da9ff}.g{color:#ffffff}.c{color:#6cb0ff}.p{color:#ff6b78}.d{color:#7c7a99}.r{color:#ff7b7b}
 .steps{counter-reset:s;display:grid;gap:14px}
 .step{counter-increment:s;display:flex;gap:16px;align-items:flex-start;background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px 20px}
-.step::before{content:counter(s);flex:none;width:38px;height:38px;border-radius:12px;display:grid;place-items:center;font-weight:800;color:#0b0b14;background:linear-gradient(135deg,var(--cy),var(--vio))}
+.step::before{content:counter(s);flex:none;width:38px;height:38px;border-radius:12px;display:grid;place-items:center;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--gold),var(--vio))}
 .step code,.rec code{direction:ltr;unicode-bidi:embed;font:13px ui-monospace,Menlo,Consolas,monospace;background:var(--bg2);border:1px solid var(--line);padding:2px 8px;border-radius:8px;color:var(--gold)}
 .rec{direction:ltr;text-align:left;display:grid;gap:8px;margin-top:14px}
 .rec div{background:var(--bg2);border:1px solid var(--line);border-radius:12px;padding:10px 14px;font:13px ui-monospace,Menlo,Consolas,monospace;overflow-x:auto;white-space:nowrap}
 .note{border:1px solid var(--line);border-inline-start:4px solid var(--gold);background:var(--card);border-radius:14px;padding:14px 18px;color:var(--mut);font-size:14px;margin-top:18px}
 footer{border-top:1px solid var(--line);margin-top:40px;padding:28px 0 40px;text-align:center;color:var(--mut);font-size:14px}
-#toast{position:fixed;inset-inline:0;bottom:calc(24px + env(safe-area-inset-bottom,0px));margin:auto;width:max-content;background:var(--ok);color:#06210f;font-weight:700;padding:10px 22px;border-radius:99px;opacity:0;transition:.25s;pointer-events:none}
+#toast{position:fixed;inset-inline:0;bottom:calc(24px + env(safe-area-inset-bottom,0px));margin:auto;width:max-content;background:var(--vio);color:#fff;font-weight:700;padding:10px 22px;border-radius:99px;opacity:0;transition:.25s;pointer-events:none}
 #toast.on{opacity:1}
 </style>
 </head>
@@ -102,7 +102,9 @@ footer{border-top:1px solid var(--line);margin-top:40px;padding:28px 0 40px;text
     <p class="sub">تصميم موحد في كل الصفحات: ألوان 256، إطارات مدورة، حالة الخدمات لحظيا، وتتأقلم مع عرض الهاتف.</p>
     <div class="term"><div class="bar"><i></i><i></i><i></i></div>
 <pre><span class="y">╭────────────────────────────────────────────────────╮</span>
-<span class="y">│</span>                <span class="c">E Y A D</span>   <span class="p">T E C H</span>                  <span class="y">│</span>
+<span class="y">│</span>              <span class="p">█▀▀ █ █ ▄▀▄ █▀▄</span>   <span class="c">▀█▀ █▀▀ █▀▀ █ █</span>              <span class="y">│</span>
+<span class="y">│</span>              <span class="p">█▀▀ ▀█▀ █▀█ █ █</span>   <span class="c"> █  █▀▀ █   █▀█</span>              <span class="y">│</span>
+<span class="y">│</span>              <span class="p">▀▀▀  ▀  ▀ ▀ ▀▀ </span>   <span class="c"> ▀  ▀▀▀ ▀▀▀ ▀ ▀</span>              <span class="y">│</span>
 <span class="y">│</span>            <span class="d">SSH | V2RAY | UDP | SLOWDNS</span>             <span class="y">│</span>
 <span class="y">╰────────────────────────────────────────────────────╯</span>
 <span class="y">╭─────────────────────────────────────────────────────</span>

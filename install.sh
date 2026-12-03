@@ -12,18 +12,19 @@ SCRIPT_BUILD="${SCRIPT_VERSION}-r1"   # bump to force the auto-update on existin
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
-# 256-colour premium palette when the terminal supports it, classic 16 colours otherwise.
+# Palette: red / blue / white.  256-colour when supported, classic 16 colours otherwise.
+if [[ "$(locale charmap 2>/dev/null)" != "UTF-8" ]] && locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$'; then export LC_ALL=C.UTF-8; fi
 _ncol="$(tput colors 2>/dev/null)"; [[ "$_ncol" =~ ^[0-9]+$ ]] || _ncol=8
 if (( _ncol >= 256 )); then
     HC=1
-    R='\033[1;38;5;203m'; G='\033[1;38;5;84m';  Y='\033[38;5;221m'; B='\033[1;38;5;75m'
-    M='\033[1;38;5;177m'; C='\033[1;38;5;87m';  W='\033[1;97m';     N='\033[0m'
-    D='\033[38;5;245m'
+    R='\033[1;38;5;203m'; G='\033[1;97m';        Y='\033[38;5;39m';  B='\033[1;38;5;33m'
+    M='\033[1;38;5;203m'; C='\033[1;38;5;75m';   W='\033[1;97m';     N='\033[0m'
+    D='\033[38;5;245m';  BGC='\033[48;5;27m\033[1;97m'
 else
     HC=0
-    R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
-    M='\033[1;35m'; C='\033[1;36m'; W='\033[1;37m'; N='\033[0m'
-    D='\033[0;37m'
+    R='\033[1;31m'; G='\033[1;37m'; Y='\033[0;94m'; B='\033[1;34m'
+    M='\033[1;31m'; C='\033[1;94m'; W='\033[1;37m'; N='\033[0m'
+    D='\033[0;37m'; BGC='\033[44m\033[1;37m'
 fi
 unset _ncol
 
@@ -64,11 +65,26 @@ check_os() {
     esac
 }
 
+STEP_N=0; STEP_T=0
 run_step() {
     local msg="$1"; shift
-    printf "  ${C}◆${N} %-44s" "$msg ..."
-    if "$@" >>"$LOG_FILE" 2>&1; then
-        echo -e "${G}DONE${N}"
+    local -a fr=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+    local i=0 pid rc tag=""
+    if (( STEP_T > 0 )); then STEP_N=$(( STEP_N + 1 )); tag="$(printf '[%d/%d] ' "$STEP_N" "$STEP_T")"; fi
+    "$@" >>"$LOG_FILE" 2>&1 </dev/null &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null; echo; exit 130' INT
+    if [[ -t 1 ]]; then
+        while kill -0 "$pid" 2>/dev/null; do
+            printf '\r  %b%s%b %b%s%b%-42s' "$C" "${fr[i % 10]}" "$N" "$D" "$tag" "$N" "$msg ..."
+            i=$(( i + 1 )); sleep 0.1
+        done
+    fi
+    wait "$pid"; rc=$?
+    trap - INT
+    printf '\r  %b◆%b %b%s%b%-42s' "$C" "$N" "$D" "$tag" "$N" "$msg ..."
+    if (( rc == 0 )); then
+        echo -e "${C}DONE${N}"
     else
         echo -e "${R}FAILED${N}  (see $LOG_FILE)"
         return 1
@@ -332,11 +348,12 @@ upgrade_ssh_ws() {
     clear
     ui_banner
     echo -e "  ${W}UPDATE${N}\n"
-    : >> "$LOG_FILE"
+    : >> "$LOG_FILE"; STEP_N=0; STEP_T=4
     run_step "Installing SSH WebSocket bridge" setup_ssh_ws  || { sleep 3; return 1; }
     run_step "Opening ports (UFW)"             setup_firewall || true
     run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE"; sleep 4; return 1; }
     run_step "Installing extra tools (limiter/stats/msg)" setup_v2_components || true
+    STEP_T=0
     echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
     echo; ok "Update done: SSH + all protocols on 80 / 443 / 8080 ..."
     sleep 2
@@ -376,7 +393,11 @@ ask_install_domain() {
     cur="$(get_domain)"
     while true; do
         echo
-        echo -e "  ${W}A domain is required. Its A record must point to ${G}$(get_ip)${N}"
+        ui_top
+        ui_row "${W}A domain is required${N}  ${D}(for SSL / TLS on 443)${N}"
+        ui_row "Its ${Y}A record${N} must point to ${W}$(get_ip)${N}"
+        ui_row "${D}Cloudflare: use \"DNS only\" (grey cloud) until SSL is issued${N}"
+        ui_bot
         if [[ -n "$cur" ]]; then
             ui_in "Domain [$cur]" d || { err "No input."; exit 1; }
             d="${d:-$cur}"
@@ -387,7 +408,7 @@ ask_install_domain() {
         if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; break; fi
         echo; warn "Fix the DNS record then try again (Ctrl+C to cancel)."
     done
-    ui_in "Email for SSL notices (optional)" INSTALL_EMAIL
+    INSTALL_EMAIL=""
     echo
 }
 
@@ -395,7 +416,7 @@ full_install() {
     clear
     ui_banner
     echo -e "  ${W}INSTALLER${N}\n"
-    : > "$LOG_FILE"
+    : > "$LOG_FILE"; STEP_N=0; STEP_T=10
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
     ask_install_domain
     run_step "Updating system & installing packages" install_packages || return 1
@@ -406,12 +427,13 @@ full_install() {
     run_step "Configuring firewall (UFW)"            setup_firewall   || return 1
     run_step "Installing extra tools (limiter/stats/msg)" setup_v2_components || true
     if ! run_step "Nginx + SSL certificate" issue_ssl "$INSTALL_DOMAIN" "$INSTALL_EMAIL"; then
-        warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE"
+        if ! ssl_fail_hint; then warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE"; fi
         warn "Retry later: menu -> 6) Domain Setup (check ports 80/443 at your VPS provider)."
     fi
     if ! run_step "Installing 'menu' shortcut + cron" install_shortcut; then
         warn "Shortcut not installed (check SCRIPT_URL). You can still run this script directly."
     fi
+    STEP_T=0
     touch "$FLAG_FILE"; echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
     echo
     ok "Installation finished. Type ${W}menu${N} any time to open the panel."
@@ -431,13 +453,13 @@ count_xray() {
 _row() { printf "  ${Y}│${N} ${D}%-9s${N} ${Y}›${N} ${W}%s${N}\n" "$1" "$2"; }
 
 mem_bar() {   # mem_bar <used_mb> <total_mb>
-    local used="${1:-0}" total="${2:-1}" w=14 pct f i bar="" col="$G"
+    local used="${1:-0}" total="${2:-1}" w=14 pct f i bar="" col="$C"
     [[ "$used" =~ ^[0-9]+$ ]] || used=0
     [[ "$total" =~ ^[0-9]+$ ]] && (( total > 0 )) || total=1
     pct=$(( used * 100 / total )); (( pct > 100 )) && pct=100
     f=$(( pct * w / 100 ))
     for (( i = 0; i < w; i++ )); do if (( i < f )); then bar+="█"; else bar+="░"; fi; done
-    (( pct >= 70 )) && col="$Y"
+    (( pct >= 70 )) && col="$W"
     (( pct >= 90 )) && col="$R"
     printf '%b%s%b %s%%' "$col" "$bar" "$N" "$pct"
 }
@@ -445,7 +467,7 @@ mem_bar() {   # mem_bar <used_mb> <total_mb>
 svc_chip() {   # svc_chip <label> <optional 0|1> <unit> [unit...]   green = running
     local label="$1" opt="$2" u; shift 2
     for u in "$@"; do
-        if systemctl is-active --quiet "$u" 2>/dev/null; then printf '%b●%b %s' "$G" "$N" "$label"; return; fi
+        if systemctl is-active --quiet "$u" 2>/dev/null; then printf '%b●%b %s' "$C" "$N" "$label"; return; fi
     done
     if [[ "$opt" == 1 ]]; then printf '%b○ %s%b' "$D" "$label" "$N"; else printf '%b●%b %s' "$R" "$N" "$label"; fi
 }
@@ -680,13 +702,15 @@ domain_setup() {
     ui_in "Domain (e.g. vpn.example.com)" d
     d="${d,,}"; d="${d// /}"
     check_domain_dns "$d" || { pause; return; }
-    ui_in "Email for SSL notices (optional)" email
+    email=""
     info "Updating Nginx and requesting certificate (may take a minute)..."
     if issue_ssl "$d" "$email" >>"$LOG_FILE" 2>&1; then
         echo; ok "SSL installed for $d  (auto-renew is handled by certbot)"
     else
-        err "Certificate request failed. Last log lines:"; tail -8 "$LOG_FILE"
-        warn "Make sure ports 80 and 443 are open in your VPS provider's firewall."
+        if ! ssl_fail_hint; then
+            err "Certificate request failed. Last log lines:"; tail -8 "$LOG_FILE"
+            warn "Make sure ports 80 and 443 are open in your VPS provider's firewall."
+        fi
     fi
     pause
 }
@@ -696,6 +720,7 @@ domain_setup() {
 # ============================================================================
 main_menu() {
     local c
+    STEP_T=0
     while true; do
         draw_header
         ui_opts "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks" "6:Settings" "7:UDP Custom" "8:SlowDNS" "0:Exit"
@@ -2132,10 +2157,10 @@ setup_v2_components() {
 #    ok / err / warn / info              SUCCESS green, ERROR red, WARNING yellow, INFO blue
 #    confirm "Question?" / pause
 # ============================================================================
-ok()   { echo -e "  ${G}●${N} ${G}SUCCESS${N}  $*"; }
+ok()   { echo -e "  ${C}●${N} ${W}SUCCESS${N}  $*"; }
 err()  { echo -e "  ${R}●${N} ${R}ERROR${N}    $*"; }
-warn() { echo -e "  ${Y}●${N} ${Y}WARNING${N}  $*"; }
-info() { echo -e "  ${B}●${N} ${B}INFO${N}     $*"; }
+warn() { echo -e "  ${R}●${N} ${W}WARNING${N}  $*"; }
+info() { echo -e "  ${Y}●${N} ${C}INFO${N}     $*"; }
 
 ui_cols() {
     local c; c="$(tput cols 2>/dev/null)"
@@ -2154,7 +2179,7 @@ ui_row()  { printf "  ${Y}│${N} %b\n" "$*"; }
 
 ui_gradient() {   # ui_gradient "plain text"  -> per-letter gradient (256 colours) or plain green
     local t="$1" i n=${#1} k
-    local -a pal=(51 45 39 75 111 147 183 177 171 207 201)
+    local -a pal=(196 203 210 217 231 195 153 117 75 39 33)
     if (( HC == 1 && n > 0 )); then
         for (( i = 0; i < n; i++ )); do
             k=$(( i * ${#pal[@]} / n ))
@@ -2173,11 +2198,26 @@ _ui_boxline() {   # _ui_boxline "<plain text>" "<coloured text>"   centred line 
     printf "  ${Y}│${N}%*s%b%*s${Y}│${N}\n" "$lp" "" "$colored" "$rp" ""
 }
 
+_ui_logo() {   # 3-row block logo, every row is exactly 33 characters
+    local -a le=("█▀▀" "█▀▀" "▀▀▀") ly=("█ █" "▀█▀" " ▀ ") la=("▄▀▄" "█▀█" "▀ ▀") ld=("█▀▄" "█ █" "▀▀ ")
+    local -a lt=("▀█▀" " █ " " ▀ ") lc=("█▀▀" "█  " "▀▀▀") lh=("█ █" "█▀█" "▀ ▀")
+    local r
+    for r in 0 1 2; do
+        printf '%s %s %s %s   %s %s %s %s\n' "${le[r]}" "${ly[r]}" "${la[r]}" "${ld[r]}" "${lt[r]}" "${le[r]}" "${lc[r]}" "${lh[r]}"
+    done
+}
+
 ui_banner() {
-    local iw logo="E Y A D   T E C H" sub="SSH | V2RAY | UDP | SLOWDNS"
-    iw=$(( $(ui_cols) - 6 ))
+    local iw sub="SSH | V2RAY | UDP | SLOWDNS" row blank
+    iw=$(( $(ui_cols) - 6 )); printf -v blank '%33s' ''
     printf "  ${Y}╭%s╮${N}\n" "$(_ui_dash "$iw")"
-    _ui_boxline "$logo" "$(ui_gradient "$logo")"
+    if (( iw >= 35 )) && [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]]; then
+        _ui_boxline "" ""
+        while IFS= read -r row; do _ui_boxline "$blank" "$(ui_gradient "$row")"; done < <(_ui_logo)
+        _ui_boxline "" ""
+    else
+        _ui_boxline "E Y A D   T E C H" "$(ui_gradient "E Y A D   T E C H")"
+    fi
     _ui_boxline "$sub" "${D}${sub}${N}"
     printf "  ${Y}╰%s╯${N}\n" "$(_ui_dash "$iw")"
 }
@@ -2188,8 +2228,8 @@ ui_page() {   # ui_page "SECTION TITLE"
     clear
     ui_banner
     printf "  ${G}●${N} ${D}IP${N} ${W}%s${N}    ${M}◈${N} ${D}DOMAIN${N} ${W}%s${N}\n\n" "$ip" "$dom"
-    n=$(( $(ui_cols) - 9 - ${#title} )); (( n < 3 )) && n=3
-    printf "  ${Y}╭─${N} ${M}◆${N} ${W}%s${N} ${Y}%s${N}\n" "$title" "$(_ui_dash "$n")"
+    n=$(( $(ui_cols) - 11 - ${#title} )); (( n < 3 )) && n=3
+    printf "  ${Y}╭─${N} ${BGC} %s ${N} ${Y}%s${N}\n" "$title" "$(_ui_dash "$n")"
     echo
 }
 draw_header_mini() { ui_page "EYAD TECH"; }   # kept for old call sites
@@ -2319,12 +2359,27 @@ refresh_nginx() {
     haproxy_apply
 }
 
+ssl_fail_hint() {   # explains clearly when Let's Encrypt refused because of its rate limit
+    local retry
+    grep -q 'too many certificates' "$LOG_FILE" 2>/dev/null || return 1
+    retry="$(grep -oE 'retry after [0-9-]+ [0-9:]+ UTC' "$LOG_FILE" | tail -1 | sed 's/retry after //')"
+    err "Let's Encrypt limit reached: max 5 certificates per week for the same domain name."
+    info "Try this same domain again after: ${W}${retry:-a few days}${N}"
+    info "Or use a ${W}different sub-domain now${N} (e.g. vpn2.yourdomain.com) - every new name has its own limit."
+    return 0
+}
+
 issue_ssl() {   # issue_ssl <domain> [email]
     local d="$1" email="$2" prev
     local -a mail_opt=(--register-unsafely-without-email)
     [[ -n "$email" ]] && mail_opt=(-m "$email")
     prev="$(get_domain)"
     mkdir -p /var/www/eyad-acme
+    # a valid certificate for this exact domain already exists (e.g. earlier attempts): reuse it, no new request
+    if [[ -s "/etc/letsencrypt/live/$d/fullchain.pem" ]] \
+       && openssl x509 -checkend 604800 -noout -in "/etc/letsencrypt/live/$d/fullchain.pem" >/dev/null 2>&1; then
+        write_nginx_conf "$d" && echo "$d" > "$DOMAIN_FILE" && { haproxy_apply; return $?; }
+    fi
     if write_nginx_conf "$d" &&
        certbot certonly --webroot -w /var/www/eyad-acme --cert-name "$d" -d "$d" \
            --non-interactive --agree-tos "${mail_opt[@]}"; then
