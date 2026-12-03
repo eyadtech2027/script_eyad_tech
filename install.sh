@@ -3653,14 +3653,26 @@ sdns_nshost()    { cat "$SDNS_HOST_FILE" 2>/dev/null | tr -d '[:space:]'; }
 sdns_pub()       { cat "$SDNS_PUB" 2>/dev/null | tr -d '[:space:]'; }
 ssh_port_now()   { local p; p="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config 2>/dev/null)"; echo "${p:-22}"; }
 
+sdns_bin_works() {   # sdns_bin_works <binary> : makes a throw-away key and checks the server really starts and keeps running
+    local b="$1" d rc
+    [[ -x "$b" ]] || return 1
+    d="$(mktemp -d)"
+    "$b" -gen-key -privkey-file "$d/k" -pubkey-file "$d/p" >/dev/null 2>&1 \
+        || "$b" -gen-keypair -privkey-file "$d/k" -pubkey-file "$d/p" >/dev/null 2>&1
+    [[ -s "$d/k" ]] || { rm -rf "$d"; return 1; }
+    timeout 2 "$b" -udp 127.0.0.1:55300 -privkey-file "$d/k" test.example.com 127.0.0.1:22 >/dev/null 2>&1; rc=$?
+    rm -rf "$d"
+    (( rc == 124 ))     # 124 = still running when the timeout killed it = good
+}
+
 sdns_get_binary() {
     local goarch gobin tmp repo built=1 url
     case "$(uname -m)" in x86_64|amd64) goarch=amd64 ;; aarch64|arm64) goarch=arm64 ;; *) echo "unsupported CPU: $(uname -m)"; return 1 ;; esac
     mkdir -p "$SDNS_DIR"
     if [[ -s "$SDNS_BINURL_FILE" ]]; then       # 1) a prebuilt binary supplied by the owner
         url="$(head -1 "$SDNS_BINURL_FILE")"
-        if curl -fsSL --max-time 180 -o "$SDNS_BIN.tmp" "$url" && elf_ok "$SDNS_BIN.tmp"; then
-            chmod +x "$SDNS_BIN.tmp"; mv -f "$SDNS_BIN.tmp" "$SDNS_BIN"; return 0
+        if curl -fsSL --max-time 180 -o "$SDNS_BIN.tmp" "$url" && elf_ok "$SDNS_BIN.tmp" && chmod +x "$SDNS_BIN.tmp" && sdns_bin_works "$SDNS_BIN.tmp"; then
+            mv -f "$SDNS_BIN.tmp" "$SDNS_BIN"; return 0
         fi
         rm -f "$SDNS_BIN.tmp"
     fi
@@ -3678,8 +3690,10 @@ sdns_get_binary() {
     tmp="$(mktemp -d)"
     for repo in "${SDNS_REPOS[@]}"; do
         rm -rf "$tmp/src"
-        GIT_TERMINAL_PROMPT=0 timeout 180 git clone --depth 1 "$repo" "$tmp/src" || continue
-        if ( cd "$tmp/src/dnstt-server" && HOME="${HOME:-/root}" GOPATH="$tmp/gopath" GOCACHE="$tmp/gocache" GOFLAGS=-mod=mod GOPROXY="https://proxy.golang.org,direct" "$gobin" build -o "$SDNS_BIN.tmp" . ); then built=0; break; fi
+        GIT_TERMINAL_PROMPT=0 timeout 240 git clone "$repo" "$tmp/src" || continue
+        if ( cd "$tmp/src/dnstt-server" && HOME="${HOME:-/root}" GOPATH="$tmp/gopath" GOCACHE="$tmp/gocache" GOFLAGS=-mod=mod GOPROXY="https://proxy.golang.org,direct" "$gobin" build -o "$SDNS_BIN.tmp" . ) \
+           && chmod +x "$SDNS_BIN.tmp" && sdns_bin_works "$SDNS_BIN.tmp"; then built=0; break; fi
+        echo "built binary from $repo does not start correctly - trying the next source"
     done
     rm -rf "$tmp"
     (( built == 0 )) || return 1
@@ -3757,7 +3771,9 @@ sdns_start() {
     systemctl restart eyad-slowdns-nat || return 1
     systemctl restart eyad-slowdns || return 1
     sleep 2
-    [[ "$(systemctl show -p SubState --value eyad-slowdns 2>/dev/null)" == "running" ]]
+    if [[ "$(systemctl show -p SubState --value eyad-slowdns 2>/dev/null)" == "running" ]]; then return 0; fi
+    journalctl -u eyad-slowdns --no-pager -n 6 -o cat >>"$LOG_FILE" 2>&1
+    return 1
 }
 
 sdns_dns_check() {   # sdns_dns_check <tunnel-domain> <ns-host>   (warnings only - DNS can take time)
@@ -3798,7 +3814,7 @@ sdns_auto_install() {   # sdns_auto_install <main-domain>  -> tunnel t.<domain>,
     local ns="t.$1" host="tns.$1"
     valid_domain "$ns" && valid_domain "$host" || return 1
     mkdir -p "$SDNS_DIR"; chmod 755 "$SDNS_DIR"
-    [[ -x "$SDNS_BIN" ]] || sdns_get_binary || return 1
+    sdns_bin_works "$SDNS_BIN" || { rm -f "$SDNS_BIN"; sdns_get_binary || return 1; }
     [[ -s "$SDNS_KEY" && -s "$SDNS_PUB" ]] || sdns_gen_keys || return 1
     printf '%s' "$ns" > "$SDNS_NS_FILE"; printf '%s' "$host" > "$SDNS_HOST_FILE"
     sdns_write_units "$ns" || return 1
@@ -3848,7 +3864,8 @@ sdns_do_install() {
         warn "Another program listens on public UDP 53 - it will lose external queries (the redirect takes priority)."
     fi
     : >> "$LOG_FILE"; mkdir -p "$SDNS_DIR"; chmod 755 "$SDNS_DIR"
-    if [[ ! -x "$SDNS_BIN" ]]; then
+    if ! sdns_bin_works "$SDNS_BIN"; then
+        rm -f "$SDNS_BIN"
         info "Building dnstt-server (Go toolchain + source) - 1 to 3 minutes."
         run_step "Getting dnstt-server" sdns_get_binary || { err "Could not get dnstt-server. See $LOG_FILE"; pause; return; }
     fi
