@@ -118,14 +118,21 @@ load_server_info() {
 
 get_ip() { load_server_info; echo "$SERVER_IP"; }
 
+clean_domain() {   # lower-case, strip spaces, http(s)://, paths, ports and trailing dots
+    local d="${1,,}"
+    d="${d//[[:space:]]/}"; d="${d#http://}"; d="${d#https://}"; d="${d%%/*}"; d="${d%%:*}"; d="${d%.}"
+    printf '%s' "$d"
+}
 valid_domain() { [[ "$1" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]]; }
 
 # returns 0 only if the domain's A record points to this server
 check_domain_dns() {
-    local d="$1" ip resolved
+    local d="$1" ip resolved ns
     valid_domain "$d" || { err "Invalid domain format."; return 1; }
     ip="$(get_ip)"
-    resolved="$(dig +short A "$d" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')"
+    # ask the local resolver AND public ones (a fresh record may still be negatively cached locally)
+    resolved="$(for ns in "" @1.1.1.1 @8.8.8.8; do dig +short +time=3 +tries=1 A "$d" $ns 2>/dev/null; done \
+        | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -u)"
     if grep -qx "$ip" <<< "$resolved"; then
         ok "DNS check passed ($d -> $ip)"; return 0
     fi
@@ -404,7 +411,7 @@ ask_install_domain() {
         else
             ui_in "Domain (e.g. vpn.example.com)" d || { err "No input."; exit 1; }
         fi
-        d="${d,,}"; d="${d// /}"
+        d="$(clean_domain "$d")"
         if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; break; fi
         echo; warn "Fix the DNS record then try again (Ctrl+C to cancel)."
     done
@@ -700,7 +707,7 @@ domain_setup() {
     local d email
     ui_page "DOMAIN & SSL  ›  SET MAIN DOMAIN"
     ui_in "Domain (e.g. vpn.example.com)" d
-    d="${d,,}"; d="${d// /}"
+    d="$(clean_domain "$d")"
     check_domain_dns "$d" || { pause; return; }
     email=""
     info "Updating Nginx and requesting certificate (may take a minute)..."
@@ -1210,7 +1217,7 @@ dm_add() {
     local d
     ui_page "Add extra domain"
     [[ -z "$(get_domain)" ]] && { err "Set the main domain first (option 1)."; pause; return; }
-    ui_in "Extra domain" d; d="${d,,}"; d="${d// /}"
+    ui_in "Extra domain" d; d="$(clean_domain "$d")"
     domains_all | grep -qx "$d" && { err "Domain already added."; pause; return; }
     check_domain_dns "$d" || { pause; return; }
     echo "$d" >> "$APP_DIR/domains"
