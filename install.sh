@@ -3781,8 +3781,12 @@ sdns_dns_check() {   # sdns_dns_check <tunnel-domain> <ns-host>   (warnings only
     ip="$(get_ip)"
     a="$(dig +short A "$h" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -1)"
     if [[ "$a" == "$ip" ]]; then ok "A    $h → $ip"; else warn "A record of $h is '${a:-missing}' (must be $ip)"; good=1; fi
-    parent="${t#*.}"
-    pns="$(dig +short NS "$parent" 2>/dev/null | head -1)"
+    parent="${t#*.}"; pns=""     # nearest parent that really is a DNS zone (vpn2.example.com is only a host, example.com is the zone)
+    while [[ "$parent" == *.* ]]; do
+        pns="$(dig +short NS "$parent" 2>/dev/null | head -1)"
+        [[ -n "$pns" ]] && break
+        parent="${parent#*.}"
+    done
     ref=""
     [[ -n "$pns" ]] && ref="$(dig +norecurse +noall +authority NS "$t" @"$pns" 2>/dev/null | awk '$4=="NS"{print $5}' | head -1 | sed 's/\.$//')"
     if [[ "${ref,,}" == "${h,,}" && -n "$ref" ]]; then ok "NS   $t → $h"; else warn "NS record of $t is '${ref:-missing}' (must point to $h)"; good=1; fi
