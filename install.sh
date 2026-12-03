@@ -423,7 +423,7 @@ full_install() {
     clear
     ui_banner
     echo -e "  ${W}INSTALLER${N}\n"
-    : > "$LOG_FILE"; STEP_N=0; STEP_T=10
+    : > "$LOG_FILE"; STEP_N=0; STEP_T=12
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
     ask_install_domain
     run_step "Updating system & installing packages" install_packages || return 1
@@ -437,6 +437,12 @@ full_install() {
         if ! ssl_fail_hint; then warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE"; fi
         warn "Retry later: menu -> 6) Domain Setup (check ports 80/443 at your VPS provider)."
     fi
+    if ! udp_available || ! udpc_installed; then
+        run_step "UDP Custom (HTTP Custom)" udpc_auto_install || warn "UDP Custom skipped - retry from menu → 7."
+    fi
+    if [[ -n "$INSTALL_DOMAIN" ]] && ! sdns_installed; then
+        run_step "SlowDNS (dnstt, takes 1-3 min)" sdns_auto_install "$INSTALL_DOMAIN" || warn "SlowDNS skipped - retry from menu → 8."
+    fi
     if ! run_step "Installing 'menu' shortcut + cron" install_shortcut; then
         warn "Shortcut not installed (check SCRIPT_URL). You can still run this script directly."
     fi
@@ -444,7 +450,12 @@ full_install() {
     touch "$FLAG_FILE"; echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
     echo
     ok "Installation finished. Type ${W}menu${N} any time to open the panel."
-    info "Optional protocols: main menu → 7 (UDP Custom) and 8 (SlowDNS)."
+    if udpc_installed; then info "UDP Custom ready  ·  client format: ${W}${INSTALL_DOMAIN}:1-65535@user:pass${N}"; fi
+    if sdns_installed; then
+        echo; info "SlowDNS is installed. Add these 2 DNS records so it can work:"
+        sdns_records_box "$(sdns_ns)" "$(sdns_nshost)"
+        info "Public key: ${W}$(sdns_pub)${N}  ${D}(also in menu → 8)${N}"
+    fi
     sleep 2
 }
 
@@ -2372,7 +2383,7 @@ ssl_fail_hint() {   # explains clearly when Let's Encrypt refused because of its
     retry="$(grep -oE 'retry after [0-9-]+ [0-9:]+ UTC' "$LOG_FILE" | tail -1 | sed 's/retry after //')"
     err "Let's Encrypt limit reached: max 5 certificates per week for the same domain name."
     info "Try this same domain again after: ${W}${retry:-a few days}${N}"
-    info "Or use a ${W}different sub-domain now${N} (e.g. vpn2.yourdomain.com) - every new name has its own limit."
+    info "Or use another sub-domain now: ${W}vpn2.yourdomain.com${N}"
     return 0
 }
 
@@ -3409,6 +3420,12 @@ udpc_install() {   # udpc_install <port>
     return 0
 }
 
+udpc_auto_install() {   # used by the main installer: default port, no questions
+    case "$(uname -m)" in x86_64|amd64) ;; *) echo "UDP Custom binary exists only for x86_64"; return 1 ;; esac
+    ss -Hulnp "( sport = :${UDPC_DEFAULT_PORT} )" 2>/dev/null | grep -q . && { echo "UDP port ${UDPC_DEFAULT_PORT} is busy"; return 1; }
+    udpc_download && udpc_configure "$UDPC_DEFAULT_PORT" && udpc_start
+}
+
 udpc_uninstall() {
     systemctl disable --now udp-custom >/dev/null 2>&1
     rm -f "$UDPC_UNIT"; rm -rf "$UDPC_DIR"; rm -f "$UDPC_EXCL_FILE" "$UDPC_URL_FILE"
@@ -3426,7 +3443,12 @@ udpc_do_install() {
         [[ "$UDP_SVC" == "udp-custom" ]] || systemctl disable --now "$UDP_SVC" >/dev/null 2>&1
     fi
     udpc_installed && systemctl stop udp-custom >/dev/null 2>&1
-    ask_num "Listen port (UDP)" "${UDPC_DEFAULT_PORT}" 1 65535 || { pause; return; }; port="$NUM"
+    info "This is only the server's own UDP port. The client chooses the 1-65535 range by itself."
+    ui_in "Server UDP port [${UDPC_DEFAULT_PORT}] (press ENTER)" port
+    if [[ ! "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+        [[ -n "$port" ]] && warn "\"$port\" is not a single port - using ${UDPC_DEFAULT_PORT}."
+        port="${UDPC_DEFAULT_PORT}"
+    fi
     if ss -Hulnp "( sport = :$port )" 2>/dev/null | grep -q .; then
         err "UDP port $port is already in use by another program."; pause; return
     fi
@@ -3682,6 +3704,18 @@ sdns_show_info() {
     ui_row "${Y}DNS       ${N} ${W}8.8.8.8 / 1.1.1.1${N}  ${D}(or the operator's DNS)${N}"
     ui_row "${Y}LOGIN     ${N} ${W}any SSH account of this panel${N}"
     ui_bot
+}
+
+sdns_auto_install() {   # sdns_auto_install <main-domain>  -> tunnel t.<domain>, name-server tns.<domain>
+    local ns="t.$1" host="tns.$1"
+    valid_domain "$ns" && valid_domain "$host" || return 1
+    mkdir -p "$SDNS_DIR"; chmod 755 "$SDNS_DIR"
+    [[ -x "$SDNS_BIN" ]] || sdns_get_binary || return 1
+    [[ -s "$SDNS_KEY" && -s "$SDNS_PUB" ]] || sdns_gen_keys || return 1
+    printf '%s' "$ns" > "$SDNS_NS_FILE"; printf '%s' "$host" > "$SDNS_HOST_FILE"
+    sdns_write_units "$ns" || return 1
+    sdns_firewall open
+    sdns_start
 }
 
 sdns_do_install() {
