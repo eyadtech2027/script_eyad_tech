@@ -412,6 +412,7 @@ ask_install_domain() {
             ui_in "Domain (e.g. vpn.example.com)" d || { err "No input."; exit 1; }
         fi
         d="$(clean_domain "$d")"
+        if cf_ask_token "$d"; then cf_main_record "$d"; fi
         if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; break; fi
         echo; warn "Fix the DNS record then try again (Ctrl+C to cancel)."
     done
@@ -426,6 +427,7 @@ full_install() {
     : > "$LOG_FILE"; STEP_N=0; STEP_T=12
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
     ask_install_domain
+    [[ -n "$CF_ZONE" ]] && STEP_T=$(( STEP_T + 1 ))
     run_step "Updating system & installing packages" install_packages || return 1
     run_step "Installing Xray-core"                  install_xray     || return 1
     run_step "Configuring SSH (password login)"      configure_ssh    || return 1
@@ -438,10 +440,11 @@ full_install() {
         warn "Retry later: menu -> 6) Domain Setup (check ports 80/443 at your VPS provider)."
     fi
     if ! udp_available || ! udpc_installed; then
-        run_step "UDP Custom (HTTP Custom)" udpc_auto_install || warn "UDP Custom skipped - retry from menu → 7."
+        run_step "UDP Custom (HTTP Custom)" udpc_auto_install || { warn "UDP Custom skipped - retry from menu → 7."; tail -n 5 "$LOG_FILE" | cut -c1-110 | sed 's/^/      /'; }
     fi
     if [[ -n "$INSTALL_DOMAIN" ]] && ! sdns_installed; then
-        run_step "SlowDNS (dnstt, takes 1-3 min)" sdns_auto_install "$INSTALL_DOMAIN" || warn "SlowDNS skipped - retry from menu → 8."
+        run_step "SlowDNS (dnstt, takes 1-3 min)" sdns_auto_install "$INSTALL_DOMAIN" && [[ -n "$CF_ZONE" ]] && { run_step "Cloudflare DNS records (SlowDNS)" cf_setup_slowdns "$(sdns_ns)" "$(sdns_nshost)" || warn "Add the SlowDNS records manually (shown below)."; }
+        sdns_installed || { warn "SlowDNS skipped - retry from menu → 8."; tail -n 6 "$LOG_FILE" | cut -c1-110 | sed 's/^/      /'; }
     fi
     if ! run_step "Installing 'menu' shortcut + cron" install_shortcut; then
         warn "Shortcut not installed (check SCRIPT_URL). You can still run this script directly."
@@ -719,6 +722,7 @@ domain_setup() {
     ui_page "DOMAIN & SSL  ›  SET MAIN DOMAIN"
     ui_in "Domain (e.g. vpn.example.com)" d
     d="$(clean_domain "$d")"
+    if cf_ask_token "$d"; then cf_main_record "$d"; fi
     check_domain_dns "$d" || { pause; return; }
     email=""
     info "Updating Nginx and requesting certificate (may take a minute)..."
@@ -2274,7 +2278,7 @@ ui_opts() {   # ui_opts "1:Create user" "2:Delete user" ... "0:Back"
     [[ -n "$left" ]] && printf "  ${Y}│${N} %s\n" "$left"
     if [[ -n "$zero" ]]; then
         printf "  ${Y}├%s${N}\n" "$(ui_hr)"
-        printf "  ${Y}│${N} ${R}%3s ✕ %s${N}\n" "0" "$zero"
+        printf "  ${Y}│${N} ${R}%3s < %s${N}\n" "0" "$zero"
     fi
     ui_bot
 }
@@ -2598,30 +2602,34 @@ ssh_formats() {     # ssh_formats <user> <pass>  -> prints 3 verified blocks, se
     r2="$(ssl_ssh_probe 127.0.0.1 443 "$host" send)"
     echo
     ui_top
-    if [[ "$r1" == OK* ]]; then ui_row "${W}SSH WS${N}   ${G}✔ VERIFIED${N}  (port 80, WebSocket → SSH)"
-    else ui_row "${W}SSH WS${N}   ${R}✖ NOT WORKING${N}  ${r1}"; fi
+    if [[ "$r1" == OK* ]]; then ui_row "${W}SSH WS${N}   ${G}● VERIFIED${N}  (port 80, WebSocket → SSH)"
+    else ui_row "${W}SSH WS${N}   ${R}○ NOT WORKING${N}  ${r1}"; fi
     ui_val "$G" "$FMT_WS"
     ui_sep
-    if [[ "$r2" == OK* ]]; then ui_row "${W}SSL${N}      ${G}✔ VERIFIED${N}  (port 443, SSH inside TLS)"
-    else ui_row "${W}SSL${N}      ${R}✖ NOT WORKING${N}  ${r2}"; ui_row "${Y}fix: menu → 6 → 6 (DOMAIN & SSL), then SERVER TOOLS → self-test${N}"; fi
+    if [[ "$r2" == OK* ]]; then ui_row "${W}SSL${N}      ${G}● VERIFIED${N}  (port 443, SSH inside TLS)"
+    else ui_row "${W}SSL${N}      ${R}○ NOT WORKING${N}  ${r2}"; ui_row "${Y}fix: menu → 6 → 6 (DOMAIN & SSL), then SERVER TOOLS → self-test${N}"; fi
     ui_val "$G" "$FMT_SSL"
     ui_sep
     if udp_available; then
         FMT_UDP="${host}:1-65535@${u}:${p}"
-        ui_row "${W}UDP${N}      ${G}✔ SERVICE ACTIVE${N}  (${UDP_SVC})"
+        ui_row "${W}UDP${N}      ${G}● SERVICE ACTIVE${N}  (${UDP_SVC})"
         ui_val "$G" "$FMT_UDP"
         ui_row "${Y}1-65535 is a port RANGE for the client, not a list of open ports.${N}"
     else
-        ui_row "${W}UDP${N}      ${Y}✖ NOT AVAILABLE${N}  no UDP Custom service is installed here"
+        ui_row "${W}UDP${N}      ${Y}○ NOT AVAILABLE${N}  no UDP Custom service is installed here"
         ui_row "${Y}Install it from the main menu → 7 (UDP CUSTOM).${N}"
     fi
     ui_sep
     if sdns_available; then
         FMT_SDNS="NS: $(sdns_ns)"$'\n'"KEY: $(sdns_pub)"$'\n'"USER: ${u}"$'\n'"PASS: ${p}"
-        ui_row "${W}SlowDNS${N}  ${G}✔ SERVICE ACTIVE${N}  (DNS tunnel → SSH)"
+        ui_row "${W}SlowDNS${N}  ${G}● SERVICE ACTIVE${N}  (DNS tunnel → SSH)"
         while IFS= read -r l; do ui_val "$G" "$l"; done <<<"$FMT_SDNS"
     else
-        ui_row "${W}SlowDNS${N}  ${Y}✖ NOT AVAILABLE${N}  not installed here (main menu → 8)"
+        if sdns_installed; then
+            ui_row "${W}SlowDNS${N}  ${R}○ STOPPED${N}  installed but not running (menu → 8 → 3)"
+        else
+            ui_row "${W}SlowDNS${N}  ${Y}○ NOT AVAILABLE${N}  not installed here (menu → 8)"
+        fi
     fi
     ui_bot
 }
@@ -2716,8 +2724,8 @@ ssh_conn_info() {
     ui_row "${G}GET /ssh-ws HTTP/1.1[crlf]Host: ${host}[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]${N}"
     ui_sep
     if tls_up; then
-        ui_row "${G}✔${N} Port 443: SSL/TLS (SNI = ${host})  → SSH directly, no payload needed"
-        ui_row "${G}✔${N} Port 443: SSL/TLS + payload above also works"
+        ui_row "${G}●${N} Port 443: SSL/TLS (SNI = ${host})  → SSH directly, no payload needed"
+        ui_row "${G}●${N} Port 443: SSL/TLS + payload above also works"
     else
         ui_row "${Y}⚠ Port 443 is closed: no SSL certificate yet (menu → 6 → 6 → 1)${N}"
     fi
@@ -2746,11 +2754,11 @@ udp_menu() {
     while true; do
         ui_page "SSH  ›  UDP"
         ui_top
-        if udp_available; then ui_row "${G}✔${N} UDP Custom service: ${W}${UDP_SVC}${N} (active)"
-        else ui_row "${Y}✖${N} UDP Custom (DOMAIN:1-65535@user:pass): ${Y}not installed${N}"
+        if udp_available; then ui_row "${G}●${N} UDP Custom service: ${W}${UDP_SVC}${N} (active)"
+        else ui_row "${Y}○${N} UDP Custom (DOMAIN:1-65535@user:pass): ${Y}not installed${N}"
              ui_row "  Install it from the main menu → 7 (UDP CUSTOM)."; fi
-        if systemctl is-active --quiet eyad-udpgw 2>/dev/null; then ui_row "${G}✔${N} UDPGW (UDP over SSH): ${W}127.0.0.1:7300${N} (active)"
-        else ui_row "${Y}✖${N} UDPGW (UDP over SSH): not running"; fi
+        if systemctl is-active --quiet eyad-udpgw 2>/dev/null; then ui_row "${G}●${N} UDPGW (UDP over SSH): ${W}127.0.0.1:7300${N} (active)"
+        else ui_row "${Y}○${N} UDPGW (UDP over SSH): not running"; fi
         ui_bot; echo
         info "UDPGW lets SSH accounts carry UDP (calls / games) when the app's UDPGW is 127.0.0.1:7300."
         echo
@@ -3308,6 +3316,82 @@ haproxy_apply() {   # (re)build the TLS front end; never leaves 443 closed when 
 }
 
 # ============================================================================
+#  CLOUDFLARE API (optional) - creates the DNS records for you.
+#  The token is kept in memory only (never written to disk or to the log).
+# ============================================================================
+CF_TOKEN=""; CF_ZONE=""; CF_ZONE_NAME=""; CF_SKIPPED=0
+
+cf_api() {   # cf_api METHOD /path [json-body]
+    local m="$1" path="$2" body="${3:-}"
+    local -a args=(-sS --max-time 25 -X "$m" -K - -H "Content-Type: application/json")
+    [[ -n "$body" ]] && args+=(--data "$body")
+    printf 'header = "Authorization: Bearer %s"\n' "$CF_TOKEN" | curl "${args[@]}" "https://api.cloudflare.com/client/v4$path"
+}
+cf_ok() { grep -q '"success":true' <<<"$1"; }
+cf_first_id() { grep -oE '"id":"[a-f0-9]{32}"' <<<"$1" | head -1 | cut -d'"' -f4; }
+
+cf_find_zone() {   # cf_find_zone <name>  -> CF_ZONE ; rc 0 found, 1 not found, 2 token rejected
+    local d="$1" r id
+    CF_ZONE=""; CF_ZONE_NAME=""
+    while [[ "$d" == *.* ]]; do
+        r="$(cf_api GET "/zones?name=$d&status=active")"
+        cf_ok "$r" || return 2
+        id="$(cf_first_id "$r")"
+        if [[ -n "$id" ]]; then CF_ZONE="$id"; CF_ZONE_NAME="$d"; return 0; fi
+        d="${d#*.}"
+    done
+    return 1
+}
+
+cf_upsert() {   # cf_upsert <A|NS> <name> <content>   (DNS only, never proxied)
+    local type="$1" name="$2" content="$3" r id body
+    body="$(printf '{"type":"%s","name":"%s","content":"%s","ttl":120,"proxied":false}' "$type" "$name" "$content")"
+    r="$(cf_api GET "/zones/$CF_ZONE/dns_records?type=$type&name=$name")"
+    cf_ok "$r" || { echo "Cloudflare: ${r:0:200}"; return 1; }
+    id="$(cf_first_id "$r")"
+    if [[ -n "$id" ]]; then r="$(cf_api PUT "/zones/$CF_ZONE/dns_records/$id" "$body")"
+    else r="$(cf_api POST "/zones/$CF_ZONE/dns_records" "$body")"; fi
+    cf_ok "$r" || { echo "Cloudflare: ${r:0:300}"; return 1; }
+}
+
+cf_setup_slowdns() {   # cf_setup_slowdns <tunnel-domain> <ns-host>
+    local ip; ip="$(get_ip)"
+    cf_upsert A  "$2" "$ip" || return 1
+    cf_upsert NS "$1" "$2"  || return 1
+}
+
+cf_ask_token() {   # cf_ask_token <name>  -> 0 when connected (CF_ZONE set), 1 when skipped / failed
+    local t rc
+    [[ -n "$CF_TOKEN" && -n "$CF_ZONE" ]] && return 0
+    (( CF_SKIPPED )) && return 1
+    echo
+    ui_top
+    ui_row "${W}Optional: automatic DNS with Cloudflare${N}"
+    ui_row "${D}Paste an API token (Zone > DNS > Edit) or press ENTER to skip.${N}"
+    ui_row "${D}Create it: dash.cloudflare.com > Profile > API Tokens > Edit zone DNS${N}"
+    ui_bot
+    read -rsp "$(printf '%b' "  ${C}›${N} Cloudflare token ${Y}:${N} ")" t; echo
+    t="${t//[[:space:]]/}"
+    if [[ -z "$t" ]]; then CF_SKIPPED=1; return 1; fi
+    CF_TOKEN="$t"
+    cf_find_zone "$1"; rc=$?
+    if (( rc == 0 )); then ok "Cloudflare connected  (zone: ${CF_ZONE_NAME})"; return 0; fi
+    CF_TOKEN=""; CF_ZONE=""; CF_SKIPPED=1
+    if (( rc == 2 )); then err "Cloudflare rejected the token (needs Zone Read + DNS Edit)."
+    else err "Zone for $1 was not found in this Cloudflare account."; fi
+    info "Continuing with the manual DNS method."
+    return 1
+}
+
+cf_main_record() {   # cf_main_record <domain> : A record -> this server, then wait until it resolves
+    local out i
+    out="$(cf_upsert A "$1" "$(get_ip)")" || { warn "Could not create the A record: $out"; return 1; }
+    ok "A record created:  $1 → $(get_ip)"
+    for i in 1 2 3 4 5 6; do check_domain_dns "$1" >/dev/null 2>&1 && return 0; sleep 5; done
+    return 0
+}
+
+# ============================================================================
 #  UDP CUSTOM  -  client format  DOMAIN:1-65535@user:pass
 #  Third-party closed-source binary (the same one every UDP-Custom script uses).
 #  Users are the normal SSH accounts of this panel (the tunnel carries SSH).
@@ -3594,8 +3678,8 @@ sdns_get_binary() {
     tmp="$(mktemp -d)"
     for repo in "${SDNS_REPOS[@]}"; do
         rm -rf "$tmp/src"
-        git clone --depth 1 "$repo" "$tmp/src" || continue
-        if ( cd "$tmp/src/dnstt-server" && GOPATH="$tmp/gopath" GOCACHE="$tmp/gocache" GOFLAGS=-mod=mod "$gobin" build -o "$SDNS_BIN.tmp" . ); then built=0; break; fi
+        GIT_TERMINAL_PROMPT=0 timeout 180 git clone --depth 1 "$repo" "$tmp/src" || continue
+        if ( cd "$tmp/src/dnstt-server" && HOME="${HOME:-/root}" GOPATH="$tmp/gopath" GOCACHE="$tmp/gocache" GOFLAGS=-mod=mod GOPROXY="https://proxy.golang.org,direct" "$gobin" build -o "$SDNS_BIN.tmp" . ); then built=0; break; fi
     done
     rm -rf "$tmp"
     (( built == 0 )) || return 1
@@ -3603,7 +3687,11 @@ sdns_get_binary() {
 }
 
 sdns_gen_keys() {
-    "$SDNS_BIN" -gen-keypair -privkey-file "$SDNS_KEY" -pubkey-file "$SDNS_PUB" || return 1
+    local flag
+    for flag in -gen-key -gen-keypair; do      # official dnstt uses -gen-key; some forks use -gen-keypair
+        rm -f "$SDNS_KEY" "$SDNS_PUB"
+        "$SDNS_BIN" "$flag" -privkey-file "$SDNS_KEY" -pubkey-file "$SDNS_PUB" && [[ -s "$SDNS_KEY" && -s "$SDNS_PUB" ]] && break
+    done
     [[ -s "$SDNS_KEY" && -s "$SDNS_PUB" ]] || return 1
     chown nobody:nogroup "$SDNS_KEY" "$SDNS_PUB"; chmod 600 "$SDNS_KEY"; chmod 644 "$SDNS_PUB"
 }
@@ -3729,9 +3817,18 @@ sdns_do_install() {
         warn "SlowDNS is already installed (NS: $(sdns_ns))."
         confirm "Reinstall / change the domain? (the public key is kept)" || { pause; return; }
     fi
-    ui_in "Tunnel domain (NS), e.g. t.example.com" ns
-    ns="${ns,,}"; ns="${ns// /}"
+    local dd def_ns; dd="$(get_domain)"; def_ns=""; [[ -n "$dd" ]] && def_ns="t.${dd}"
+    ui_top
+    ui_row "${R}Do NOT use your main domain${N} ${D}(${dd:-vpn.example.com})${N} - the tunnel needs its own sub-domain."
+    ui_bot
+    ui_in "Tunnel domain${def_ns:+ [$def_ns]}" ns
+    ns="$(clean_domain "${ns:-$def_ns}")"
     valid_domain "$ns" || { err "Invalid domain."; pause; return; }
+    if [[ -n "$dd" && ( "$ns" == "$dd" || "$dd" == *".$ns" ) ]]; then
+        err "The tunnel domain must be a NEW sub-domain, e.g. ${W}t.${dd}${N}"
+        info "Using $ns would send ALL its traffic to the DNS tunnel and break your VPN domain."
+        pause; return
+    fi
     root="${ns#*.}"; def="tns.${root}"
     ui_in "Name-server host [$def]" host
     host="${host:-$def}"; host="${host,,}"; host="${host// /}"
@@ -3739,8 +3836,13 @@ sdns_do_install() {
     if [[ "$host" == *".$ns" || "$host" == "$ns" ]]; then
         err "The name-server host must NOT be inside the tunnel domain."; pause; return
     fi
-    echo; sdns_records_box "$ns" "$host"; echo
-    confirm "Continue with the installation?" || { pause; return; }
+    echo
+    if cf_ask_token "$ns" && run_step "Creating DNS records in Cloudflare" cf_setup_slowdns "$ns" "$host"; then
+        :
+    else
+        sdns_records_box "$ns" "$host"; echo
+        confirm "Continue with the installation?" || { pause; return; }
+    fi
     echo
     if ss -Hulnp "( sport = :53 )" 2>/dev/null | grep -vE '127\.0\.0\.(53|54)' | grep -q .; then
         warn "Another program listens on public UDP 53 - it will lose external queries (the redirect takes priority)."
@@ -3751,7 +3853,7 @@ sdns_do_install() {
         run_step "Getting dnstt-server" sdns_get_binary || { err "Could not get dnstt-server. See $LOG_FILE"; pause; return; }
     fi
     if [[ ! -s "$SDNS_KEY" || ! -s "$SDNS_PUB" ]]; then
-        run_step "Generating key pair" sdns_gen_keys || { err "Key generation failed."; pause; return; }
+        run_step "Generating key pair" sdns_gen_keys || { err "Key generation failed:"; tail -n 5 "$LOG_FILE" | cut -c1-110 | sed 's/^/      /'; pause; return; }
     fi
     printf '%s' "$ns" > "$SDNS_NS_FILE"; printf '%s' "$host" > "$SDNS_HOST_FILE"
     run_step "Writing services (dnstt + 53→${SDNS_PORT} NAT)" sdns_write_units "$ns" || { pause; return; }
