@@ -516,7 +516,7 @@ draw_header() {
     _row "OWNER"   "$OWNER_NAME"
     ui_sep
     ui_row "$(svc_chip SSH 0 ssh sshd)   $(svc_chip WS 0 eyad-ws-ssh)   $(svc_chip NGINX 0 nginx)   $(svc_chip XRAY 0 xray)"
-    ui_row "$(svc_chip HAPROXY 1 haproxy)   $(svc_chip UDP 1 udp-custom udp_custom udpcustom)   $(svc_chip SLOWDNS 1 eyad-slowdns)"
+    ui_row "$(svc_chip HAPROXY 1 haproxy)   $(svc_chip UDP 1 udp-custom udp_custom udpcustom)   $(svc_chip SLOWDNS 1 eyad-slowdns)   $(svc_chip OVPN 1 openvpn-server@eyad-udp openvpn-server@eyad-tcp)"
     ui_sep
     ui_row "${D}ACCOUNTS${N}  ${W}SSH${N} ${G}$(count_ssh)${N}  ${W}VMESS${N} ${G}$(count_xray vmess-ws)${N}  ${W}VLESS${N} ${G}$(count_xray vless-ws)${N}  ${W}TROJAN${N} ${G}$(count_xray trojan-ws)${N}  ${W}SS${N} ${G}$(count_xray ss-ws)${N}"
     ui_bot
@@ -745,7 +745,7 @@ main_menu() {
     STEP_T=0
     while true; do
         draw_header
-        ui_opts "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks" "6:Settings" "7:UDP Custom" "8:SlowDNS" "0:Exit"
+        ui_opts "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks" "6:Settings" "7:UDP Custom" "8:SlowDNS" "9:OpenVPN" "0:Exit"
         ui_select c
         case "$c" in
             1) ssh_menu ;;
@@ -756,6 +756,7 @@ main_menu() {
             6) eyad_menu ;;
             7) udpc_menu ;;
             8) sdns_menu ;;
+            9) ovpn_menu ;;
             0) clear; exit 0 ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -3429,7 +3430,7 @@ UEOF
 }
 
 udpc_exclude_list() {   # 53 and 5300 are always excluded (SlowDNS) + the extra ports, unique and sorted
-    { echo 53; echo 5300; cat "$UDPC_EXCL_FILE" 2>/dev/null | tr ',' '\n' | tr -d ' '; } \
+    { echo 53; echo 5300; ovpn_port udp; cat "$UDPC_EXCL_FILE" 2>/dev/null | tr ',' '\n' | tr -d ' '; } \
         | awk '/^[0-9]+$/ && $1>=1 && $1<=65535 && !s[$1]++' | sort -n | paste -sd, -
 }
 
@@ -3491,6 +3492,7 @@ udpc_start() {
     systemctl enable udp-custom >/dev/null 2>&1
     systemctl restart udp-custom || return 1
     sleep 3
+    ovpn_nat_refresh
     [[ "$(systemctl show -p SubState --value udp-custom 2>/dev/null)" == "running" ]]
 }
 
@@ -3770,6 +3772,7 @@ sdns_start() {
     systemctl enable eyad-slowdns-nat eyad-slowdns >/dev/null 2>&1
     systemctl restart eyad-slowdns-nat || return 1
     systemctl restart eyad-slowdns || return 1
+    ovpn_nat_refresh
     sleep 2
     if [[ "$(systemctl show -p SubState --value eyad-slowdns 2>/dev/null)" == "running" ]]; then return 0; fi
     journalctl -u eyad-slowdns --no-pager -n 6 -o cat >>"$LOG_FILE" 2>&1
@@ -3932,6 +3935,295 @@ sdns_menu() {
                pause ;;
             7) ui_page "SLOWDNS  ›  LOGS"; journalctl -u eyad-slowdns --no-pager -n 40 -o short 2>/dev/null | cut -c1-150 | sed 's/^/  /'; pause ;;
             8) if confirm "Remove SlowDNS completely (keys included)?"; then sdns_do_uninstall; ok "Removed."; fi; pause ;;
+            0) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+
+# ============================================================================
+#  OPENVPN  (optional, UDP + TCP) - login = the panel's SSH accounts (PAM)
+#  Keys live in $APP_DIR/openvpn so the existing backup/restore includes them.
+# ============================================================================
+OVPN_PKI="$APP_DIR/openvpn"
+OVPN_DIR="/etc/openvpn/server"
+OVPN_PAM="/etc/pam.d/eyad-openvpn"
+OVPN_NAT_SCRIPT="/usr/local/bin/eyad-openvpn-nat"
+OVPN_NAT_UNIT="/etc/systemd/system/eyad-openvpn-nat.service"
+OVPN_SYSCTL="/etc/sysctl.d/99-eyad-openvpn.conf"
+OVPN_NET_UDP="10.8.0.0"
+OVPN_NET_TCP="10.9.0.0"
+
+ovpn_installed() { [[ -f "$OVPN_DIR/eyad-udp.conf" && -f "$OVPN_DIR/eyad-tcp.conf" ]]; }
+ovpn_port()      { awk '$1=="port"{print $2; exit}' "$OVPN_DIR/eyad-$1.conf" 2>/dev/null; }   # udp|tcp
+ovpn_running()   { systemctl is-active --quiet "openvpn-server@eyad-$1" 2>/dev/null; }
+
+# SlowDNS / UDP Custom add NAT rules of their own: keep the VPN exception on top
+ovpn_nat_refresh() { ovpn_installed && systemctl restart eyad-openvpn-nat >/dev/null 2>&1; return 0; }
+
+ovpn_make_keys() {   # idempotent: existing keys are kept, so old client files stay valid
+    mkdir -p "$OVPN_PKI" && chmod 700 "$OVPN_PKI" || return 1
+    [[ -s "$OVPN_PKI/ca.crt" && -s "$OVPN_PKI/server.crt" && -s "$OVPN_PKI/server.key" && -s "$OVPN_PKI/tc.key" ]] && return 0
+    (
+        umask 077
+        cd "$OVPN_PKI" || exit 1
+        openssl ecparam -genkey -name prime256v1 -noout -out ca.key &&
+        openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj "/CN=EYAD TECH CA" -out ca.crt &&
+        openssl ecparam -genkey -name prime256v1 -noout -out server.key &&
+        openssl req -new -key server.key -subj "/CN=eyad-server" -out server.csr &&
+        printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyAgreement\nextendedKeyUsage=serverAuth\n' > server.ext &&
+        openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -sha256 -days 3650 -extfile server.ext -out server.crt &&
+        rm -f server.csr server.ext &&
+        { openvpn --genkey secret tc.key 2>/dev/null || openvpn --genkey --secret tc.key; }
+    )
+}
+
+ovpn_write_pam() {   # only normal panel accounts (uid >= 1000); expiry and lock are enforced
+    cat > "$OVPN_PAM" <<'EOF'
+auth    requisite pam_succeed_if.so uid >= 1000 quiet
+auth    required  pam_unix.so
+account required  pam_unix.so
+EOF
+    chmod 644 "$OVPN_PAM"
+}
+
+ovpn_write_server() {   # ovpn_write_server <udp|tcp> <port>
+    local proto="$1" port="$2" p net dev plugin ver ciph="ncp-ciphers"
+    plugin="$(find /usr/lib -name openvpn-plugin-auth-pam.so 2>/dev/null | head -1)"
+    [[ -n "$plugin" ]] || { echo "openvpn PAM plugin not found"; return 1; }
+    ver="$(openvpn --version 2>/dev/null | awk 'NR==1{print $2}')"
+    [[ -n "$ver" && "$(printf '%s\n2.5\n' "$ver" | sort -V | head -1)" == "2.5" ]] && ciph="data-ciphers"
+    if [[ "$proto" == udp ]]; then p=udp; net="$OVPN_NET_UDP"; dev=eyadtun0
+    else p=tcp-server; net="$OVPN_NET_TCP"; dev=eyadtun1; fi
+    mkdir -p "$OVPN_DIR"
+    cat > "$OVPN_DIR/eyad-$proto.conf" <<EOF
+# generated by EYAD TECH
+port $port
+proto $p
+dev $dev
+dev-type tun
+ca $OVPN_PKI/ca.crt
+cert $OVPN_PKI/server.crt
+key $OVPN_PKI/server.key
+tls-crypt $OVPN_PKI/tc.key
+dh none
+ecdh-curve prime256v1
+tls-version-min 1.2
+cipher AES-256-GCM
+$ciph AES-256-GCM:AES-128-GCM
+auth SHA256
+plugin $plugin eyad-openvpn
+verify-client-cert none
+username-as-common-name
+topology subnet
+server $net 255.255.255.0
+push "redirect-gateway def1 bypass-dhcp"
+push "dhcp-option DNS 1.1.1.1"
+push "dhcp-option DNS 8.8.8.8"
+keepalive 10 120
+user nobody
+group nogroup
+persist-key
+persist-tun
+verb 3
+EOF
+    [[ "$proto" == udp ]] && echo "explicit-exit-notify 1" >> "$OVPN_DIR/eyad-$proto.conf"
+    chmod 600 "$OVPN_DIR/eyad-$proto.conf"
+}
+
+ovpn_write_nat() {
+    echo 'net.ipv4.ip_forward=1' > "$OVPN_SYSCTL"
+    sysctl -q -w net.ipv4.ip_forward=1 || return 1
+    cat > "$OVPN_NAT_SCRIPT" <<EOF
+#!/bin/bash
+# EYAD TECH - routing rules for OpenVPN clients ("up" or "down")
+dev="\$(ip route show default | awk '{print \$5; exit}')"
+for net in $OVPN_NET_UDP/24 $OVPN_NET_TCP/24; do
+    while iptables -t nat -D PREROUTING -s "\$net" -j ACCEPT 2>/dev/null; do :; done
+    while iptables -t nat -D POSTROUTING -s "\$net" -j MASQUERADE -o "\$dev" 2>/dev/null; do :; done
+    while iptables -D FORWARD -s "\$net" -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D FORWARD -d "\$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+    [[ "\$1" == down ]] && continue
+    # first rule: VPN client DNS/UDP must not be caught by the SlowDNS / UDP Custom redirects
+    iptables -t nat -I PREROUTING 1 -s "\$net" -j ACCEPT || exit 1
+    iptables -t nat -A POSTROUTING -s "\$net" -j MASQUERADE -o "\$dev" || exit 1
+    iptables -I FORWARD 1 -s "\$net" -j ACCEPT || exit 1
+    iptables -I FORWARD 1 -d "\$net" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || exit 1
+done
+exit 0
+EOF
+    chmod +x "$OVPN_NAT_SCRIPT"
+    cat > "$OVPN_NAT_UNIT" <<EOF
+[Unit]
+Description=EYAD TECH OpenVPN NAT
+After=network-online.target ufw.service eyad-slowdns-nat.service udp-custom.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$OVPN_NAT_SCRIPT up
+ExecStop=$OVPN_NAT_SCRIPT down
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload && systemctl enable eyad-openvpn-nat && systemctl restart eyad-openvpn-nat
+}
+
+ovpn_firewall() {   # ovpn_firewall open|close <udp-port> <tcp-port>
+    command -v ufw >/dev/null 2>&1 || return 0
+    if [[ "$1" == open ]]; then ufw allow "$2/udp" && ufw allow "$3/tcp"
+    else ufw --force delete allow "$2/udp"; ufw --force delete allow "$3/tcp"; fi
+    return 0
+}
+
+ovpn_packages() {
+    DEBIAN_FRONTEND=noninteractive apt-get install -y openvpn openssl iptables \
+        || { apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y openvpn openssl iptables; }
+}
+
+ovpn_start() {
+    local p
+    for p in udp tcp; do
+        systemctl enable "openvpn-server@eyad-$p" && systemctl restart "openvpn-server@eyad-$p" || return 1
+    done
+    sleep 3
+    ovpn_running udp && ovpn_running tcp
+}
+
+ovpn_client_text() {   # ovpn_client_text <udp|tcp>
+    cat <<EOF
+client
+dev tun
+proto $1
+remote $(get_host) $(ovpn_port "$1")
+resolv-retry infinite
+nobind
+persist-key
+persist-tun
+remote-cert-tls server
+auth-user-pass
+setenv CLIENT_CERT 0
+cipher AES-256-GCM
+auth SHA256
+verb 3
+<ca>
+$(cat "$OVPN_PKI/ca.crt")
+</ca>
+<tls-crypt>
+$(cat "$OVPN_PKI/tc.key")
+</tls-crypt>
+EOF
+}
+
+ovpn_export() {
+    local p
+    for p in udp tcp; do save_export "$EXPORT_DIR/eyad-$p.ovpn" "$(ovpn_client_text "$p")" || return 1; done
+}
+
+ovpn_remove_services() {
+    local u t p
+    u="$(ovpn_port udp)"; t="$(ovpn_port tcp)"
+    for p in udp tcp; do systemctl disable --now "openvpn-server@eyad-$p" >/dev/null 2>&1; done
+    systemctl disable --now eyad-openvpn-nat >/dev/null 2>&1
+    [[ -n "$u" && -n "$t" ]] && ovpn_firewall close "$u" "$t" >/dev/null 2>&1
+    rm -f "$OVPN_DIR/eyad-udp.conf" "$OVPN_DIR/eyad-tcp.conf" "$OVPN_PAM" \
+          "$OVPN_NAT_UNIT" "$OVPN_NAT_SCRIPT" "$OVPN_SYSCTL" "$EXPORT_DIR/eyad-udp.ovpn" "$EXPORT_DIR/eyad-tcp.ovpn"
+    systemctl daemon-reload
+    if udpc_installed; then udpc_write_unit; udpc_start >/dev/null 2>&1; fi
+}
+
+ovpn_do_install() {
+    local uport tport
+    ui_page "OPENVPN  ›  INSTALL"
+    [[ -c /dev/net/tun ]] || { err "TUN device is not available. Enable it at your VPS provider."; pause; return; }
+    if ovpn_installed; then
+        confirm "OpenVPN is installed. Reinstall? (keys are kept)" || return
+    fi
+    ask_num "UDP port" "$(ovpn_port udp | grep . || echo 1194)" 1 65535 || { pause; return; }; uport="$NUM"
+    ask_num "TCP port" "$(ovpn_port tcp | grep . || echo 1194)" 1 65535 || { pause; return; }; tport="$NUM"
+    if [[ "$uport" != "$(ovpn_port udp)" ]] && ss -Hulnp "( sport = :$uport )" 2>/dev/null | grep -q .; then
+        err "UDP port $uport is already in use."; pause; return
+    fi
+    if [[ "$tport" != "$(ovpn_port tcp)" ]] && ss -Htlnp "( sport = :$tport )" 2>/dev/null | grep -q .; then
+        err "TCP port $tport is already in use."; pause; return
+    fi
+    ovpn_installed && ovpn_remove_services
+    : >> "$LOG_FILE"; STEP_T=0
+    run_step "Installing OpenVPN"          ovpn_packages   || { pause; return; }
+    run_step "Creating keys and certificate" ovpn_make_keys || { pause; return; }
+    if ! { run_step "Writing login rules (SSH accounts)" ovpn_write_pam &&
+           run_step "Writing UDP server config" ovpn_write_server udp "$uport" &&
+           run_step "Writing TCP server config" ovpn_write_server tcp "$tport" &&
+           run_step "Routing (NAT)"             ovpn_write_nat &&
+           run_step "Opening firewall ports"    ovpn_firewall open "$uport" "$tport" &&
+           run_step "Starting OpenVPN"          ovpn_start; }; then
+        err "Installation failed - removing the OpenVPN services. See $LOG_FILE"
+        journalctl -u openvpn-server@eyad-udp -u openvpn-server@eyad-tcp --no-pager -n 12 -o cat 2>/dev/null | cut -c1-110 | sed 's/^/      /'
+        ovpn_remove_services; pause; return
+    fi
+    # UDP Custom must not capture the OpenVPN UDP port
+    if udpc_installed; then udpc_write_unit; udpc_start || warn "UDP Custom did not restart (menu → 7)."; fi
+    ovpn_nat_refresh
+    ovpn_export || warn "Could not write the client files."
+    echo; ok "OpenVPN is running  (UDP $uport, TCP $tport)."
+    info "Client files: ${W}$EXPORT_DIR/eyad-udp.ovpn${N} and ${W}eyad-tcp.ovpn${N}"
+    info "Login: any SSH account of this panel (username + password)."
+    pause
+}
+
+ovpn_do_download() {
+    local c f port tok
+    ui_page "OPENVPN  ›  CLIENT FILE"
+    ovpn_installed || { err "OpenVPN is not installed."; pause; return; }
+    ui_opts "1:UDP file" "2:TCP file" "0:Back"
+    ui_select c
+    case "$c" in 1) c=udp ;; 2) c=tcp ;; *) return ;; esac
+    ovpn_export || { err "Could not write the client file."; pause; return; }
+    f="$EXPORT_DIR/eyad-$c.ovpn"
+    echo -e "\n  ${Y}Safest (from your PC/Termux):${N}\n  ${G}scp root@$(get_ip):$f .${N}\n"
+    if confirm "Create a one-time download link (5 min, plain HTTP, not encrypted)?"; then
+        port=$((RANDOM % 40000 + 20000)); tok="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
+        ufw allow "${port}/tcp" >/dev/null 2>&1
+        echo -e "\n  ${G}http://$(get_ip):${port}/${tok}${N}"
+        serve_once "$f" "$port" "$tok" 300
+        ufw --force delete allow "${port}/tcp" >/dev/null 2>&1
+        ok "Link closed."
+    fi
+    pause
+}
+
+ovpn_menu() {
+    local c p
+    while true; do
+        ui_page "OPENVPN"
+        ui_top
+        if ovpn_installed; then
+            for p in udp tcp; do
+                if ovpn_running "$p"; then ui_row "${G}● RUNNING${N}   ${W}$(ovpn_port "$p")/$p${N}"
+                else ui_row "${R}● STOPPED${N}   $(ovpn_port "$p")/$p"; fi
+            done
+        else
+            ui_row "${D}○ Not installed${N}"
+        fi
+        ui_bot; echo
+        info "Users = your SSH accounts. One OpenVPN session per account."
+        echo
+        ui_opts "1:Install / Reinstall" "2:Client file" "3:Restart" "4:Stop" "5:Logs" "6:Uninstall" "0:Back"
+        ui_select c
+        case "$c" in
+            1) ovpn_do_install ;;
+            2) ovpn_do_download ;;
+            3) if ovpn_installed; then if ovpn_start && systemctl restart eyad-openvpn-nat; then ok "Restarted."; else err "Failed to start."; fi; else err "Not installed."; fi; pause ;;
+            4) if ovpn_installed; then systemctl stop openvpn-server@eyad-udp openvpn-server@eyad-tcp && ok "Stopped."; else err "Not installed."; fi; pause ;;
+            5) ui_page "OPENVPN  ›  LOGS"; journalctl -u openvpn-server@eyad-udp -u openvpn-server@eyad-tcp --no-pager -n 40 -o short 2>/dev/null | cut -c1-150 | sed 's/^/  /'; pause ;;
+            6) if confirm "Remove OpenVPN services?"; then
+                   ovpn_remove_services
+                   confirm "Delete the keys too? (old client files will stop working)" && rm -rf "$OVPN_PKI"
+                   ok "Removed."
+               fi; pause ;;
             0) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
