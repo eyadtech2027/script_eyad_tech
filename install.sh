@@ -3430,7 +3430,7 @@ UEOF
 }
 
 udpc_exclude_list() {   # 53 and 5300 are always excluded (SlowDNS) + the extra ports, unique and sorted
-    { echo 53; echo 5300; ovpn_port udp; cat "$UDPC_EXCL_FILE" 2>/dev/null | tr ',' '\n' | tr -d ' '; } \
+    { echo 53; echo 5300; ovpn_port udp; ovpn_port xor-udp; cat "$UDPC_EXCL_FILE" 2>/dev/null | tr ',' '\n' | tr -d ' '; } \
         | awk '/^[0-9]+$/ && $1>=1 && $1<=65535 && !s[$1]++' | sort -n | paste -sd, -
 }
 
@@ -4039,7 +4039,7 @@ ovpn_write_nat() {
 #!/bin/bash
 # EYAD TECH - routing rules for OpenVPN clients ("up" or "down")
 dev="\$(ip route show default | awk '{print \$5; exit}')"
-for net in $OVPN_NET_UDP/24 $OVPN_NET_TCP/24; do
+for net in $OVPN_NET_UDP/24 $OVPN_NET_TCP/24 10.10.0.0/24 10.11.0.0/24; do
     while iptables -t nat -D PREROUTING -s "\$net" -j ACCEPT 2>/dev/null; do :; done
     while iptables -t nat -D POSTROUTING -s "\$net" -j MASQUERADE -o "\$dev" 2>/dev/null; do :; done
     while iptables -D FORWARD -s "\$net" -j ACCEPT 2>/dev/null; do :; done
@@ -4121,6 +4121,133 @@ EOF
 ovpn_export() {
     local p
     for p in udp tcp; do save_export "$EXPORT_DIR/eyad-$p.ovpn" "$(ovpn_client_text "$p")" || return 1; done
+    ovpn_xor_installed || return 0
+    for p in udp tcp; do
+        save_export "$EXPORT_DIR/eyad-xor-$p.ovpn" \
+            "$(ovpn_client_text "$p" | sed "s/^remote \(.*\) [0-9]*$/remote \1 $(ovpn_port "xor-$p")/"; echo "scramble obfuscate $(ovpn_xor_pass)")" || return 1
+    done
+}
+
+# ---------------------------------------------------------------------------
+#  OPENVPN SCRAMBLE (XOR obfuscate) - separate patched binary and separate
+#  instances; the normal OpenVPN is not touched. Needs a client with the patch.
+# ---------------------------------------------------------------------------
+OVPN_XOR_VER="${OVPN_XOR_VER:-2.6.23}"
+OVPN_XOR_HOME="/usr/local/eyad-openvpn-xor"
+OVPN_XOR_UNIT="/etc/systemd/system/eyad-ovpn-xor@.service"
+
+ovpn_xor_installed() { [[ -x "$OVPN_XOR_HOME/openvpn" && -f "$OVPN_DIR/eyad-xor-udp.conf" && -f "$OVPN_DIR/eyad-xor-tcp.conf" ]]; }
+
+ovpn_xor_build() {
+    local tmp p base ok=1
+    [[ -x "$OVPN_XOR_HOME/openvpn" && "$(cat "$OVPN_XOR_HOME/version" 2>/dev/null)" == "$OVPN_XOR_VER" ]] && return 0
+    DEBIAN_FRONTEND=noninteractive apt-get install -y build-essential pkg-config patch curl \
+        libssl-dev libpam0g-dev liblz4-dev liblzo2-dev libcap-ng-dev || return 1
+    tmp="$(mktemp -d)" || return 1
+    base="https://raw.githubusercontent.com/Tunnelblick/Tunnelblick/master/third_party/sources/openvpn/openvpn-$OVPN_XOR_VER/patches"
+    (
+        cd "$tmp" || exit 1
+        curl -fsSL --max-time 300 "https://swupdate.openvpn.org/community/releases/openvpn-$OVPN_XOR_VER.tar.gz" | tar -xz || exit 1
+        cd "openvpn-$OVPN_XOR_VER" || exit 1
+        for p in 02:a 03:b 04:c 05:d 06:e; do
+            curl -fsSL --max-time 60 "$base/${p%:*}-tunnelblick-openvpn_xorpatch-${p#*:}.diff" -o xor.diff || exit 1
+            patch -p1 --forward < xor.diff || exit 1
+        done
+        ./configure --disable-dco && make -j"$(nproc)" || exit 1
+        mkdir -p "$OVPN_XOR_HOME" &&
+        install -m 755 src/openvpn/openvpn "$OVPN_XOR_HOME/openvpn" &&
+        install -m 644 src/plugins/auth-pam/.libs/openvpn-plugin-auth-pam.so "$OVPN_XOR_HOME/auth-pam.so"
+    ) && ok=0
+    rm -rf "$tmp"
+    (( ok == 0 )) && echo "$OVPN_XOR_VER" > "$OVPN_XOR_HOME/version"
+}
+
+ovpn_xor_pass() {   # kept across reinstalls so old client files stay valid
+    [[ -s "$OVPN_PKI/xor.pass" ]] || ( umask 077; openssl rand -hex 16 > "$OVPN_PKI/xor.pass" )
+    cat "$OVPN_PKI/xor.pass"
+}
+
+ovpn_xor_write() {   # ovpn_xor_write <udp|tcp> <port>   (based on the normal server config)
+    local proto="$1" port="$2" dev net pass out="$OVPN_DIR/eyad-xor-$1.conf"
+    if [[ "$proto" == udp ]]; then dev=eyadxor0; net=10.10.0.0; else dev=eyadxor1; net=10.11.0.0; fi
+    pass="$(ovpn_xor_pass)"; [[ -n "$pass" ]] || return 1
+    sed -e "s/^port .*/port $port/" -e "s/^dev eyadtun.*/dev $dev/" -e "s/^server .*/server $net 255.255.255.0/" \
+        -e "s|^plugin .*|plugin $OVPN_XOR_HOME/auth-pam.so eyad-openvpn|" -e 's/^ncp-ciphers /data-ciphers /' \
+        "$OVPN_DIR/eyad-$proto.conf" > "$out" || return 1
+    echo "scramble obfuscate $pass" >> "$out"
+    chmod 600 "$out"
+}
+
+ovpn_xor_start() {
+    local p
+    cat > "$OVPN_XOR_UNIT" <<EOF
+[Unit]
+Description=EYAD TECH OpenVPN Scramble (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=$OVPN_DIR
+ExecStart=$OVPN_XOR_HOME/openvpn --suppress-timestamps --config $OVPN_DIR/eyad-xor-%i.conf
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload || return 1
+    for p in udp tcp; do
+        systemctl enable "eyad-ovpn-xor@$p" && systemctl restart "eyad-ovpn-xor@$p" || return 1
+    done
+    sleep 3
+    systemctl is-active --quiet eyad-ovpn-xor@udp && systemctl is-active --quiet eyad-ovpn-xor@tcp
+}
+
+ovpn_xor_remove() {
+    local p port
+    for p in udp tcp; do
+        port="$(ovpn_port "xor-$p")"
+        systemctl disable --now "eyad-ovpn-xor@$p" >/dev/null 2>&1
+        [[ -n "$port" ]] && ufw --force delete allow "$port/$p" >/dev/null 2>&1
+        rm -f "$OVPN_DIR/eyad-xor-$p.conf" "$EXPORT_DIR/eyad-xor-$p.ovpn"
+    done
+    rm -f "$OVPN_XOR_UNIT"; rm -rf "$OVPN_XOR_HOME"
+    systemctl daemon-reload
+    if udpc_installed; then udpc_write_unit; udpc_start >/dev/null 2>&1; fi
+}
+
+ovpn_xor_install() {
+    local uport tport
+    ui_page "OPENVPN  ›  SCRAMBLE"
+    ovpn_installed || { err "Install OpenVPN first (option 1)."; pause; return; }
+    warn "Official OpenVPN apps cannot connect to a scramble port: use a client with the XOR patch."
+    info "OpenVPN $OVPN_XOR_VER will be compiled on this server (several minutes)."
+    ask_num "Scramble UDP port" "$(ovpn_port xor-udp | grep . || echo 1195)" 1 65535 || { pause; return; }; uport="$NUM"
+    ask_num "Scramble TCP port" "$(ovpn_port xor-tcp | grep . || echo 1195)" 1 65535 || { pause; return; }; tport="$NUM"
+    if [[ "$uport" != "$(ovpn_port xor-udp)" ]] && ss -Hulnp "( sport = :$uport )" 2>/dev/null | grep -q .; then
+        err "UDP port $uport is already in use."; pause; return
+    fi
+    if [[ "$tport" != "$(ovpn_port xor-tcp)" ]] && ss -Htlnp "( sport = :$tport )" 2>/dev/null | grep -q .; then
+        err "TCP port $tport is already in use."; pause; return
+    fi
+    : >> "$LOG_FILE"; STEP_T=0
+    # build first: a failed build leaves everything as it was
+    run_step "Building patched OpenVPN" ovpn_xor_build || { tail -n 8 "$LOG_FILE" | cut -c1-110; pause; return; }
+    if ! { run_step "Writing UDP scramble config" ovpn_xor_write udp "$uport" &&
+           run_step "Writing TCP scramble config" ovpn_xor_write tcp "$tport" &&
+           run_step "Routing (NAT)"               ovpn_write_nat &&
+           run_step "Opening firewall ports"      ovpn_firewall open "$uport" "$tport" &&
+           run_step "Starting scramble service"   ovpn_xor_start; }; then
+        err "Scramble setup failed - removing it. Normal OpenVPN is unchanged."
+        journalctl -u eyad-ovpn-xor@udp -u eyad-ovpn-xor@tcp --no-pager -n 12 -o cat 2>/dev/null | cut -c1-110
+        ovpn_xor_remove; pause; return
+    fi
+    if udpc_installed; then udpc_write_unit; udpc_start || warn "UDP Custom did not restart (menu → 7)."; fi
+    ovpn_nat_refresh
+    ovpn_export || warn "Could not write the client files."
+    echo; ok "Scramble is running  (UDP $uport, TCP $tport)."
+    info "Line already inside the client files: ${W}scramble obfuscate $(ovpn_xor_pass)${N}"
+    pause
 }
 
 ovpn_remove_services() {
@@ -4178,9 +4305,10 @@ ovpn_do_download() {
     local c f port tok
     ui_page "OPENVPN  ›  CLIENT FILE"
     ovpn_installed || { err "OpenVPN is not installed."; pause; return; }
-    ui_opts "1:UDP file" "2:TCP file" "0:Back"
+    ui_opts "1:UDP file" "2:TCP file" "3:UDP scramble" "4:TCP scramble" "0:Back"
     ui_select c
-    case "$c" in 1) c=udp ;; 2) c=tcp ;; *) return ;; esac
+    case "$c" in 1) c=udp ;; 2) c=tcp ;; 3) c=xor-udp ;; 4) c=xor-tcp ;; *) return ;; esac
+    if [[ "$c" == xor-* ]] && ! ovpn_xor_installed; then err "Scramble is not installed."; pause; return; fi
     ovpn_export || { err "Could not write the client file."; pause; return; }
     f="$EXPORT_DIR/eyad-$c.ovpn"
     echo -e "\n  ${Y}Safest (from your PC/Termux):${N}\n  ${G}scp root@$(get_ip):$f .${N}\n"
@@ -4208,18 +4336,27 @@ ovpn_menu() {
         else
             ui_row "${D}○ Not installed${N}"
         fi
+        if ovpn_xor_installed; then
+            for p in udp tcp; do
+                if systemctl is-active --quiet "eyad-ovpn-xor@$p"; then ui_row "${G}● SCRAMBLE${N}  ${W}$(ovpn_port "xor-$p")/$p${N}"
+                else ui_row "${R}● SCRAMBLE STOPPED${N}  $p"; fi
+            done
+        fi
         ui_bot; echo
         info "Users = your SSH accounts. One OpenVPN session per account."
         echo
-        ui_opts "1:Install / Reinstall" "2:Client file" "3:Restart" "4:Stop" "5:Logs" "6:Uninstall" "0:Back"
+        ui_opts "1:Install / Reinstall" "2:Client file" "3:Restart" "4:Stop" "5:Logs" "6:Uninstall" "7:Add scramble" "8:Del scramble" "0:Back"
         ui_select c
         case "$c" in
             1) ovpn_do_install ;;
             2) ovpn_do_download ;;
+            7) ovpn_xor_install ;;
+            8) if confirm "Remove scramble only?"; then ovpn_xor_remove; ok "Removed."; fi; pause ;;
             3) if ovpn_installed; then if ovpn_start && systemctl restart eyad-openvpn-nat; then ok "Restarted."; else err "Failed to start."; fi; else err "Not installed."; fi; pause ;;
             4) if ovpn_installed; then systemctl stop openvpn-server@eyad-udp openvpn-server@eyad-tcp && ok "Stopped."; else err "Not installed."; fi; pause ;;
             5) ui_page "OPENVPN  ›  LOGS"; journalctl -u openvpn-server@eyad-udp -u openvpn-server@eyad-tcp --no-pager -n 40 -o short 2>/dev/null | cut -c1-150 | sed 's/^/  /'; pause ;;
-            6) if confirm "Remove OpenVPN services?"; then
+            6) if confirm "Remove OpenVPN services (scramble too)?"; then
+                   ovpn_xor_remove
                    ovpn_remove_services
                    confirm "Delete the keys too? (old client files will stop working)" && rm -rf "$OVPN_PKI"
                    ok "Removed."
