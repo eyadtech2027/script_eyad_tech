@@ -8,7 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v3.0"
-SCRIPT_BUILD="${SCRIPT_VERSION}-r1"   # bump to force the auto-update on existing servers
+SCRIPT_BUILD="${SCRIPT_VERSION}-r2"   # bump to force the auto-update on existing servers
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
 # ---------------------------- Colors ----------------------------------------
@@ -176,6 +176,64 @@ install_xray() {
         && [[ -x /usr/local/bin/xray ]]
 }
 
+# ----------------------------------------------------------------------------
+#  Stability tuning (r2): kernel network stack + sshd keep-alive
+# ----------------------------------------------------------------------------
+setup_network_tuning() {
+    local f="/etc/sysctl.d/99-eyad-bbr.conf" bbr=0
+    modprobe tcp_bbr >/dev/null 2>&1 || true
+    grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null && bbr=1
+    {
+        echo "# EYAD TECH - network tuning (managed by the script)"
+        if (( bbr )); then            # only when the VPS kernel really offers BBR
+            echo "net.core.default_qdisc = fq"
+            echo "net.ipv4.tcp_congestion_control = bbr"
+        fi
+        cat <<'EOF'
+net.core.somaxconn = 65535
+net.ipv4.tcp_max_syn_backlog = 8192
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_keepalive_time = 60
+net.ipv4.tcp_keepalive_intvl = 10
+net.ipv4.tcp_keepalive_probes = 6
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+EOF
+    } > "$f"
+    if (( bbr )); then mkdir -p /etc/modules-load.d; echo "tcp_bbr" > /etc/modules-load.d/eyad-bbr.conf; fi
+    sysctl --system >/dev/null 2>&1 || true     # a key refused by this VPS kernel must not stop the install
+    return 0
+}
+
+configure_ssh_tuning() {
+    local d="/etc/ssh/sshd_config.d" f="/etc/ssh/sshd_config.d/98-eyadtech-tuning.conf" main="/etc/ssh/sshd_config" added=0
+    [[ -f "$main" ]] || return 0
+    mkdir -p "$d"
+    cp -a "$main" "$main.eyad.bak" 2>/dev/null || true
+    cat > "$f" <<'EOF'
+# EYAD TECH - keep mobile connections alive and survive mass reconnects
+TCPKeepAlive yes
+ClientAliveInterval 30
+ClientAliveCountMax 3
+MaxStartups 100:30:200
+MaxSessions 100
+UseDNS no
+EOF
+    # older systems (Ubuntu 20.04) do not read sshd_config.d unless told to: add the Include on top
+    if ! grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$main"; then
+        sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$main" && added=1
+    fi
+    if sshd -t; then
+        systemctl restart ssh 2>/dev/null || systemctl restart sshd
+    else
+        echo "sshd -t failed - tuning removed, SSH left unchanged"
+        rm -f "$f"
+        (( added )) && cp -a "$main.eyad.bak" "$main"
+    fi
+    rm -f "$main.eyad.bak"
+    return 0                                     # tuning is optional: never fail the install for it
+}
+
 configure_ssh() {
     local f
     for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
@@ -184,7 +242,8 @@ configure_ssh() {
     done
     grep -qE '^PasswordAuthentication yes' /etc/ssh/sshd_config || echo "PasswordAuthentication yes" >> /etc/ssh/sshd_config
     grep -qE '^\s*AllowTcpForwarding' /etc/ssh/sshd_config || echo "AllowTcpForwarding yes" >> /etc/ssh/sshd_config
-    sshd -t && { systemctl restart ssh 2>/dev/null || systemctl restart sshd; }
+    sshd -t && { systemctl restart ssh 2>/dev/null || systemctl restart sshd; } || return 1
+    configure_ssh_tuning
 }
 
 write_xray_config() {
@@ -229,6 +288,30 @@ EOF
     xray run -test -c "$XRAY_CONF" && systemctl enable xray && systemctl restart xray
 }
 
+# raise Nginx connection limits in the main nginx.conf (idempotent; reverted if "nginx -t" refuses)
+patch_nginx_main() {
+    local f="/etc/nginx/nginx.conf" bak="/etc/nginx/nginx.conf.eyad.bak"
+    [[ -f "$f" ]] || return 0
+    if grep -qE '^[[:space:]]*worker_rlimit_nofile[[:space:]]+65535;' "$f" && grep -qE '^[[:space:]]*worker_connections[[:space:]]+8192;' "$f"; then return 0; fi
+    cp -a "$f" "$bak" || return 0
+    if grep -qE '^[[:space:]]*worker_rlimit_nofile' "$f"; then
+        sed -i -E 's/^([[:space:]]*)worker_rlimit_nofile[[:space:]]+[^;]*;/\1worker_rlimit_nofile 65535;/' "$f"
+    elif grep -qE '^[[:space:]]*worker_processes' "$f"; then
+        sed -i -E '0,/^[[:space:]]*worker_processes[^;]*;/s//&\nworker_rlimit_nofile 65535;/' "$f"
+    else
+        sed -i '1i worker_rlimit_nofile 65535;' "$f"
+    fi
+    if grep -qE '^[[:space:]]*worker_connections' "$f"; then
+        sed -i -E 's/^([[:space:]]*)worker_connections[[:space:]]+[^;]*;/\1worker_connections 8192;/' "$f"
+    elif grep -qE '^[[:space:]]*events[[:space:]]*\{' "$f"; then
+        sed -i -E '0,/^[[:space:]]*events[[:space:]]*\{/s//&\n    worker_connections 8192;/' "$f"
+    else
+        printf 'events {\n    worker_connections 8192;\n}\n' >> "$f"
+    fi
+    if nginx -t >/dev/null 2>&1; then rm -f "$bak"; else cp -a "$bak" "$f"; rm -f "$bak"; fi
+    return 0
+}
+
 # $1 = server_name (domain or "_")
 write_nginx_conf() {
     local sn="${1:-_}" p x
@@ -255,6 +338,7 @@ write_nginx_conf() {
         done
         echo "}"
     } > "$NGINX_CONF"
+    patch_nginx_main
     nginx -t && systemctl enable nginx && systemctl restart nginx
 }
 
@@ -266,6 +350,7 @@ setup_ssh_ws() {
 #!/usr/bin/env python3
 # EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
 import asyncio
+import socket
 LISTEN = ("127.0.0.1", __LPORT__)
 SSH = ("127.0.0.1", __SSHPORT__)
 BRAND_FILE = "__BRANDFILE__"   # optional one-line text, set from the menu; overrides DEFAULT_BRAND if present
@@ -300,8 +385,17 @@ async def pipe(r, w):
         except Exception:
             pass
 
+def nodelay(w):
+    try:
+        s = w.get_extra_info("socket")
+        if s is not None:
+            s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except Exception:
+        pass
+
 async def handle(cr, cw):
     try:
+        nodelay(cw)
         buf = b""
         while b"\r\n\r\n" not in buf:
             d = await asyncio.wait_for(cr.read(65536), 30)
@@ -311,6 +405,7 @@ async def handle(cr, cw):
             buf += d
         rest = buf.split(b"\r\n\r\n", 1)[1]
         sr, sw = await asyncio.open_connection(*SSH)
+        nodelay(sw)
         cw.write(build_resp())
         await cw.drain()
         if rest:
@@ -341,6 +436,7 @@ After=network.target
 ExecStart=/usr/bin/python3 /usr/local/bin/eyad-ws-ssh.py
 Restart=always
 RestartSec=2
+LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target
@@ -355,7 +451,9 @@ upgrade_ssh_ws() {
     clear
     ui_banner
     echo -e "  ${W}UPDATE${N}\n"
-    : >> "$LOG_FILE"; STEP_N=0; STEP_T=4
+    : >> "$LOG_FILE"; STEP_N=0; STEP_T=6
+    run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
+    run_step "SSH keep-alive tuning"           configure_ssh_tuning || true
     run_step "Installing SSH WebSocket bridge" setup_ssh_ws  || { sleep 3; return 1; }
     run_step "Opening ports (UFW)"             setup_firewall || true
     run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE"; sleep 4; return 1; }
@@ -424,13 +522,14 @@ full_install() {
     clear
     ui_banner
     echo -e "  ${W}INSTALLER${N}\n"
-    : > "$LOG_FILE"; STEP_N=0; STEP_T=12
+    : > "$LOG_FILE"; STEP_N=0; STEP_T=13
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
     ask_install_domain
     [[ -n "$CF_ZONE" ]] && STEP_T=$(( STEP_T + 1 ))
     run_step "Updating system & installing packages" install_packages || return 1
     run_step "Installing Xray-core"                  install_xray     || return 1
     run_step "Configuring SSH (password login)"      configure_ssh    || return 1
+    run_step "Network tuning (BBR, limits)"          setup_network_tuning || true
     run_step "Installing SSH WebSocket bridge"       setup_ssh_ws     || return 1
     run_step "Writing Xray config"                   write_xray_config|| return 1
     run_step "Configuring firewall (UFW)"            setup_firewall   || return 1
