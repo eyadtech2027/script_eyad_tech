@@ -11,12 +11,6 @@ SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF"
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
-# ----------------------- Cloudflare auto-subdomain ------------------------------
-# Configured for the private repository eyadtech2027/script_eyad_tech — do not copy this file,
-# with the values below filled in, into any public repo or public URL.
-CF_PARENT_DOMAIN="tunnelplus.space"
-CF_ZONE_ID="3243fd942a4922a2ce5f3b19ad9e9a5c"
-CF_API_TOKEN="cfut_VHdji6SE1ujgBvRnSVNm8pETMNwBoqdyV2jIdkK3bd057c66"
 
 OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me/اسمك إلا بغيتي)
 
@@ -463,6 +457,15 @@ patch_nginx_main() {
 }
 
 # $1 = server_name (domain or "_")
+nginx_apply() {   # reload keeps live connections; restart only when 443 moves between Nginx and HAProxy
+    if systemctl is-active --quiet nginx && [[ ! -f "$APP_DIR/.tls_fallback" ]] \
+       && ! ss -Hltnp '( sport = :443 )' 2>/dev/null | grep -q '"nginx"'; then
+        systemctl reload nginx
+    else
+        systemctl restart nginx
+    fi
+}
+
 write_nginx_conf() {
     save_on_change_backup
     local sn="${1:-_}" p x
@@ -506,7 +509,7 @@ XEOF
         echo "}"
     } > "$NGINX_CONF"
     patch_nginx_main
-    nginx -t && systemctl enable nginx && systemctl restart nginx && eg_haproxy_sync
+    nginx -t && systemctl enable nginx && nginx_apply && eg_haproxy_sync
 }
 
 setup_ssh_ws() {
@@ -667,12 +670,49 @@ setup_firewall() {
     ufw --force enable
 }
 
+GH_TOKEN_FILE="$APP_DIR/github.token"      # optional, root-only
+
+fetch_script() {   # <out> : uses the saved token if present (kept out of "ps")
+    local tok=""
+    [[ -r "$GH_TOKEN_FILE" ]] && tok="$(tr -d '[:space:]' < "$GH_TOKEN_FILE")"
+    if [[ "$tok" =~ ^[A-Za-z0-9_]+$ ]]; then
+        printf 'header = "Authorization: token %s"\n' "$tok" \
+            | curl -fsSL --max-time 90 -K - "$SCRIPT_URL" -o "$1" && return 0
+    fi
+    curl -fsSL --max-time 90 "$SCRIPT_URL" -o "$1"
+}
+
+script_file_ok() {   # complete and parsable: never install a truncated or wrong file
+    [[ -s "$1" ]] && head -1 "$1" | grep -q '^#!/bin/bash' \
+        && [[ "$(tail -n 1 "$1")" == 'main "$@"' ]] && bash -n "$1" 2>/dev/null
+}
+
+update_script() {
+    local tmp="/usr/local/bin/.menu.new" tok=""
+    ui_page "SERVER › UPDATE SCRIPT"
+    if ! fetch_script "$tmp"; then
+        warn "Download failed. A private repository needs a GitHub token."
+        ui_secret "GitHub token [cancel]" tok
+        [[ "$tok" =~ ^[A-Za-z0-9_]+$ ]] || { rm -f "$tmp"; pause; return; }
+        mkdir -p "$APP_DIR"; ( umask 077; printf '%s\n' "$tok" > "$GH_TOKEN_FILE" ); chmod 600 "$GH_TOKEN_FILE"
+        fetch_script "$tmp" || { err "Still cannot download."; rm -f "$tmp"; pause; return; }
+    fi
+    script_file_ok "$tmp" || { err "Downloaded file is incomplete: nothing changed."; rm -f "$tmp"; pause; return; }
+    if cmp -s "$tmp" /usr/local/bin/menu; then ok "Already up to date."; rm -f "$tmp"; pause; return; fi
+    confirm "Install the new version?" || { rm -f "$tmp"; pause; return; }
+    cp -p /usr/local/bin/menu /usr/local/bin/menu.prev 2>/dev/null
+    chmod 700 "$tmp" && mv -f "$tmp" /usr/local/bin/menu || { err "Install failed."; pause; return; }
+    ok "Updated. Previous version: /usr/local/bin/menu.prev"
+    sleep 2
+    exec /usr/local/bin/menu
+}
+
 install_shortcut() {
     local tmp="/usr/local/bin/.menu.tmp"
     if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/* ]]; then
         cp -f "$0" "$tmp" || return 1
     else
-        curl -fsSL "$SCRIPT_URL" -o "$tmp" || { rm -f "$tmp"; return 1; }
+        fetch_script "$tmp" || { rm -f "$tmp"; return 1; }
     fi
     # never install a truncated/broken file
     if ! bash -n "$tmp" 2>/dev/null; then rm -f "$tmp"; return 1; fi
@@ -693,20 +733,11 @@ ask_install_domain() {
     local d cur
     cur="$(get_domain)"
     echo
-    if domain_choice; then
-        if cf_auto_creds && cf_auto_subdomain; then
-            INSTALL_DOMAIN="$AUTO_SUB"; INSTALL_EMAIL=""
-            CF_TOKEN="$CF_API_TOKEN"; CF_ZONE="$CF_ZONE_ID"      # lets the SlowDNS records be created too
-            auto_origin_off
-            echo; return
-        fi
-        warn "Cloudflare auto-subdomain is not available right now — falling back to manual domain entry."
-    fi
     while true; do
         echo
         ui_title "DOMAIN (SSL / TLS)"
         ui_kv "A record" "$(get_ip)"
-        ui_kv "Cloudflare" "DNS only"
+        ui_kv "Cloudflare" "DNS only (grey cloud), if you use Cloudflare"
         ui_bot
         if [[ -n "$cur" ]]; then
             ui_in "Domain [$cur]" d || { err "No input."; exit 1; }
@@ -715,8 +746,6 @@ ask_install_domain() {
             ui_in "Domain" d || { err "No input."; exit 1; }
         fi
         d="$(clean_domain "$d")"
-        if cf_ask_token "$d"; then cf_main_record "$d"; cf_issue_origin_cert "$d"
-        elif [[ -s "$CF_TOKEN_FILE" ]]; then cf_issue_origin_cert "$d"; fi
         if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; break; fi
     done
     INSTALL_EMAIL=""
@@ -733,7 +762,6 @@ full_install() {
     run_step "Time sync (NTP)"                         setup_time_sync || true
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
     ask_install_domain
-    [[ -n "$CF_ZONE" ]] && STEP_T=$(( STEP_T + 1 ))
     run_step "Updating system & installing packages" install_packages || return 1
     ui_phase "PHASE 2 · CORE & PROTOCOL ENGINES"
     run_step "Installing Xray-core"                  install_xray     || return 1
@@ -757,10 +785,9 @@ full_install() {
         run_step "UDP Custom (HTTP Custom)" udpc_auto_install || { warn "UDP Custom skipped - retry from menu → 6."; tail -n 5 "$LOG_FILE" | cut -c1-110 | sed 's/^/      /'; }
     fi
     if [[ -n "$INSTALL_DOMAIN" ]] && ! sdns_installed; then
-        run_step "SlowDNS (dnstt, takes 1-3 min)" sdns_auto_install "$INSTALL_DOMAIN" && [[ -n "$CF_ZONE" ]] && { run_step "Cloudflare DNS records (SlowDNS)" cf_setup_slowdns "$(sdns_ns)" "$(sdns_nshost)" || warn "Add the SlowDNS records manually (shown below)."; }
+        run_step "SlowDNS (dnstt, takes 1-3 min)" sdns_auto_install "$INSTALL_DOMAIN"
         sdns_installed || { warn "SlowDNS skipped - retry from menu → 7."; tail -n 6 "$LOG_FILE" | cut -c1-110 | sed 's/^/      /'; }
     fi
-    CF_TOKEN=""; CF_ZONE=""                                  # API access was only needed for the DNS records
     if [[ -c /dev/net/tun ]] && ! ovpn_installed; then
         run_step "OpenVPN XOR 1194 (UDP+TCP, auto)" ovpn_auto_xor_setup \
             || warn "OpenVPN XOR skipped - retry from menu → 8 → 1 (see $LOG_FILE)."
@@ -1191,244 +1218,6 @@ cleanup_expired() {   # locks / parks expired accounts - it never deletes
 
 
 # ============================================================================
-#  COUNTRY-AWARE AUTO SUBDOMAIN   de1 / sp1 / fr1 ... .$CF_PARENT_DOMAIN
-# ============================================================================
-CF_ENV_FILE="/etc/eyadtech/cloudflare.env"     # parsed, never sourced
-AUTO_SUB_FILE="/etc/eyadtech/auto_subdomain"   # name generated for this server
-GEO_CC=""; GEO_IP=""; AUTO_SUB=""
-
-valid_ipv4() { [[ "$1" =~ ^((25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])$ ]]; }
-valid_cc()   { [[ "$1" =~ ^[A-Z]{2}$ && "$1" != XX ]]; }
-
-geo_detect() {   # -> GEO_IP (public IPv4)  GEO_CC (ISO code, empty if every lookup fails)
-    local t k v url
-    GEO_CC=""; GEO_IP=""
-    t="$(curl -s4 --max-time 6 https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null)"
-    while IFS='=' read -r k v; do
-        case "$k" in ip) GEO_IP="$v" ;; loc) GEO_CC="$v" ;; esac
-    done <<< "$t"
-    for url in https://ipinfo.io/country "http://ip-api.com/line/?fields=countryCode"; do
-        valid_cc "$GEO_CC" && break
-        GEO_CC="$(curl -s4 --max-time 6 "$url" 2>/dev/null | tr -d '[:space:]')"
-    done
-    valid_cc "$GEO_CC" || GEO_CC=""
-    valid_ipv4 "$GEO_IP" || GEO_IP="$(curl -s4 --max-time 6 https://api.ipify.org 2>/dev/null)"
-    valid_ipv4 "$GEO_IP" || GEO_IP="$(curl -s4 --max-time 6 https://ifconfig.me 2>/dev/null)"
-    valid_ipv4 "$GEO_IP"
-}
-
-get_country_prefix() {   # [ISO code] -> subdomain prefix
-    local cc="${1-$GEO_CC}"
-    case "$cc" in
-        ES) echo sp ;;
-        GB) echo uk ;;
-        [A-Z][A-Z]) echo "${cc,,}" ;;
-        *) echo srv ;;
-    esac
-}
-
-cf_auto_name() { [[ -n "$CF_PARENT_DOMAIN" && "$1" == *".$CF_PARENT_DOMAIN" ]] && cf_auto_load; }
-
-cf_auto_load() {   # values pasted at the top win; otherwise the root-only file
-    local k v
-    if [[ -r "$CF_ENV_FILE" ]]; then
-        while IFS='=' read -r k v; do
-            case "$k" in
-                CF_ZONE_ID)   [[ -n "$CF_ZONE_ID"   ]] || CF_ZONE_ID="$v" ;;
-                CF_API_TOKEN) [[ -n "$CF_API_TOKEN" ]] || CF_API_TOKEN="$v" ;;
-            esac
-        done < "$CF_ENV_FILE"
-    fi
-    [[ "$CF_ZONE_ID" =~ ^[a-f0-9]{32}$ && "$CF_API_TOKEN" =~ ^[A-Za-z0-9_-]{20,}$ ]]
-}
-
-cf_auto_creds() {   # load, or ask once and save (Enter = skip)
-    local id tok
-    if cf_auto_load; then
-        if [[ ! -s "$CF_ENV_FILE" ]]; then   # first run with top-of-script creds: persist them for future upgrades
-            mkdir -p "$APP_DIR" \
-                && ( umask 077; printf 'CF_ZONE_ID=%s\nCF_API_TOKEN=%s\n' "$CF_ZONE_ID" "$CF_API_TOKEN" > "$CF_ENV_FILE" ) \
-                && chmod 600 "$CF_ENV_FILE"
-        fi
-        return 0
-    fi
-    echo
-    ui_note "Cloudflare access for $CF_PARENT_DOMAIN (saved on this server only). Enter = skip."
-    ui_in "Zone ID" id || return 1
-    [[ -n "$id" ]] || return 1
-    ui_secret "API token" tok
-    CF_ZONE_ID="${id//[[:space:]]/}"; CF_API_TOKEN="${tok//[[:space:]]/}"
-    if ! cf_auto_load; then CF_ZONE_ID=""; CF_API_TOKEN=""; err "That is not a valid Zone ID / token."; return 1; fi
-    mkdir -p "$APP_DIR" && ( umask 077; printf 'CF_ZONE_ID=%s\nCF_API_TOKEN=%s\n' "$CF_ZONE_ID" "$CF_API_TOKEN" > "$CF_ENV_FILE" )
-}
-
-cf_dns() {   # cf_dns METHOD <path under the zone> [json] ; prints the reply, rc 1 unless success
-    local CF_TOKEN="$CF_API_TOKEN" r
-    r="$(cf_api "$1" "/zones/$CF_ZONE_ID$2" "${3:-}" 2>/dev/null)"
-    printf '%s' "$r"
-    jq -e '.success == true' >/dev/null 2>&1 <<< "$r"
-}
-
-cf_dns_error() { jq -r '[.errors[]?.message] | join("; ")' 2>/dev/null <<< "$1" | cut -c1-200; }
-
-cf_list_a() {   # every A record of the zone as "id<TAB>name<TAB>ip<TAB>proxied"
-    local page=1 pages=1 r
-    while (( page <= pages )); do
-        if ! r="$(cf_dns GET "/dns_records?type=A&per_page=500&page=$page")"; then
-            echo "Cloudflare: $(cf_dns_error "$r")" >&2; return 1
-        fi
-        jq -r '.result[] | [.id, (.name|ascii_downcase), .content, (.proxied|tostring)] | @tsv' <<< "$r"
-        pages="$(jq -r '.result_info.total_pages // 1' <<< "$r")"
-        page=$(( page + 1 ))
-    done
-}
-
-cf_auto_subdomain() {   # -> AUTO_SUB : reuse this server's record, else the lowest free index of its country
-    local prefix list re id name ip prox n best="" best_id="" best_prox="" r body new_id winner attempt
-    AUTO_SUB=""
-    cf_auto_load || { err "CF_ZONE_ID / CF_API_TOKEN are not set."; return 1; }
-    command -v jq >/dev/null 2>&1 || ensure_pkg jq jq || return 1
-    geo_detect || { err "Could not detect the public IPv4 address."; return 1; }
-    prefix="$(get_country_prefix)"
-    re="^${prefix}([0-9]{1,6})\\.${CF_PARENT_DOMAIN//./\\.}\$"
-    local -A used=()
-    for attempt in 1 2 3 4 5; do
-        list="$(cf_list_a)" || { err "Could not read the DNS records (check Zone ID and token)."; return 1; }
-        best=""
-        while IFS=$'\t' read -r id name ip prox; do
-            [[ "$name" =~ $re ]] || continue
-            n=$(( 10#${BASH_REMATCH[1]} ))
-            used[$n]=1
-            if [[ "$ip" == "$GEO_IP" ]] && { [[ -z "$best" ]] || (( n < best )); }; then
-                best=$n; best_id="$id"; best_prox="$prox"; AUTO_SUB="$name"
-            fi
-        done <<< "$list"
-        if [[ -n "$best" ]]; then                                   # idempotent reuse
-            if [[ "$best_prox" == true ]] && ! cf_dns PATCH "/dns_records/$best_id" '{"proxied":false}' >/dev/null; then
-                warn "Set $AUTO_SUB to DNS only (grey cloud) in Cloudflare."
-            fi
-            break
-        fi
-        n=1; while [[ -n "${used[$n]}" ]]; do n=$(( n + 1 )); done
-        AUTO_SUB="${prefix}${n}.${CF_PARENT_DOMAIN}"
-        body="$(jq -nc --arg n "$AUTO_SUB" --arg ip "$GEO_IP" \
-            '{type:"A",name:$n,content:$ip,ttl:120,proxied:false,comment:"EYAD TECH auto"}')"
-        if ! r="$(cf_dns POST "/dns_records" "$body")"; then
-            warn "Cloudflare refused $AUTO_SUB: $(cf_dns_error "$r")"
-            used[$n]=1; AUTO_SUB=""; continue                       # name taken by another record type
-        fi
-        new_id="$(jq -r '.result.id' <<< "$r")"
-        sleep 2                                                     # two installs at once: oldest record wins
-        r="$(cf_dns GET "/dns_records?type=A&name=$AUTO_SUB")" || break
-        winner="$(jq -r '.result | sort_by(.created_on, .id) | .[0].id // empty' <<< "$r")"
-        [[ -z "$winner" || "$winner" == "$new_id" ]] && break
-        cf_dns DELETE "/dns_records/$new_id" >/dev/null
-        used[$n]=1; AUTO_SUB=""
-    done
-    [[ -n "$AUTO_SUB" ]] || { err "No subdomain could be allocated."; return 1; }
-    mkdir -p "$APP_DIR"; echo "$AUTO_SUB" > "$AUTO_SUB_FILE"
-    ok "Country: ${GEO_CC:-unknown} -> Assigned: $AUTO_SUB"
-}
-
-domain_choice() {   # -> 0 auto (default), 1 manual
-    local c=""
-    ui_title "DOMAIN SETUP"
-    ui_row "${G}[1]${N} ⚡ Auto-Generate Country Subdomain (e.g., de1.${CF_PARENT_DOMAIN} / sp1.${CF_PARENT_DOMAIN})"
-    ui_row "${C}[2]${N} 🌐 Enter Custom Domain Manually"
-    ui_bot
-    ui_in "Choice [1]" c || return 1
-    [[ "${c:-1}" == 1 ]]
-}
-
-DC_PICK=""   # set by domain_choice_existing: keep | manual | auto
-domain_choice_existing() {   # <current domain> -> DC_PICK=keep|manual|auto ; "keep" is the Enter default
-    local c=""
-    DC_PICK=keep
-    ui_title "DOMAIN SETUP"
-    ui_kv "Current Domain" "$1"
-    ui_bot
-    ui_row "${G}[1]${N} Keep current domain (Default on Enter)"
-    ui_row "${C}[2]${N} 🌐 Enter custom domain manually"
-    ui_row "${Y}[3]${N} ⚡ Auto-generate country subdomain (*.${CF_PARENT_DOMAIN}) [Optional]"
-    ui_bot
-    ui_in "Choice [1]" c || return 0
-    case "${c:-1}" in
-        2) DC_PICK=manual ;;
-        3) DC_PICK=auto ;;
-        *) DC_PICK=keep ;;
-    esac
-}
-
-auto_origin_off() {   # a generated name is "DNS only": use a public CA, not a Cloudflare Origin certificate
-    origin_active && rm -f "$APP_DIR/.origin_cert" "$APP_DIR/origin.pem" "$SSL_MODE_FILE" "$SSL_FULLCHAIN"
-    return 0
-}
-
-auto_domain_apply() {   # menu: allocate, then run the 3-tier SSL installer at once
-    local i
-    cf_auto_creds || { err "Cloudflare access is needed for an automatic subdomain."; return 1; }
-    cf_auto_subdomain || return 1
-    save_on_change_backup
-    for i in 1 2 3 4 5 6; do sleep 5; check_domain_dns "$AUTO_SUB" >/dev/null 2>&1 && break; done
-    auto_origin_off
-    info "Requesting certificate..."
-    if issue_ssl "$AUTO_SUB" "" >>"$LOG_FILE" 2>&1; then
-        if fallback_active; then warn "Emergency certificate active (retried hourly)."
-        else ok "SSL installed for $AUTO_SUB"; fi
-    else
-        ssl_fail_hint || { err "SSL failed, the previous domain stays active."; tail -8 "$LOG_FILE" | ui_block "LOG"; }
-        return 1
-    fi
-}
-
-dm_auto_sub() {
-    local cur=""
-    ui_page "DOMAIN & SSL › AUTO SUBDOMAIN"
-    [[ -s "$AUTO_SUB_FILE" ]] && read -r cur < "$AUTO_SUB_FILE"
-    geo_detect
-    ui_title "STATUS"
-    ui_kv "Subdomain" "${cur:-none}"
-    ui_kv "Active" "$(get_domain)"
-    ui_kv "Country" "${GEO_CC:-unknown} ($(get_country_prefix))"
-    ui_kv "IPv4" "${GEO_IP:-unknown}"
-    [[ -n "$cur" ]] && ui_kv "Resolves" "$(dig +short +time=3 +tries=1 A "$cur" @1.1.1.1 2>/dev/null | tr '\n' ' ')"
-    ui_bot
-    confirm "Generate / refresh the subdomain? (a new name changes client links)" && auto_domain_apply
-    pause
-}
-
-cf_delete_records() {   # <type> <name> [required content] ; rc 0 if every match was deleted
-    local r id content rc=0 found=1
-    r="$(cf_dns GET "/dns_records?type=$1&name=$2")" || return 1
-    while IFS=$'\t' read -r id content; do
-        [[ -n "$id" ]] || continue
-        [[ -z "$3" || "$content" == "$3" ]] || continue
-        found=0; cf_dns DELETE "/dns_records/$id" >/dev/null || rc=1
-    done < <(jq -r '.result[] | [.id, .content] | @tsv' <<< "$r")
-    (( found == 0 && rc == 0 ))
-}
-
-dm_auto_remove() {
-    local cur=""
-    ui_page "DOMAIN & SSL › REMOVE AUTO SUBDOMAIN"
-    [[ -s "$AUTO_SUB_FILE" ]] && read -r cur < "$AUTO_SUB_FILE"
-    [[ -n "$cur" ]] || { warn "No auto subdomain on this server."; pause; return; }
-    cf_auto_creds || { err "Cloudflare access is needed."; pause; return; }
-    geo_detect || { err "Could not detect the public IPv4 address."; pause; return; }
-    [[ "$cur" == "$(get_domain)" ]] && warn "$cur is the ACTIVE domain: clients using it will stop connecting."
-    confirm "Delete the DNS record of $cur?" || { pause; return; }
-    if cf_delete_records A "$cur" "$GEO_IP"; then
-        cf_delete_records A "tns.$cur" "$GEO_IP"            # SlowDNS records of this name, if any
-        cf_delete_records NS "t.$cur" "tns.$cur"
-        rm -f "$AUTO_SUB_FILE"; save_on_change_backup
-        ok "Removed from Cloudflare. Set a new domain with option 1."
-    else
-        err "Nothing deleted: no record of $cur points to $GEO_IP, or Cloudflare refused."
-    fi
-    pause
-}
-
-# ============================================================================
 #  DOMAIN + SSL
 # ============================================================================
 domain_setup() {
@@ -1436,29 +1225,13 @@ domain_setup() {
     local d email cur
     ui_page "DOMAIN & SSL › SET MAIN DOMAIN"
     cur="$(get_domain)"
-    if [[ -n "$cur" ]]; then
-        domain_choice_existing "$cur"
-        case "$DC_PICK" in
-            keep)
-                ok "Keeping the current domain: $cur"; pause; return ;;
-            auto)
-                if auto_domain_apply; then pause; return; fi
-                warn "Auto subdomain is unavailable right now — falling back to manual domain entry." ;;
-            manual) ;;   # fall through to the manual flow below, pre-filled with $cur
-        esac
-    elif domain_choice; then
-        if auto_domain_apply; then pause; return; fi
-        warn "Auto subdomain is unavailable right now — falling back to manual domain entry."
-    fi
-    if origin_active && [[ ! -s "$CF_TOKEN_FILE" && -z "$CF_TOKEN" ]]; then
-        ui_title "CERTIFICATE"; ui_kv "Mode" "Cloudflare Origin CA"; ui_kv "Certbot" "off"; ui_bot
-        ui_copyline "SWITCH TO LET'S ENCRYPT" "rm $APP_DIR/.origin_cert && touch $APP_DIR/.no_origin_ca"
+    [[ -n "$cur" ]] && ui_note "Current domain: $cur (press ENTER to keep it, nothing changes)"
+    ui_in "Domain" d
+    if [[ -z "$d" ]]; then
+        [[ -n "$cur" ]] && ok "Keeping the current domain: $cur"
         pause; return
     fi
-    ui_in "Domain [$cur]" d; d="${d:-$cur}"
     d="$(clean_domain "$d")"
-    if cf_ask_token "$d"; then cf_main_record "$d"; fi
-    if cf_issue_origin_cert "$d"; then pause; return; fi
     check_domain_dns "$d" || { pause; return; }
     email=""
     info "Requesting certificate..."
@@ -1538,6 +1311,8 @@ main() {
     check_os
     mkdir -p "$APP_DIR"; touch "$DB_FILE"
     if [[ "$1" == "--restore" ]]; then pro_restore "$2" || exit 1; main_menu; return; fi
+    # lost marker on a live server: treat as installed, never reinstall over accounts
+    [[ ! -f "$FLAG_FILE" && -s "$DB_FILE" && -s "$XRAY_CONF" ]] && touch "$FLAG_FILE"
     if [[ ! -f "$FLAG_FILE" ]]; then
         local first=""
         while true; do
@@ -2048,7 +1823,10 @@ dm_install() {
 
 dm_renew() {
     ui_page "DOMAIN & SSL › RENEW"
-    if origin_active; then ui_title "CERTIFICATE"; ui_kv "Mode" "Origin CA"; ui_kv "Renewal" "not needed"; ui_bot; pause; return; fi
+    if origin_active; then
+        check_domain_dns "$(get_domain)" || { pause; return; }
+        confirm "Replace the Origin certificate with a public one?" || { pause; return; }
+    fi
     info "Renewing..."
     if SSL_FORCE=1 reissue_all; then ok "Certificate renewed ($(ssl_mode))."
     else err "Renewal failed."; tail -8 "$LOG_FILE" | ui_block "LOG"; fi
@@ -2057,7 +1835,7 @@ dm_renew() {
 
 dm_auto() {
     ui_page "DOMAIN & SSL › AUTO-RENEW"
-    if origin_active; then ui_title "AUTO-RENEW"; ui_kv "Mode" "Origin CA"; ui_kv "Timer" "off"; ui_bot; pause; return; fi
+    if origin_active; then ui_title "AUTO-RENEW"; ui_kv "Mode" "Origin CA"; ui_kv "Timer" "off"; ui_kv "Switch" "option 8"; ui_bot; pause; return; fi
     acme_install >>"$LOG_FILE" 2>&1 && pro_install_ssl_cron
     ui_title "AUTO-RENEW"
     ui_kv "acme.sh" "$([[ -x "$ACME_HOME/acme.sh" ]] && echo installed || echo missing)"
@@ -3441,7 +3219,7 @@ touch "${MODE_FILE%/*}/backup.dirty"
 [[ "$mode" == fallback ]] || rm -f "$APP/.fallback_cert" "$RETRY"
 nginx -t >/dev/null 2>&1 && systemctl try-reload-or-restart nginx
 haproxy -c -q -f /etc/haproxy/haproxy.cfg >/dev/null 2>&1 && systemctl try-reload-or-restart haproxy
-systemctl try-restart xray 2>/dev/null          # Xray has no reload: clients reconnect
+grep -q '"certificateFile"' /usr/local/etc/xray/config.json 2>/dev/null && systemctl try-restart xray 2>/dev/null
 systemctl try-restart eyad-hysteria 2>/dev/null
 systemctl is-active --quiet stunnel4 && systemctl try-reload-or-restart stunnel4
 exit 0
@@ -3550,6 +3328,12 @@ acme_forget() {   # stop acme.sh from renewing over an Origin certificate
     rm -f "$SSL_DIR/acme_domain"
 }
 
+ssl_retire_origin() {   # drop the leftovers of a 15-year Origin certificate
+    rm -f "$APP_DIR/.origin_cert" "$APP_DIR/origin.pem"
+    [[ -s "$OLD_HAP_PEM" && "$(cert_mode_of "$OLD_HAP_PEM")" == origin ]] && rm -f "$OLD_HAP_PEM"
+    return 0
+}
+
 install_ssl_with_fallback() {   # <domain> [extra domains...]  : Let's Encrypt -> ZeroSSL -> local ECDSA
     local d="$1" server prev
     save_on_change_backup
@@ -3560,6 +3344,7 @@ install_ssl_with_fallback() {   # <domain> [extra domains...]  : Let's Encrypt -
             echo "SSL: trying $server for $*"
             if acme_issue "$server" "$@" && acme_deploy "$d"; then
                 ssl_retry_off
+                ssl_retire_origin     # only now: the public certificate is already in place
                 pro_install_ssl_cron >/dev/null 2>&1
                 systemctl disable --now certbot.timer >/dev/null 2>&1   # retired: acme.sh renews now
                 return 0
@@ -3570,6 +3355,9 @@ install_ssl_with_fallback() {   # <domain> [extra domains...]  : Let's Encrypt -
     fi
     # never replace a certificate that still works with a self-signed one
     prev="$(get_domain)"
+    if origin_active || [[ "$(ssl_mode)" == origin ]]; then
+        echo "Both CAs failed: the existing Origin certificate stays untouched"; return 1
+    fi
     if ssl_trusted_valid "$d" || { [[ -n "$prev" ]] && ssl_trusted_valid "$prev"; }; then
         echo "Both CAs failed: the current trusted certificate stays in place"; return 1
     fi
@@ -3653,19 +3441,6 @@ ssl_fail_hint() {   # Let's Encrypt rate limit
 issue_ssl() {   # issue_ssl <domain> [email]
     save_on_change_backup
     local d="$1" email="$2" prev
-    if origin_active; then      # Origin mode: switch the domain with the Origin certificate, never Certbot
-        if { [[ -s "$HAP_PEM" || -s "$APP_DIR/origin.pem" ]] && build_haproxy_pem \
-               && openssl x509 -noout -checkhost "$d" -in "$HAP_PEM" 2>/dev/null | grep -q 'does match'; } \
-           || cf_issue_origin_cert "$d"; then
-            write_nginx_conf "$d" && echo "$d" > "$DOMAIN_FILE" && { haproxy_apply; return $?; }
-            return 1
-        fi
-        if [[ -f "$APP_DIR/origin.pem" ]]; then      # our own Origin certificate does not fit this domain
-            rm -f "$APP_DIR/.origin_cert" "$APP_DIR/origin.pem"
-            issue_ssl "$d" "$email"; return $?
-        fi
-        echo "Origin certificate mode is ON: no CA request (delete $APP_DIR/.origin_cert to use Let's Encrypt)"; return 1
-    fi
     prev="$(get_domain)"
     mkdir -p "$ACME_WEBROOT"
     ssl_migrate
@@ -3681,9 +3456,6 @@ issue_ssl() {   # issue_ssl <domain> [email]
 reissue_all() {   # Nginx server_name + one certificate for main + extra domains
     save_on_change_backup
     local p d
-    if origin_active; then
-        echo "Origin certificate mode is ON: no CA request (delete $APP_DIR/.origin_cert to use Let's Encrypt)"; return 1
-    fi
     local -a names=()
     p="$(get_domain)"; [[ -z "$p" ]] && { err "Set the main domain first."; return 1; }
     names=("$p")
@@ -4234,13 +4006,12 @@ domain_menu() {
     local c
     while true; do
         ui_page "DOMAIN & SSL"
-        ui_opts "1:Set main domain + SSL" "2:Add extra domain" "3:Remove extra domain" "4:List domains" "5:Check DNS records" "6:Verify domain → server" "7:Install / re-issue SSL" "8:Renew SSL now" "9:Auto-renew" "10:Certificate expiry" "11:Check HTTPS" "12:Auto subdomain (view / regenerate)" "13:Remove auto subdomain DNS"
+        ui_opts "1:Set main domain + SSL" "2:Add extra domain" "3:Remove extra domain" "4:List domains" "5:Check DNS records" "6:Verify domain → server" "7:Install / re-issue SSL" "8:Renew SSL now" "9:Auto-renew" "10:Certificate expiry" "11:Check HTTPS"
         ui_select c
         case "$c" in
             1) domain_setup ;; 2) dm_add ;; 3) dm_remove ;; 4) dm_list ;;
             5) dm_dns ;; 6) dm_verify ;; 7) dm_install ;; 8) dm_renew ;;
             9) dm_auto ;; 10) dm_expiry ;; 11) dm_https ;;
-            12) dm_auto_sub ;; 13) dm_auto_remove ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -4482,7 +4253,7 @@ server_menu() {
     while true; do
         ui_page "SERVER & SECURITY"
         ui_opts "1:System Monitor" "2:Security & Fail2Ban" "3:Firewall (UFW)" "4:Logs" "5:Server Message" "6:Powered-By Banner" \
-            "7:Live Online & Kick" "8:Restart Services" "9:Health & Self-Test" "10:Server Report & Clean" "11:Auto-Open on Login"
+            "7:Live Online & Kick" "8:Restart Services" "9:Health & Self-Test" "10:Server Report & Clean" "11:Auto-Open on Login" "12:Update Script"
         ui_select c
         case "$c" in
             1) monitor_menu ;;
@@ -4496,6 +4267,7 @@ server_menu() {
             9) server_health_menu ;;
             10) server_report_menu ;;
             11) tools_autostart ;;
+            12) update_script ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -4623,10 +4395,9 @@ haproxy_apply() {   # (re)build the TLS front end; never leaves 443 closed when 
 }
 
 # ============================================================================
-#  r2: CLOUDFLARE ORIGIN CA (15 years) + FALLBACK CERTIFICATE
-#     Origin CA certificates are trusted by Cloudflare's edge only. With a "DNS only"
-#     record, clients that verify TLS will reject them.
-#     To stay on Let's Encrypt:  touch /etc/eyadtech/.no_origin_ca
+#  r2: FALLBACK CERTIFICATE
+#     Servers that still hold an older Origin certificate keep it until you
+#     re-issue from menu -> 10 (option 7 or 8).
 # ============================================================================
 SSL_RETRY_CRON="/etc/cron.d/eyadtech-ssl-retry"
 
@@ -4646,44 +4417,6 @@ pem_apply() {   # <domain> : point Nginx + HAProxy at the new certificate (only 
 }
 
 ssl_retry_off() { rm -f "$APP_DIR/.fallback_cert" "$SSL_RETRY_CRON"; }
-
-cf_issue_origin_cert() {   # cf_issue_origin_cert <domain>  -> 0 issued and installed
-    local d="$1" tmp body r
-    valid_domain "$d" || return 1
-    [[ -f "$APP_DIR/.no_origin_ca" ]] && return 1
-    [[ -z "$CF_TOKEN" && -s "$CF_TOKEN_FILE" ]] && CF_TOKEN="$(cat "$CF_TOKEN_FILE")"
-    [[ -n "$CF_TOKEN" ]] || return 1
-    command -v openssl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 || return 1
-    tmp="$(mktemp -d)" || return 1
-    if ! ( umask 077
-           openssl ecparam -name prime256v1 -genkey -noout -out "$tmp/key" &&
-           openssl req -new -sha256 -key "$tmp/key" -subj "/CN=$d" -out "$tmp/csr" ) >/dev/null 2>&1; then
-        rm -rf "$tmp"; return 1
-    fi
-    body="$(python3 -c 'import json,sys
-d=sys.argv[1]
-print(json.dumps({"hostnames":[d,"*."+d],"requested_validity":5475,"request_type":"origin-ecc","csr":open(sys.argv[2]).read()}))' "$d" "$tmp/csr")"
-    r="$(cf_api POST /certificates "$body")"
-    if ! printf '%s' "$r" | python3 -c 'import json,sys
-r=json.load(sys.stdin)
-if not r.get("success"):
-    sys.stderr.write("; ".join(str(e.get("message")) for e in r.get("errors",[]))[:300]+"\n"); sys.exit(1)
-print(r["result"]["certificate"].strip())' > "$tmp/crt" 2>"$tmp/err"; then
-        warn "Origin CA not issued: $(tail -n1 "$tmp/err")"
-        rm -rf "$tmp"; return 1
-    fi
-    openssl x509 -noout -in "$tmp/crt" >/dev/null 2>&1 && pem_install "$tmp/crt" "$tmp/key" origin || { rm -rf "$tmp"; return 1; }
-    rm -rf "$tmp"
-    mkdir -p "$APP_DIR"
-    ( umask 077; cp -f "$HAP_PEM" "$APP_DIR/origin.pem" )    # travels inside backups / migrations
-    touch "$APP_DIR/.origin_cert"; ssl_retry_off; acme_forget
-    echo "$d" > "$DOMAIN_FILE"
-    ok "Cloudflare Origin certificate installed for $d and *.$d (15 years)"
-    ui_title "ORIGIN CERTIFICATE"; ui_kv "Trusted by" "Cloudflare only"; ui_kv "DNS only" "needs allow insecure"; ui_bot
-    save_on_change_backup
-    pem_apply "$d"
-    return 0
-}
 
 ssl_selfsigned_pem() {   # <domain> : emergency ECDSA P-256 certificate
     local d="$1" tmp rc
@@ -4719,83 +4452,6 @@ ssl_retry_run() {   # CLI: menu --ssl-retry
     issue_ssl "$d" "" >>"$LOG_FILE" 2>&1
     fallback_active && return 1
     pro_tg_ready && pro_tg_message "✅ <b>SSL ready</b>: a trusted certificate replaced the emergency one for <code>$(pro_html "$d")</code>"
-    return 0
-}
-
-# ============================================================================
-#  CLOUDFLARE API (optional) - creates the DNS records for you.
-#  The token is kept in memory only (never written to disk or to the log).
-# ============================================================================
-CF_TOKEN=""; CF_ZONE=""; CF_ZONE_NAME=""; CF_SKIPPED=0
-
-cf_api() {   # cf_api METHOD /path [json-body]
-    local m="$1" path="$2" body="${3:-}"
-    local -a args=(-sS --max-time 25 -X "$m" -K - -H "Content-Type: application/json")
-    [[ -n "$body" ]] && args+=(--data "$body")
-    printf 'header = "Authorization: Bearer %s"\n' "$CF_TOKEN" | curl "${args[@]}" "https://api.cloudflare.com/client/v4$path"
-}
-cf_ok() { grep -q '"success":true' <<<"$1"; }
-cf_first_id() { grep -oE '"id":"[a-f0-9]{32}"' <<<"$1" | head -1 | cut -d'"' -f4; }
-
-cf_find_zone() {   # cf_find_zone <name>  -> CF_ZONE ; rc 0 found, 1 not found, 2 token rejected
-    local d="$1" r id
-    CF_ZONE=""; CF_ZONE_NAME=""
-    while [[ "$d" == *.* ]]; do
-        r="$(cf_api GET "/zones?name=$d&status=active")"
-        cf_ok "$r" || return 2
-        id="$(cf_first_id "$r")"
-        if [[ -n "$id" ]]; then CF_ZONE="$id"; CF_ZONE_NAME="$d"; return 0; fi
-        d="${d#*.}"
-    done
-    return 1
-}
-
-cf_upsert() {   # cf_upsert <A|NS> <name> <content>   (DNS only, never proxied)
-    local type="$1" name="$2" content="$3" r id body
-    body="$(printf '{"type":"%s","name":"%s","content":"%s","ttl":120,"proxied":false}' "$type" "$name" "$content")"
-    r="$(cf_api GET "/zones/$CF_ZONE/dns_records?type=$type&name=$name")"
-    cf_ok "$r" || { echo "Cloudflare: ${r:0:200}"; return 1; }
-    id="$(cf_first_id "$r")"
-    if [[ -n "$id" ]]; then r="$(cf_api PUT "/zones/$CF_ZONE/dns_records/$id" "$body")"
-    else r="$(cf_api POST "/zones/$CF_ZONE/dns_records" "$body")"; fi
-    cf_ok "$r" || { echo "Cloudflare: ${r:0:300}"; return 1; }
-}
-
-cf_setup_slowdns() {   # cf_setup_slowdns <tunnel-domain> <ns-host>
-    local ip; ip="$(get_ip)"
-    cf_upsert A  "$2" "$ip" || return 1
-    cf_upsert NS "$1" "$2"  || return 1
-}
-
-cf_ask_token() {   # cf_ask_token <name>  -> 0 when connected (CF_ZONE set), 1 when skipped / failed
-    local t rc
-    [[ -n "$CF_TOKEN" && -n "$CF_ZONE" ]] && return 0
-    (( CF_SKIPPED )) && return 1
-    echo
-    ui_title "CLOUDFLARE API TOKEN (optional)"
-    ui_kv "DNS" "Zone · DNS · Edit"
-    ui_kv "Origin CA" "Zone · SSL · Edit"
-    ui_bot
-    ui_secret "Token [skip]" t
-    t="${t//[[:space:]]/}"
-    if [[ -z "$t" ]]; then CF_SKIPPED=1; return 1; fi
-    CF_TOKEN="$t"
-    cf_find_zone "$1"; rc=$?
-    if (( rc == 0 )); then
-        mkdir -p "$APP_DIR" && ( umask 077; printf '%s\n' "$CF_TOKEN" > "$CF_TOKEN_FILE" )
-        ok "Cloudflare connected  (zone: ${CF_ZONE_NAME})"; return 0
-    fi
-    CF_TOKEN=""; CF_ZONE=""; CF_SKIPPED=1
-    if (( rc == 2 )); then err "Cloudflare rejected the token (needs Zone Read + DNS Edit)."
-    else err "Zone for $1 was not found in this Cloudflare account."; fi
-    return 1
-}
-
-cf_main_record() {   # cf_main_record <domain> : A record -> this server, then wait until it resolves
-    local out i
-    out="$(cf_upsert A "$1" "$(get_ip)")" || { warn "Could not create the A record: $out"; return 1; }
-    ok "A record created:  $1 → $(get_ip)"
-    for i in 1 2 3 4 5 6; do check_domain_dns "$1" >/dev/null 2>&1 && return 0; sleep 5; done
     return 0
 }
 
@@ -5252,12 +4908,8 @@ sdns_do_install() {
     if [[ "$host" == *".$ns" || "$host" == "$ns" ]]; then
         err "NS host must not be inside the tunnel domain."; pause; return
     fi
-    if cf_ask_token "$ns" && run_step "Creating DNS records in Cloudflare" cf_setup_slowdns "$ns" "$host"; then
-        :
-    else
-        sdns_records_box "$ns" "$host"
-        confirm "Continue with the installation?" || { pause; return; }
-    fi
+    sdns_records_box "$ns" "$host"
+    confirm "Continue with the installation?" || { pause; return; }
     if ss -Hulnp "( sport = :53 )" 2>/dev/null | grep -vE '127\.0\.0\.(53|54)' | grep -q .; then
         warn "Another program on public UDP 53 will lose external queries."
     fi
@@ -6361,7 +6013,7 @@ pro_restore() {     # pro_restore [file]
     if tar -tzf "$st/b.tar.gz" | grep -qE '^/|(^|/)\.\.(/|$)'; then err "Unsafe paths in archive."; rm -rf "$st"; pause; return 1; fi
     mkdir "$st/x" && tar -xzf "$st/b.tar.gz" -C "$st/x" || { err "Cannot unpack."; rm -rf "$st"; pause; return 1; }
     [[ -f "$st/x/accounts/passwd" && -d "$st/x/rootfs" ]] || { err "This is not a PRO TOOLS backup."; rm -rf "$st"; pause; return 1; }
-    confirm "Restore YOUR backup $(basename "$f")? Overwrites configs as root and moves Cloudflare DNS here." || { rm -rf "$st"; return 1; }
+    confirm "Restore YOUR backup $(basename "$f")? Overwrites configs as root." || { rm -rf "$st"; return 1; }
 
     exec 9>"$PRO_LOCK"; flock -w 120 9
     export EG_NO_BACKUP=1
@@ -6386,7 +6038,6 @@ pro_restore() {     # pro_restore [file]
     rm -rf "$st"
     unset EG_NO_BACKUP
     if (( rc == 0 )); then
-        cf_restore_dns
         pro_dns_reminder
         backup_mark_dirty        # the new server sends its own backup + code
     fi
@@ -6398,7 +6049,6 @@ pro_dns_reminder() {
     local d; d="$(get_domain)"
     echo
     ui_title "RESTORE FINISHED"
-    (( ${CF_DNS_OK:-0} )) && ui_check ok "DNS updated automatically"
     ui_kv "A record" "${d:-your domain}"
     ui_kv "Value" "$(get_ip)"
     ui_kv "Proxy" "DNS only"
@@ -6644,7 +6294,6 @@ pro_watchdog_menu() {
 EG_STATE="/var/lib/eyadtech"                  # per-machine state, never backed up
 DIRTY_FLAG="$EG_STATE/backup.dirty"           # "something changed" (watched by systemd)
 BACKUP_STAMP="$EG_STATE/backup.pushed"           # epoch of the last backup sent (10 s floor)
-CF_TOKEN_FILE="$APP_DIR/cf.token"             # saved so a migration can move DNS
 BK_LOCK="/run/eyadtech-backup.lock"
 
 save_on_change_backup() {   # every change hook calls this: it only records the change and never blocks
@@ -6707,44 +6356,6 @@ UNIT
     systemctl daemon-reload
     systemctl enable --now eyad-shutdown-backup.service >/dev/null 2>&1 \
         || echo "WARNING: backup hooks could not be enabled"
-    return 0
-}
-
-# ------------------------------- CLOUDFLARE ---------------------------------
-cf_repoint() {          # cf_repoint <name> : move the A record here, keeping its proxy setting
-    local name="$1" r id ip body
-    ip="$(get_ip)"
-    [[ "$ip" =~ ^[0-9.]+$ ]] || return 1
-    local CF_TOKEN="$CF_TOKEN" CF_ZONE="$CF_ZONE"
-    if cf_auto_name "$name"; then CF_TOKEN="$CF_API_TOKEN"; CF_ZONE="$CF_ZONE_ID"
-    else cf_find_zone "$name" || return 1; fi
-    r="$(cf_api GET "/zones/$CF_ZONE/dns_records?type=A&name=$name")"
-    cf_ok "$r" || return 1
-    id="$(cf_first_id "$r")"
-    if [[ -n "$id" ]]; then
-        r="$(cf_api PATCH "/zones/$CF_ZONE/dns_records/$id" "{\"content\":\"$ip\"}")"
-    else
-        body="$(printf '{"type":"A","name":"%s","content":"%s","ttl":1,"proxied":%s}' \
-                "$name" "$ip" "$(origin_active && [[ ! -f "$APP_DIR/origin.pem" ]] && echo true || echo false)")"
-        r="$(cf_api POST "/zones/$CF_ZONE/dns_records" "$body")"
-    fi
-    cf_ok "$r"
-}
-
-cf_restore_dns() {      # after a restore: point every restored name at this server
-    local d n all
-    CF_DNS_OK=0
-    d="$(get_domain)"; [[ -n "$d" ]] || return 0
-    [[ -s "$CF_TOKEN_FILE" ]] && CF_TOKEN="$(cat "$CF_TOKEN_FILE")"
-    if [[ -z "$CF_TOKEN" ]] && ! cf_auto_name "$d"; then
-        CF_SKIPPED=0; cf_ask_token "$d" || return 0
-    fi
-    all="$( { domains_all; n="$(sdns_nshost)"; [[ -n "$n" ]] && echo "$n"; } | sort -u )"
-    CF_DNS_OK=1
-    for n in $all; do
-        if cf_repoint "$n"; then ok "Cloudflare: $n → $(get_ip)"
-        else warn "Cloudflare: could not update $n (do it by hand)."; CF_DNS_OK=0; fi
-    done
     return 0
 }
 
