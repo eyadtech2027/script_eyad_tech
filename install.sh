@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-alert-v2"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-xrayfix-v5"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -258,15 +258,17 @@ xray_core_current() {   # xray_core_current [upgrade] : true when the installed 
 }
 
 install_xray() {   # official installer: Xray-linux-64.zip / Xray-linux-arm64-v8a.zip, checksum verified
-    local script v bin="/usr/local/bin/xray" old="" was_active=0
+    local tmp_sh v bin="/usr/local/bin/xray" old="" was_active=0
     xray_log_perms
     xray_core_current "$1" && return 0
-    script="$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" || return 1
-    [[ -n "$script" ]] || return 1
+    tmp_sh="$(mktemp)" || return 1
+    trap 'rm -f "$tmp_sh"; trap - RETURN' RETURN    # one shot: must not fire again in a caller
+    curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$tmp_sh" || return 1
+    [[ -s "$tmp_sh" ]] || return 1
     systemctl is-active --quiet xray 2>/dev/null && was_active=1
     if [[ -x "$bin" ]]; then old="$(mktemp)" && cp -p "$bin" "$old"; fi
     for v in "$XRAY_VERSION" "$XRAY_FALLBACK" ""; do   # "" = latest official release
-        if bash -c "$script" @ install ${v:+--version "$v"} -u root && [[ -x "$bin" ]] && xray_log_perms && xray_config_ok; then
+        if bash "$tmp_sh" install ${v:+--version "$v"} -u root && [[ -x "$bin" ]] && xray_log_perms && xray_config_ok; then
             (( was_active )) && { systemctl restart xray; sleep 1; }
             if (( ! was_active )) || systemctl is-active --quiet xray; then
                 [[ -n "$old" ]] && rm -f "$old"
