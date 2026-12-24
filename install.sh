@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-root"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-alert-v2"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -7236,24 +7236,72 @@ def api(method, params, timeout=20):
 
 
 def server_ip():
-    lines = read_lines(APP + "/server_info")
-    return lines[0] if lines else "unknown"
+    """cached IP; looked up and saved when the cache is missing, empty or unknown"""
+    path = APP + "/server_info"
+    lines = []
+    with contextlib.suppress(OSError):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.read().split("\n")        # keep empty ISP / city lines in place
+    while lines and lines[-1] == "":
+        lines.pop()
+    if lines and lines[0].strip() not in ("", "unknown"):
+        return lines[0].strip()
+    ip = ""
+    for cmd in (("curl", "-s4", "--max-time", "3", "ifconfig.me"), ("ip", "-4", "route", "get", "1.1.1.1")):
+        out = run(*cmd).stdout.strip()
+        if cmd[0] == "ip":
+            m = re.search(r"\bsrc\s+(\S+)", out)
+            out = m.group(1) if m else ""
+        if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", out):
+            ip = out
+            break
+    if not ip:
+        return "غير متوفر"
+    with contextlib.suppress(OSError):
+        write_lines(path, [ip] + lines[1:], 0o644)
+    return ip
+
+
+def server_domain():
+    lines = read_lines("/etc/eyadtech_domain")
+    return lines[0].strip() if lines else ""
+
+
+def remaining_time_text(proto, name):
+    today = datetime.date.today()
+    if proto == "ssh":
+        day = shadow_day(name)
+        if day is None:
+            return "بدون تاريخ انتهاء"
+        end = datetime.date(1970, 1, 1) + datetime.timedelta(days=day)
+        left = day - int(time.time() // 86400)
+        expired = left <= 0                 # SSH locks on the expiry day itself
+    else:
+        rec = xusers().get((proto, name))
+        try:
+            end = datetime.datetime.strptime(rec[0], "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            return "غير معروفة"
+        left = (end - today).days
+        expired = left < 0                  # Xray accounts stay valid on the expiry day
+    return "منتهي (0 يوم)" if expired else "%s (باقي %d يوم)" % (end.isoformat(), left)
 
 
 def alert_text(proto, name, maxdev, count, ips):
+    domain = server_domain()
+    host = "<code>%s</code>" % html.escape(server_ip())
+    if domain:
+        host += " (<code>%s</code>)" % html.escape(domain)
     return ("🚫 <b>Device limit exceeded: account suspended</b>\n"
-            "<b>Server:</b> <code>%s</code>\n<b>Username:</b> <code>%s</code>\n<b>Protocol:</b> %s\n"
+            "<b>VPS IP:</b> %s\n<b>Username:</b> <code>%s</code>\n<b>Protocol:</b> %s\n"
+            "<b>المدة المتبقية:</b> %s\n"
             "<b>Allowed:</b> %d   <b>Detected:</b> %d\n<b>Client IPs:</b> %s\n<b>Time:</b> %s") % (
-        server_ip(), html.escape(name), LABEL[proto], maxdev, count,
+        host, html.escape(name), LABEL[proto], remaining_time_text(proto, name), maxdev, count,
         html.escape(", ".join(ips)) or "not visible (tunnelled)", time.strftime("%F %T"))
 
 
 def alert_params(proto, name, text):
-    kb = {"inline_keyboard": [
-        [{"text": "🔄 إعادة تشغيل الكونفيغ", "callback_data": "reactivate:%s:%s" % (proto, name)}],
-        [{"text": "🗑️ حذف الكونفيغ", "callback_data": "delete:%s:%s" % (proto, name)}]]}
-    return {"chat_id": env().get("CHAT_ID", ""), "parse_mode": "HTML", "text": text,
-            "reply_markup": json.dumps(kb, ensure_ascii=False)}
+    return {"chat_id": env().get("CHAT_ID", ""), "parse_mode": "HTML", "text": text}
 
 
 # -------------------------------- limiter -----------------------------------
