@@ -9,6 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray3"
+BUILD_STAMP="${SCRIPT_BUILD}-root"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -251,7 +252,7 @@ install_xray() {   # official installer: Xray-linux-64.zip / Xray-linux-arm64-v8
     xray_log_perms
     if [[ -x "$bin" ]]; then old="$(mktemp)" && cp -p "$bin" "$old"; fi
     for v in "$XRAY_VERSION" "$XRAY_FALLBACK"; do
-        if bash -c "$script" @ install ${v:+--version "$v"} && [[ -x "$bin" ]] && xray_config_ok; then
+        if bash -c "$script" @ install ${v:+--version "$v"} -u root && [[ -x "$bin" ]] && xray_log_perms && xray_config_ok; then
             (( was_active )) && { systemctl restart xray; sleep 1; }
             if (( ! was_active )) || systemctl is-active --quiet xray; then
                 [[ -n "$old" ]] && rm -f "$old"
@@ -636,7 +637,7 @@ upgrade_ssh_ws() {
     clear
     ui_banner
     ui_phase "UPDATE"
-    : >> "$LOG_FILE"; STEP_N=0; STEP_T=13
+    : >> "$LOG_FILE"; STEP_N=0; STEP_T=14
     run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
     run_step "Disabling unused daemons"        disable_bloat_services || true
     run_step "Updating Xray-core"              install_xray || warn "Xray update failed: previous core kept."
@@ -644,6 +645,7 @@ upgrade_ssh_ws() {
     run_step "Installing SSH WebSocket bridge" setup_ssh_ws  || { sleep 3; return 1; }
     run_step "Opening ports (UFW)"             setup_firewall || true
     run_step "SSH TCP forwarding"              ssh_allow_forwarding || true
+    run_step "Xray log permissions"            xray_log_perms || warn "Xray log permissions not set."
     run_step "VLESS Reality + XHTTP"           xray_upgrade_inbounds || warn "VLESS inbounds not added (see $LOG_FILE)."
     run_step "Unified SSL + auto-renewal"      ssl_upgrade || warn "SSL auto-renewal not set up (see $LOG_FILE)."
     run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE"; sleep 4; return 1; }
@@ -651,7 +653,7 @@ upgrade_ssh_ws() {
     run_step "BadVPN UDPGW (first build takes a few min)" udpgw_setup || true
     run_step "Hysteria v1.3.5"                 hy_auto || warn "Hysteria skipped (menu → 9)."
     STEP_T=0
-    echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
+    echo "$BUILD_STAMP" > "$APP_DIR/.version"
     echo; ok "Update done: SSH + all protocols on 80 / 443 / 8080 ..."
     sleep 2
 }
@@ -812,7 +814,7 @@ full_install() {
         warn "Shortcut not installed (check SCRIPT_URL). You can still run this script directly."
     fi
     STEP_T=0
-    touch "$FLAG_FILE"; echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
+    touch "$FLAG_FILE"; echo "$BUILD_STAMP" > "$APP_DIR/.version"
     echo; ui_progress 1 1 | sed 's/^/  /'; echo
     ok "Installation finished. Type ${W}menu${N} any time to open the panel."
     install_summary
@@ -980,27 +982,22 @@ _xray_edit() {   # xray_edit <jq args...> <filter>
     fi
 }
 
-xray_log_perms() {   # Xray runs as nobody: fix the log now, and again before every service start
-    local d=/etc/systemd/system/xray.service.d f tmp
+xray_log_perms() {   # Xray runs as root: root-owned log + service drop-in, then daemon-reload
+    local d=/etc/systemd/system/xray.service.d f
     mkdir -p /var/log/xray "$d"
     for f in /var/log/xray/access.log /var/log/xray/error.log; do
-        [[ -L "$f" ]] && rm -f "$f"      # never follow a link as root
-        touch "$f"; chown -h nobody:nogroup "$f"; chmod 664 "$f"
+        [[ -L "$f" ]] && rm -f "$f"
+        touch "$f"; chown root:root "$f"; chmod 640 "$f"
     done
-    chown nobody:nogroup /var/log/xray; chmod 775 /var/log/xray
-    tmp="$(mktemp)" || return 1
-    cat > "$tmp" <<'EOF'
+    chown root:root /var/log/xray; chmod 755 /var/log/xray
+    cat > "$d/eyad-log.conf" <<'EOF'
 [Service]
-LogsDirectory=xray
-LogsDirectoryMode=0775
+User=root
+Group=root
 ReadWritePaths=/var/log/xray
-ExecStartPre=+/bin/sh -c 'for f in /var/log/xray/access.log /var/log/xray/error.log; do [ -L "$$f" ] && rm -f "$$f"; touch "$$f"; chown -h nobody:nogroup "$$f"; chmod 664 "$$f"; done'
 EOF
-    if ! cmp -s "$tmp" "$d/eyad-log.conf"; then
-        install -m 644 "$tmp" "$d/eyad-log.conf"
-        systemctl daemon-reload
-    fi
-    rm -f "$tmp"
+    chmod 644 "$d/eyad-log.conf"
+    systemctl daemon-reload
     systemctl reset-failed xray 2>/dev/null
     return 0
 }
@@ -1377,7 +1374,7 @@ main() {
         if [[ "$0" != /usr/local/bin/menu ]]; then
             install_shortcut >/dev/null 2>&1    # refresh 'menu' with this (latest) version
         fi
-        if [[ "$(cat "$APP_DIR/.version" 2>/dev/null)" != "$SCRIPT_BUILD" ]]; then
+        if [[ "$(cat "$APP_DIR/.version" 2>/dev/null)" != "$BUILD_STAMP" ]]; then
             eyad_hooks_install >>"$LOG_FILE" 2>&1
             upgrade_ssh_ws
         fi
@@ -6026,7 +6023,7 @@ pro_restore_services() {
         ensure_pkg stunnel4 stunnel4 && { systemctl enable stunnel4 >/dev/null 2>&1; [[ -f /etc/default/stunnel4 ]] && sed -i 's/^ENABLED=0/ENABLED=1/' /etc/default/stunnel4; }
     fi
     install_shortcut >>"$LOG_FILE" 2>&1 || warn "'menu' shortcut not installed."
-    touch "$FLAG_FILE"; echo "$SCRIPT_BUILD" > "$APP_DIR/.version"
+    touch "$FLAG_FILE"; echo "$BUILD_STAMP" > "$APP_DIR/.version"
     ovpn_restore
     udpgw_setup >>"$LOG_FILE" 2>&1 || true
     hy_auto >>"$LOG_FILE" 2>&1 || warn "Hysteria did not start (menu → 9)."
@@ -7120,16 +7117,11 @@ def migrate():
 
 
 DROPIN = os.environ.get("EG_DROPIN", "/etc/systemd/system/xray.service.d/eyad-log.conf")
-DROPIN_TEXT = r"""[Service]
-LogsDirectory=xray
-LogsDirectoryMode=0775
-ReadWritePaths=/var/log/xray
-ExecStartPre=+/bin/sh -c 'for f in /var/log/xray/access.log /var/log/xray/error.log; do [ -L "$$f" ] && rm -f "$$f"; touch "$$f"; chown -h nobody:nogroup "$$f"; chmod 664 "$$f"; done'
-"""
+DROPIN_TEXT = '[Service]\nUser=root\nGroup=root\nReadWritePaths=/var/log/xray\n'
 
 
 def fix_log_perms():
-    """Xray runs as nobody: fix the log now, and again before every service start"""
+    """Xray runs as root: root-owned log + service drop-in, then daemon-reload"""
     folder = os.path.dirname(ACCESS)
     os.makedirs(folder, exist_ok=True)
     for p in (ACCESS, os.path.join(folder, "error.log")):
@@ -7137,14 +7129,13 @@ def fix_log_perms():
             os.unlink(p)
         open(p, "a").close()
         with contextlib.suppress(Exception):
-            shutil.chown(p, "nobody", "nogroup")
-        os.chmod(p, 0o664)
+            shutil.chown(p, "root", "root")
+        os.chmod(p, 0o640)
     with contextlib.suppress(Exception):
-        shutil.chown(folder, "nobody", "nogroup")
-    os.chmod(folder, 0o775)
-    if read_lines(DROPIN) != [x for x in DROPIN_TEXT.split("\n") if x]:
-        write_file(DROPIN, DROPIN_TEXT, 0o644)
-        run("systemctl", "daemon-reload")
+        shutil.chown(folder, "root", "root")
+    os.chmod(folder, 0o755)
+    write_file(DROPIN, DROPIN_TEXT, 0o644)
+    run("systemctl", "daemon-reload")
     run("systemctl", "reset-failed", "xray")
 
 
@@ -7984,11 +7975,11 @@ if __name__ == "__main__":
         print(e, file=sys.stderr)
         sys.exit(3)
 EGCORE_EOF
-    echo "# build: $SCRIPT_BUILD" >> "$EG_CORE.tmp"
+    echo "# build: $BUILD_STAMP" >> "$EG_CORE.tmp"
     chmod 700 "$EG_CORE.tmp"; mv -f "$EG_CORE.tmp" "$EG_CORE"
 }
 eg() {
-    [[ -f "$EG_CORE" && "$(tail -n1 "$EG_CORE")" == "# build: $SCRIPT_BUILD" ]] || eg_write_core
+    [[ -f "$EG_CORE" && "$(tail -n1 "$EG_CORE")" == "# build: $BUILD_STAMP" ]] || eg_write_core
     python3 "$EG_CORE" "$@"
 }
 
@@ -8015,7 +8006,6 @@ xray_logrotate_setup() {   # copytruncate: Xray keeps writing to the same file, 
     mkdir -p /var/lib/eyadtech /etc/logrotate.d /etc/cron.d
     cat > /etc/logrotate.d/eyadtech-xray <<'EOF'
 /var/log/xray/access.log /var/log/xray/error.log {
-    su nobody nogroup
     size 20M
     rotate 2
     compress
@@ -8033,6 +8023,7 @@ EOF
 eg_setup() {
     mkdir -p "$APP_DIR" /var/lib/eyadtech
     eg_write_core || return 1
+    xray_log_perms
     if [[ -f "$XRAY_CONF" ]]; then eg ensure-log || echo "Xray access log not enabled: Xray device limits will not work"; fi
     xray_logrotate_setup || echo "Xray log rotation not installed"
     # the old bash SSH limiter is replaced
