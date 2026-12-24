@@ -8,7 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
-SCRIPT_BUILD="vFinal-Pro-CF"
+SCRIPT_BUILD="vFinal-Pro-CF-xray1"
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -235,7 +235,7 @@ install_packages() {
     apt-get update -y &&
     apt-get upgrade -y -o Dpkg::Options::="--force-confold" &&
     apt-get install -y nginx curl jq socat \
-        dnsutils ufw openssl cron lsb-release haproxy procps iproute2
+        dnsutils ufw openssl cron lsb-release haproxy procps iproute2 logrotate
 }
 
 xray_config_ok() {   # true when there is no config yet, or the installed core accepts it
@@ -392,9 +392,11 @@ write_xray_config() {
         xray run -test -c "$XRAY_CONF" && systemctl enable xray && systemctl restart xray
         return
     fi
+    mkdir -p /var/log/xray; touch /var/log/xray/access.log
+    chown nobody:nogroup /var/log/xray /var/log/xray/access.log 2>/dev/null
     cat > "$XRAY_CONF" <<EOF
 {
-  "log": { "loglevel": "warning" },
+  "log": { "loglevel": "warning", "access": "/var/log/xray/access.log" },
   "inbounds": [
     {
       "tag": "vless-ws", "listen": "127.0.0.1", "port": $PORT_VLESS, "protocol": "vless",
@@ -472,6 +474,18 @@ write_nginx_conf() {
     rm -f /etc/nginx/sites-enabled/default
     mkdir -p /var/www/html
     {
+        # behind Cloudflare the peer is an edge node: take CF-Connecting-IP, only from Cloudflare ranges
+        echo 'geo $remote_addr $eyad_cf {'
+        echo "    default 0;"
+        for x in 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 \
+                 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 \
+                 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 \
+                 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32; do echo "    $x 1;"; done
+        echo "}"
+        echo 'map "$eyad_cf:$http_cf_connecting_ip" $eyad_client_ip {'
+        echo '    default $remote_addr;'
+        echo '    "~^1:(?<cfip>[0-9A-Fa-f:.]+)$" $cfip;'
+        echo "}"
         echo "server {"
         echo "    listen 80;"
         echo "    listen [::]:80;"
@@ -489,15 +503,15 @@ write_nginx_conf() {
         # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
         printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
         for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS"; do
-            printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $remote_addr;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
+            printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
         cat <<XEOF
     location /xhttp {
         proxy_pass http://127.0.0.1:$PORT_XHTTP;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$remote_addr;
+        proxy_set_header X-Real-IP \$eyad_client_ip;
+        proxy_set_header X-Forwarded-For \$eyad_client_ip;
         proxy_set_header X-Eyad-Edge 1;
         proxy_buffering off;
         proxy_request_buffering off;
@@ -5675,8 +5689,9 @@ pro_load_env() {    # parsed, never sourced
 }
 pro_save_env() {
     mkdir -p "$APP_DIR"
-    ( umask 077; printf 'BOT_TOKEN=%s\nCHAT_ID=%s\nBACKUP_PASS=%s\nCHANNEL_ID=%s\nLIMIT_GRACE=%s\n' \
-        "$BOT_TOKEN" "$CHAT_ID" "$BACKUP_PASS" "$CHANNEL_ID" "${LIMIT_GRACE:-120}" > "$PRO_ENV" )
+    local xg; xg="$(sed -n 's/^XRAY_GRACE=//p' "$PRO_ENV" 2>/dev/null | head -1)"   # keep the optional Xray delay
+    ( umask 077; printf 'BOT_TOKEN=%s\nCHAT_ID=%s\nBACKUP_PASS=%s\nCHANNEL_ID=%s\nLIMIT_GRACE=%s\nXRAY_GRACE=%s\n' \
+        "$BOT_TOKEN" "$CHAT_ID" "$BACKUP_PASS" "$CHANNEL_ID" "${LIMIT_GRACE:-120}" "${xg:-0}" > "$PRO_ENV" )
     chmod 600 "$PRO_ENV"
 }
 pro_tg_ready() { pro_load_env; [[ -n "$BOT_TOKEN" && -n "$CHAT_ID" ]]; }
@@ -6667,7 +6682,7 @@ eg_write_core() {
     cat > "$EG_CORE.tmp" <<'EGCORE_EOF'
 #!/usr/bin/env python3
 # EYAD TECH account engine: limits, expiry, suspension, limiter and Telegram bot (standard library only)
-import contextlib, datetime, fcntl, html, json, os, pwd, grp, re, secrets, shutil, subprocess, sys, time, uuid
+import contextlib, datetime, fcntl, html, ipaddress, json, os, pwd, grp, re, secrets, shutil, subprocess, sys, time, uuid
 import urllib.parse, urllib.request
 
 APP = os.environ.get("EG_APP", "/etc/eyadtech")
@@ -7083,6 +7098,10 @@ def ensure_log():
         for p in (os.path.dirname(ACCESS), ACCESS):
             with contextlib.suppress(Exception):
                 shutil.chown(p, "nobody", "nogroup")
+        nameless = sum(1 for ib in cfg.get("inbounds", []) if ib.get("tag", "").endswith("-ws")
+                       for c in ib.get("settings", {}).get("clients", []) if not c.get("email"))
+        if nameless:
+            print("WARNING: %d Xray client(s) without email cannot be monitored" % nameless, file=sys.stderr)
         if json.dumps(cfg, sort_keys=True) != before:
             apply_xray(cfg)
 
@@ -7190,14 +7209,75 @@ def ssh_sessions():
 
 
 LOG_RE = re.compile(r"from (?:(?:tcp|udp):)?(\[[0-9A-Fa-f:.]+\]|[0-9A-Fa-f:.]+):\d+ accepted .*email: (\S+)")
+TS_RE = re.compile(r"^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)(\.\d+)?")
+STRICT = ("vless", "vmess", "trojan")      # no limit row at all -> 1 device
+
+
+def log_time(line, now):
+    """timestamp of a log line; a time zone difference is corrected"""
+    m = TS_RE.match(line)
+    if not m:
+        return now
+    try:
+        t = time.mktime(time.strptime(m.group(1), "%Y/%m/%d %H:%M:%S")) + float(m.group(2) or 0)
+    except ValueError:
+        return now
+    if abs(now - t) > 600:
+        t += round((now - t) / 900.0) * 900
+    return t
+
+
+def device_key(ip):
+    """IPv6 privacy addresses of one device share a /64"""
+    if ":" in ip:
+        with contextlib.suppress(ValueError):
+            return str(ipaddress.ip_network(ip + "/64", strict=False))
+    return ip
+
+
+def concurrent_ips(events):
+    """IPs in use at the same time; a one-way network switch (A A then B B) counts as one"""
+    span = {}
+    for t, ip in sorted(events):
+        k = device_key(ip)
+        first = span[k][0] if k in span else t
+        span[k] = (first, t, ip)
+    best = []
+    for p, _, _ in span.values():
+        group = [ip for a, b, ip in span.values() if a <= p < b or a == p == b]
+        if len(group) > len(best):
+            best = group
+    if not best and span:
+        best = [max(span.values(), key=lambda v: v[1])[2]]
+    return sorted(best)
+
+
+def online_xray(window=60):
+    """number of Xray accounts with an accepted connection in the last <window> seconds"""
+    now, users = time.time(), set()
+    try:
+        with open(ACCESS, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 8 * 1024 * 1024))
+            data = f.read()
+    except OSError:
+        return 0
+    for line in reversed(data.decode("utf-8", "replace").split("\n")):
+        m = LOG_RE.search(line)
+        if not m:
+            continue
+        if now - log_time(line, now) > window:
+            break
+        users.add(m.group(2))
+    return len(users)
 
 
 class Limiter:
-    WINDOW = 60          # an Xray IP counts for this long after its last new connection
+    WINDOW = 20          # seconds of access.log compared for each Xray account
 
     def __init__(self):
         self.seen, self.over, self.pos, self.inode = {}, {}, 0, None
-        self.pending = []
+        self.pending, self.heavy = [], 0
 
     def read_log(self, now):
         try:
@@ -7220,7 +7300,7 @@ class Limiter:
             ip = m.group(1).strip("[]").replace("::ffff:", "")
             if ip.startswith("127.") or ip == "::1":
                 continue
-            self.seen.setdefault(m.group(2), {})[ip] = now
+            self.seen.setdefault(m.group(2), []).append((log_time(line, now), ip))
         if st.st_size > 50 * 1024 * 1024:
             os.truncate(ACCESS, 0)
             self.pos = 0
@@ -7229,29 +7309,44 @@ class Limiter:
         now = now or time.time()
         self.read_log(now)
         for email in list(self.seen):
-            self.seen[email] = {i: t for i, t in self.seen[email].items() if now - t < self.WINDOW}
-        trial_tick(now)
-        for proto, name, max_gb, used in quota_tick():
+            self.seen[email] = [e for e in self.seen[email] if now - e[0] < self.WINDOW]
+        heavy = now - self.heavy >= 10      # SSH, trials and quotas keep their 10 s pace
+        if heavy:
+            self.heavy = now
+            trial_tick(now)
+        for proto, name, max_gb, used in (quota_tick() if heavy else []):
             try:
                 suspend(proto, name, "quota")
             except Exception as e:
                 print("quota suspend %s %s failed: %s" % (proto, name, e), flush=True)
                 continue
             self.pending.append(quota_alert(proto, name, max_gb, used))
-        g = env().get("LIMIT_GRACE", "")
-        grace = int(g) if g.isdigit() else 120
+        conf = env()
+        g, x = conf.get("LIMIT_GRACE", ""), conf.get("XRAY_GRACE", "")
+        ssh_grace = int(g) if g.isdigit() else 120
+        xray_grace = int(x) if x.isdigit() else 0          # 0 = suspend at once
+        table = limits()
+        for k, v in xusers().items():
+            if k[0] in STRICT:
+                table.setdefault(k, [1, v[1]])
         ssh, watched = None, set()
-        for (proto, name), (maxdev, status) in limits().items():
+        for (proto, name), (maxdev, status) in table.items():
             if status != "active" or maxdev <= 0:
                 self.seen.pop("%s@%s" % (name, proto), None)
                 continue
+            key = (proto, name)
             if proto == "ssh":
+                if not heavy:
+                    if key in self.over:
+                        watched.add(key)
+                    continue
                 ssh = ssh_sessions() if ssh is None else ssh
                 count, ips = ssh.get(name, (0, []))
+                grace = ssh_grace
             else:
-                ips = sorted(self.seen.get("%s@%s" % (name, proto), {}))
+                ips = concurrent_ips(self.seen.get("%s@%s" % (name, proto), []))
                 count = len(ips)
-            key = (proto, name)
+                grace = xray_grace
             if count <= maxdev:
                 continue
             watched.add(key)
@@ -7289,7 +7384,7 @@ def limiter_daemon():
                 last_bw = time.time()
         except Exception as e:
             print("limiter: %s" % e, flush=True)
-        time.sleep(10)
+        time.sleep(3)
 
 
 # ---------------------------------- bot -------------------------------------
@@ -7802,6 +7897,8 @@ def main(a):
     elif cmd == "bw":
         total, since = bw_tick(reset="--reset" in a)
         print("%.2f %.1f" % (total / 1e9, (time.time() - since) / 3600))
+    elif cmd == "online-xray":
+        print(online_xray())
     elif cmd == "limiter":
         limiter_daemon()
     elif cmd == "bot":
@@ -7843,10 +7940,30 @@ WantedBy=multi-user.target
 EOF
 }
 
+xray_logrotate_setup() {   # copytruncate: Xray keeps writing to the same file, no restart needed
+    command -v logrotate >/dev/null 2>&1 || apt-get install -y logrotate >/dev/null 2>&1 || return 1
+    mkdir -p /var/lib/eyadtech /etc/logrotate.d /etc/cron.d
+    cat > /etc/logrotate.d/eyadtech-xray <<'EOF'
+/var/log/xray/access.log /var/log/xray/error.log {
+    size 20M
+    rotate 2
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+    chmod 644 /etc/logrotate.d/eyadtech-xray
+    printf 'PATH=/usr/sbin:/usr/bin:/sbin:/bin\n*/10 * * * * root logrotate -s /var/lib/eyadtech/xray-logrotate.state /etc/logrotate.d/eyadtech-xray >/dev/null 2>&1\n' > /etc/cron.d/eyadtech-xraylog
+    chmod 644 /etc/cron.d/eyadtech-xraylog
+}
+
 eg_setup() {
     mkdir -p "$APP_DIR" /var/lib/eyadtech
     eg_write_core || return 1
     if [[ -f "$XRAY_CONF" ]]; then eg ensure-log || echo "Xray access log not enabled: Xray device limits will not work"; fi
+    xray_logrotate_setup || echo "Xray log rotation not installed"
     # the old bash SSH limiter is replaced
     systemctl disable --now eyad-limiter >/dev/null 2>&1
     rm -f /etc/systemd/system/eyad-limiter.service /usr/local/bin/eyad-limiter.sh
@@ -8307,14 +8424,12 @@ hy_menu() {
 }
 
 # ---------------------------- Telemetry -------------------------------------
-count_online() {   # SSH sessions + Xray users seen in the access log during the last 2 minutes
-    local s x=0 cut
+count_online() {   # SSH sessions + unique Xray accounts active during the last 60 seconds
+    local s x
     s="$(ps -eo args= 2>/dev/null | grep -E '^sshd(-session)?: [A-Za-z0-9_-]+(@[^ ]+)? *$' | grep -cvE ': root(@| |$)')"
-    if [[ -r /var/log/xray/access.log ]]; then
-        cut="$(date -d '-2 min' '+%Y/%m/%d %H:%M:%S')"
-        x="$(tail -n 4000 /var/log/xray/access.log | awk -v c="$cut" '($1" "$2)>=c && / accepted .*email: /{u[$NF]=1} END{n=0; for(k in u) n++; print n}')"
-    fi
-    echo $(( ${s:-0} + ${x:-0} ))
+    x="$(eg online-xray 2>/dev/null)"
+    [[ "$x" =~ ^[0-9]+$ ]] || x=0
+    echo $(( ${s:-0} + x ))
 }
 
 main "$@"
