@@ -8,7 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
-SCRIPT_BUILD="vFinal-Pro-CF-xray1"
+SCRIPT_BUILD="vFinal-Pro-CF-xray3"
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -248,6 +248,7 @@ install_xray() {   # official installer: Xray-linux-64.zip / Xray-linux-arm64-v8
     script="$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" || return 1
     [[ -n "$script" ]] || return 1
     systemctl is-active --quiet xray 2>/dev/null && was_active=1
+    xray_log_perms
     if [[ -x "$bin" ]]; then old="$(mktemp)" && cp -p "$bin" "$old"; fi
     for v in "$XRAY_VERSION" "$XRAY_FALLBACK"; do
         if bash -c "$script" @ install ${v:+--version "$v"} && [[ -x "$bin" ]] && xray_config_ok; then
@@ -267,6 +268,7 @@ install_xray() {   # official installer: Xray-linux-64.zip / Xray-linux-arm64-v8
 }
 
 xray_verify_config() {   # fresh install: fall back to the proven core if the new one rejects our config
+    xray_log_perms
     xray_config_ok && systemctl restart xray && sleep 1 && systemctl is-active --quiet xray && return 0
     local XRAY_VERSION="$XRAY_SAFE" XRAY_FALLBACK="$XRAY_SAFE"
     install_xray && systemctl restart xray && sleep 1 && systemctl is-active --quiet xray
@@ -389,11 +391,10 @@ write_xray_config() {
     mkdir -p "$(dirname "$XRAY_CONF")"
     if [[ -f "$XRAY_CONF" ]] && jq -e '.inbounds[] | select(.tag=="vless-ws")' "$XRAY_CONF" >/dev/null 2>&1; then
         # our config already exists: keep it (and its users)
-        xray run -test -c "$XRAY_CONF" && systemctl enable xray && systemctl restart xray
+        xray run -test -c "$XRAY_CONF" && xray_log_perms && systemctl enable xray && systemctl restart xray
         return
     fi
-    mkdir -p /var/log/xray; touch /var/log/xray/access.log
-    chown nobody:nogroup /var/log/xray /var/log/xray/access.log 2>/dev/null
+    xray_log_perms
     cat > "$XRAY_CONF" <<EOF
 {
   "log": { "loglevel": "warning", "access": "/var/log/xray/access.log" },
@@ -431,7 +432,7 @@ write_xray_config() {
 }
 EOF
     chmod 644 "$XRAY_CONF"
-    xray run -test -c "$XRAY_CONF" && systemctl enable xray && systemctl restart xray
+    xray run -test -c "$XRAY_CONF" && xray_log_perms && systemctl enable xray && systemctl restart xray
 }
 
 # raise Nginx connection limits in the main nginx.conf (idempotent; reverted if "nginx -t" refuses)
@@ -979,11 +980,45 @@ _xray_edit() {   # xray_edit <jq args...> <filter>
     fi
 }
 
-restart_xray() {
+xray_log_perms() {   # Xray runs as nobody: fix the log now, and again before every service start
+    local d=/etc/systemd/system/xray.service.d f tmp
+    mkdir -p /var/log/xray "$d"
+    for f in /var/log/xray/access.log /var/log/xray/error.log; do
+        [[ -L "$f" ]] && rm -f "$f"      # never follow a link as root
+        touch "$f"; chown -h nobody:nogroup "$f"; chmod 664 "$f"
+    done
+    chown nobody:nogroup /var/log/xray; chmod 775 /var/log/xray
+    tmp="$(mktemp)" || return 1
+    cat > "$tmp" <<'EOF'
+[Service]
+LogsDirectory=xray
+LogsDirectoryMode=0775
+ReadWritePaths=/var/log/xray
+ExecStartPre=+/bin/sh -c 'for f in /var/log/xray/access.log /var/log/xray/error.log; do [ -L "$$f" ] && rm -f "$$f"; touch "$$f"; chown -h nobody:nogroup "$$f"; chmod 664 "$$f"; done'
+EOF
+    if ! cmp -s "$tmp" "$d/eyad-log.conf"; then
+        install -m 644 "$tmp" "$d/eyad-log.conf"
+        systemctl daemon-reload
+    fi
+    rm -f "$tmp"
+    systemctl reset-failed xray 2>/dev/null
+    return 0
+}
+
+restart_xray() {   # test -> fix log ownership -> restart
+    local out
+    if ! out="$(xray_config_ok 2>&1)"; then
+        err "Xray rejected the config - restoring previous config."
+        tail -n 4 <<<"$out"
+        [[ -f "$XRAY_CONF.bak" ]] && cp -f "$XRAY_CONF.bak" "$XRAY_CONF"
+        return 1
+    fi
+    xray_log_perms
     systemctl restart xray
     sleep 1
     if ! systemctl is-active --quiet xray; then
         err "Xray failed to start - restoring previous config."
+        journalctl -u xray -n 6 --no-pager -o cat 2>/dev/null
         [[ -f "$XRAY_CONF.bak" ]] && cp -f "$XRAY_CONF.bak" "$XRAY_CONF" && systemctl restart xray
         return 1
     fi
@@ -6871,7 +6906,8 @@ def apply_xray(cfg):
     t = run("xray", "run", "-test", "-c", tmp)
     if t.returncode != 0:
         os.unlink(tmp)
-        raise Fail("Xray rejected the new config")
+        raise Fail("Xray rejected the new config: %s" % (t.stdout + t.stderr).strip()[-600:])
+    fix_log_perms()
     shutil.copy2(XRAY_CONF, XRAY_CONF + ".bak")
     os.replace(tmp, XRAY_CONF)
     run("systemctl", "restart", "xray")
@@ -7083,6 +7119,35 @@ def migrate():
                 os.replace(f, f + ".migrated")
 
 
+DROPIN = os.environ.get("EG_DROPIN", "/etc/systemd/system/xray.service.d/eyad-log.conf")
+DROPIN_TEXT = r"""[Service]
+LogsDirectory=xray
+LogsDirectoryMode=0775
+ReadWritePaths=/var/log/xray
+ExecStartPre=+/bin/sh -c 'for f in /var/log/xray/access.log /var/log/xray/error.log; do [ -L "$$f" ] && rm -f "$$f"; touch "$$f"; chown -h nobody:nogroup "$$f"; chmod 664 "$$f"; done'
+"""
+
+
+def fix_log_perms():
+    """Xray runs as nobody: fix the log now, and again before every service start"""
+    folder = os.path.dirname(ACCESS)
+    os.makedirs(folder, exist_ok=True)
+    for p in (ACCESS, os.path.join(folder, "error.log")):
+        if os.path.islink(p):
+            os.unlink(p)
+        open(p, "a").close()
+        with contextlib.suppress(Exception):
+            shutil.chown(p, "nobody", "nogroup")
+        os.chmod(p, 0o664)
+    with contextlib.suppress(Exception):
+        shutil.chown(folder, "nobody", "nogroup")
+    os.chmod(folder, 0o775)
+    if read_lines(DROPIN) != [x for x in DROPIN_TEXT.split("\n") if x]:
+        write_file(DROPIN, DROPIN_TEXT, 0o644)
+        run("systemctl", "daemon-reload")
+    run("systemctl", "reset-failed", "xray")
+
+
 def ensure_log():
     """access log + trusted client IP header, needed to count Xray devices"""
     with locked():
@@ -7093,17 +7158,22 @@ def ensure_log():
             ss = ib.get("streamSettings") or {}
             if ss.get("network") in ("ws", "xhttp"):
                 ss.setdefault("sockopt", {})["trustedXForwardedFor"] = ["X-Eyad-Edge"]
-        os.makedirs(os.path.dirname(ACCESS), exist_ok=True)
-        open(ACCESS, "a").close()
-        for p in (os.path.dirname(ACCESS), ACCESS):
-            with contextlib.suppress(Exception):
-                shutil.chown(p, "nobody", "nogroup")
+        fix_log_perms()
         nameless = sum(1 for ib in cfg.get("inbounds", []) if ib.get("tag", "").endswith("-ws")
                        for c in ib.get("settings", {}).get("clients", []) if not c.get("email"))
         if nameless:
             print("WARNING: %d Xray client(s) without email cannot be monitored" % nameless, file=sys.stderr)
         if json.dumps(cfg, sort_keys=True) != before:
-            apply_xray(cfg)
+            try:
+                apply_xray(cfg)
+            except Fail as e:           # keep the server up: retry without the header field
+                print("WARNING: %s; client IPs stay hidden" % e, file=sys.stderr)
+                for ib in cfg.get("inbounds", []):
+                    ((ib.get("streamSettings") or {}).get("sockopt") or {}).pop("trustedXForwardedFor", None)
+                apply_xray(cfg)
+        elif run("systemctl", "is-active", "--quiet", "xray").returncode != 0:
+            if run("xray", "run", "-test", "-c", XRAY_CONF).returncode == 0:
+                run("systemctl", "restart", "xray")
 
 
 # ------------------------------- bandwidth ----------------------------------
@@ -7945,6 +8015,7 @@ xray_logrotate_setup() {   # copytruncate: Xray keeps writing to the same file, 
     mkdir -p /var/lib/eyadtech /etc/logrotate.d /etc/cron.d
     cat > /etc/logrotate.d/eyadtech-xray <<'EOF'
 /var/log/xray/access.log /var/log/xray/error.log {
+    su nobody nogroup
     size 20M
     rotate 2
     compress
@@ -8234,6 +8305,8 @@ xray_upgrade_inbounds() {   # idempotent: (re)creates vless-reality + vless-xhtt
             streamSettings:{network:"xhttp", xhttpSettings:{path:"/xhttp", mode:"auto"},
               sockopt:{trustedXForwardedFor:["X-Eyad-Edge"]}} }
         ])' || return 1
+    xray_config_ok >/dev/null 2>&1 || xray_edit '.inbounds |= map(if .streamSettings.sockopt.trustedXForwardedFor
+        then del(.streamSettings.sockopt.trustedXForwardedFor) else . end)' || return 1
     xray_edit '
         .routing.rules = ([(.routing.rules // [])[] | select(.protocol != ["bittorrent"])] +
           [{type:"field", protocol:["bittorrent"], outboundTag:"blocked"}])' || true
