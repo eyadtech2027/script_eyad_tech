@@ -8,7 +8,7 @@
 
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
-SCRIPT_BUILD="vFinal-Pro-CF-xray3"
+SCRIPT_BUILD="vFinal-Pro-CF-xray4"
 BUILD_STAMP="${SCRIPT_BUILD}-root"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
@@ -244,14 +244,28 @@ xray_config_ok() {   # true when there is no config yet, or the installed core a
     XRAY_LOCATION_ASSET=/usr/local/share/xray /usr/local/bin/xray run -test -c "$XRAY_CONF"
 }
 
+xray_core_current() {   # xray_core_current [upgrade] : true when the installed core needs no download
+    local cur want="${XRAY_VERSION#v}"
+    [[ -n "$want" && -x /usr/local/bin/xray ]] || return 1
+    cur="$(/usr/local/bin/xray version 2>/dev/null | awk 'NR==1 && $1=="Xray"{print $2}')"
+    cur="${cur#v}"
+    [[ "$cur" =~ ^[0-9]+(\.[0-9]+)+$ ]] || return 1
+    if [[ "$cur" != "$want" ]]; then      # a newer core is kept only during an upgrade
+        [[ "$1" == upgrade && "$(printf '%s\n%s\n' "$want" "$cur" | sort -V | tail -n1)" == "$cur" ]] || return 1
+    fi
+    systemctl cat xray >/dev/null 2>&1 && xray_config_ok >/dev/null 2>&1 || return 1
+    echo "Xray $cur already installed: download skipped"
+}
+
 install_xray() {   # official installer: Xray-linux-64.zip / Xray-linux-arm64-v8a.zip, checksum verified
     local script v bin="/usr/local/bin/xray" old="" was_active=0
+    xray_log_perms
+    xray_core_current "$1" && return 0
     script="$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" || return 1
     [[ -n "$script" ]] || return 1
     systemctl is-active --quiet xray 2>/dev/null && was_active=1
-    xray_log_perms
     if [[ -x "$bin" ]]; then old="$(mktemp)" && cp -p "$bin" "$old"; fi
-    for v in "$XRAY_VERSION" "$XRAY_FALLBACK"; do
+    for v in "$XRAY_VERSION" "$XRAY_FALLBACK" ""; do   # "" = latest official release
         if bash -c "$script" @ install ${v:+--version "$v"} -u root && [[ -x "$bin" ]] && xray_log_perms && xray_config_ok; then
             (( was_active )) && { systemctl restart xray; sleep 1; }
             if (( ! was_active )) || systemctl is-active --quiet xray; then
@@ -640,7 +654,7 @@ upgrade_ssh_ws() {
     : >> "$LOG_FILE"; STEP_N=0; STEP_T=14
     run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
     run_step "Disabling unused daemons"        disable_bloat_services || true
-    run_step "Updating Xray-core"              install_xray || warn "Xray update failed: previous core kept."
+    run_step "Updating Xray-core"              install_xray upgrade || warn "Xray update failed: previous core kept."
     run_step "SSH keep-alive tuning"           configure_ssh_tuning || true
     run_step "Installing SSH WebSocket bridge" setup_ssh_ws  || { sleep 3; return 1; }
     run_step "Opening ports (UFW)"             setup_firewall || true
