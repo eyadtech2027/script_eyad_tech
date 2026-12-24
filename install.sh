@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-xrayfix-v5"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-xrayfix-v6"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -268,7 +268,7 @@ install_xray() {   # official installer: Xray-linux-64.zip / Xray-linux-arm64-v8
     systemctl is-active --quiet xray 2>/dev/null && was_active=1
     if [[ -x "$bin" ]]; then old="$(mktemp)" && cp -p "$bin" "$old"; fi
     for v in "$XRAY_VERSION" "$XRAY_FALLBACK" ""; do   # "" = latest official release
-        if bash "$tmp_sh" install ${v:+--version "$v"} -u root && [[ -x "$bin" ]] && xray_log_perms && xray_config_ok; then
+        if bash "$tmp_sh" install ${v:+--version "$v"} --manually-restart-later && [[ -x "$bin" ]] && xray_log_perms && xray_config_ok; then
             (( was_active )) && { systemctl restart xray; sleep 1; }
             if (( ! was_active )) || systemctl is-active --quiet xray; then
                 [[ -n "$old" ]] && rm -f "$old"
