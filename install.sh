@@ -1085,7 +1085,7 @@ xray_create() {   # proto label
     xray_user_exists "$tag" "${name}@${proto}" && { err "User already exists."; pause; return; }
     grep -q "^${proto}|${name}|" "$DB_FILE" 2>/dev/null && { err "'$name' is expired or suspended: renew or delete it."; pause; return; }
     ask_num "Days" 30 0 3650 || { pause; return; }; days="$NUM"
-    ask_num "Devices" 1 0 100 || { pause; return; }; lim="$NUM"
+    ask_num "Devices (0 = unlimited)" 1 0 100000 || { pause; return; }; lim="$NUM"
     ask_gb || { pause; return; }
 
     xray_provision "$proto" "$name" "$days" "$lim" "$GB" || { pause; return; }
@@ -1154,12 +1154,14 @@ print_account_card() {   # print_account_card <proto> <user> <secret> <expires> 
     ui_kv "● EXPIRY & QUOTA" "$exp · $cap · $devtxt"
     ui_sep
     ui_row "${W}READY-TO-COPY LINKS${N}"
+    COPY_L=(); COPY_V=()
     case "$proto" in
         ssh) ssh_copy_lines "$u" "$s" ;;
         *)   print_links "$proto" "$s" "$u"; print_eyad_uri "$proto" "$u" "$s" ;;
     esac
     echo
     ui_accent
+    copy_menu
     echo
 }
 
@@ -1192,7 +1194,7 @@ quick_create_server() {   # one step: a ready-to-sell account on one protocol, o
         fi
     done
     ask_num "Days" 30 1 3650 || { pause; return; }; days="$NUM"
-    ask_num "Devices" 1 0 100 || { pause; return; }; lim="$NUM"
+    ask_num "Devices (0 = unlimited)" 1 0 100000 || { pause; return; }; lim="$NUM"
     ask_gb || { pause; return; }
     pw=""
     if [[ " ${list[*]} " == *" ssh "* ]]; then
@@ -1494,7 +1496,7 @@ ssh_bulk() {
     valid_name "${prefix}01" || { err "Invalid prefix."; pause; return; }
     ask_num "Accounts" 5 1 100 || { pause; return; }; cnt="$NUM"
     ask_num "Days" 30 1 3650 || { pause; return; }; days="$NUM"
-    ask_num "Devices" 1 0 100 || { pause; return; }; lim="$NUM"
+    ask_num "Devices (0 = unlimited)" 1 0 100000 || { pause; return; }; lim="$NUM"
     confirm "Create $cnt accounts (${prefix}01 ...)?" || return
     for ((i=1; i<=cnt; i++)); do
         u="$(printf '%s%02d' "$prefix" "$i")"
@@ -1544,7 +1546,7 @@ ssh_edit() {
            if echo "${u}:${p}" | chpasswd; then ssh_acc_save "$u" "$p"; ok "Password changed."; ui_copyline "PASSWORD" "$p"; else err "Failed."; fi ;;
         2) ask_num "Days" 30 1 3650 || { pause; return; }
            if chage -E "$(date -d "+${NUM} days" +%F)" "$u" && eg restore ssh "$u"; then ok "Active. Expires: $(ssh_exp_text "$u")"; else err "Failed."; fi ;;
-        3) ask_num "Devices" 1 0 100 || { pause; return; }
+        3) ask_num "Devices (0 = unlimited)" 1 0 100000 || { pause; return; }
            ssh_limit_set "$u" "$NUM" && ok "Limit saved." ;;
         4) if passwd -S "$u" 2>/dev/null | awk '{print $2}' | grep -q '^L'; then
                if eg restore ssh "$u"; then ok "Account unlocked."; else err "Not unlocked."; fi
@@ -2846,7 +2848,27 @@ ui_block() {   # <command> | ui_block "TITLE"
     (( n )) || ui_row "${D}none${N}"
     ui_bot
 }
-ui_copyline() { echo; ui_head "$1"; ui_val "${3:-$G}" "$2"; }   # unbordered, copy-ready
+COPY_L=(); COPY_V=()   # lines of the current card, for copy_menu
+ui_copyline() { echo; ui_head "$1"; ui_val "${3:-$G}" "$2"; [[ -n "$2" ]] && { COPY_L+=("$1"); COPY_V+=("$2"); }; }   # unbordered, copy-ready
+copy_clip() { printf '\033]52;c;%s\a' "$(printf '%s' "$1" | base64 | tr -d '\n')"; }   # OSC 52: the terminal app sets the clipboard
+copy_menu() {   # type a number to copy that line; Enter leaves
+    local n i all
+    [[ -t 0 && -t 1 ]] && (( ${#COPY_V[@]} )) || return 0
+    echo
+    for i in "${!COPY_L[@]}"; do printf '  [%d] Copy %s\n' "$(( i + 1 ))" "${COPY_L[i]}"; done
+    printf '  [a] Copy all\n'
+    while read -rp "  Copy number (Enter = done): " n; do
+        case "$n" in
+            "") break ;;
+            a|A) all="$(for i in "${!COPY_L[@]}"; do printf '%s\n%s\n\n' "${COPY_L[i]}" "${COPY_V[i]}"; done)"
+                 copy_clip "$all"; ok "Copied all." ;;
+            *) if [[ "$n" =~ ^[1-9][0-9]?$ ]] && (( n <= ${#COPY_V[@]} )); then
+                   copy_clip "${COPY_V[n-1]}"; ok "Copied: ${COPY_L[n-1]}"
+               else warn "Invalid number."; fi ;;
+        esac
+    done
+    return 0
+}
 ui_tend() { (( UI_TN )) || ui_row "${D}none${N}"; ui_bot; }
 _ui_grid() {   # _ui_grid <columns> <cell>...   equal-width cells inside the box
     local ncol="$1" room=$(( ${UI_W:-$(ui_cols)} - 6 )) cw cell s line="" i=0 pad
@@ -3711,7 +3733,7 @@ ssh_create() {
     ui_in "Password" p
     [[ -z "$p" ]] && p="$(rand_pass)"
     ask_num "Days" 30 1 3650 || { pause; return; }; days="$NUM"
-    ask_num "Devices" 1 0 100 || { pause; return; }; lim="$NUM"
+    ask_num "Devices (0 = unlimited)" 1 0 100000 || { pause; return; }; lim="$NUM"
     ask_gb || { pause; return; }
     ssh_add_user "$u" "$p" "$days" "$lim" >/dev/null || { err "Failed to create the account."; pause; return; }
     dev="$lim"; (( lim == 0 )) && dev="unlimited"
@@ -3750,6 +3772,8 @@ ssh_account_details() {
     pem_cert_active && ui_kv "TLS cert" "not publicly trusted"
     ui_bot
     pick_host
+    card="$(client_card "$u" "$p")"
+    printf '\033]52;c;%s\a' "$(printf '%s' "$card" | base64 -w0)"   # clipboard, where supported
     print_account_card ssh "$u" "$p" "$(ssh_exp_text "$u")" "${lim:-unlimited}" "see Traffic usage"
     CARD_HOST=""
     hy_installed && ui_copyline "HYSTERIA (shared)" "$(hy_uri)"
@@ -3759,8 +3783,6 @@ ssh_account_details() {
         ui_kv "Scramble" "$(ovpn_scramble_line | sed 's/^scramble //' | grep . || echo off)"
         ui_bot
     fi
-    card="$(client_card "$u" "$p")"
-    printf '\033]52;c;%s\a' "$(printf '%s' "$card" | base64 -w0)"   # clipboard, where supported
     pause
 }
 
@@ -8244,7 +8266,7 @@ pro_limits_menu() {
         [[ -z "$v" || "${v,,}" == menu || "$v" == 0 ]] && return
         [[ "$v" =~ ^[0-9]+$ ]] && (( v >= 1 && v <= ${#rows[@]} )) || { err "Invalid number."; sleep 1; continue; }
         IFS='|' read -r p n m st <<< "${rows[$((v-1))]}"
-        ask_num "Devices" "${m/no limit/0}" 0 100 || { pause; continue; }
+        ask_num "Devices (0 = unlimited)" "${m/no limit/0}" 0 100000 || { pause; continue; }
         if eg limit-set "$p" "$n" "$NUM"; then ok "Saved for $n."; else err "Could not save."; fi
         read -r cur _ <<< "${cap[$p:$n]:-0 0}"
         ask_num "Data GB" "$cur" 0 9999999 || { pause; continue; }
