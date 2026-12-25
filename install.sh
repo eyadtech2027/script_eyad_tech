@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v9"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v10"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -4664,7 +4664,7 @@ udpc_auto_install() {   # used by the main installer: default port, no questions
 
 udpc_uninstall() {
     systemctl disable --now udp-custom >/dev/null 2>&1
-    rm -f "$UDPC_UNIT"; rm -rf "$UDPC_DIR"; rm -f "$UDPC_EXCL_FILE" "$UDPC_URL_FILE"
+    rm -f "$UDPC_UNIT"; rm -rf "$UDPC_DIR" "$EG_STATE/files$UDPC_DIR"; rm -f "$UDPC_EXCL_FILE" "$UDPC_URL_FILE"
     systemctl daemon-reload
     udpc_firewall close
 }
@@ -5715,7 +5715,7 @@ ovpn_menu() {
             5) ui_page "OPENVPN › LOGS"; journalctl -u "$(ovpn_unit udp)" -u "$(ovpn_unit tcp)" --no-pager -n 40 -o short 2>/dev/null | cut -c1-150 | ui_block "LOG"; pause ;;
             6) if confirm "Remove OpenVPN?"; then
                    ovpn_remove_services
-                   confirm "Delete the keys too? (old client files stop working)" && rm -rf "$OVPN_PKI"
+                   confirm "Delete the keys too? (old client files stop working)" && rm -rf "$OVPN_PKI" "$EG_STATE/files$OVPN_PKI"
                    backup_mark_dirty
                    ok "Removed."
                fi; pause ;;
@@ -6418,6 +6418,12 @@ pro_file_guard() {  # only for services that are still enabled: a removed featur
         bin="$(sed -n 's/^ExecStart=[-@+!]*\([^ ]*\).*/\1/p' "$u" | tail -n1)"
         case "$bin" in /usr/local/*|/etc/*|/opt/*) pro_keep "$bin" ;; esac
     done
+    # keys and configs that no ExecStart names, for engines that are still enabled
+    if compgen -G "$d/*.wants/eyad-openvpn@*.service" >/dev/null; then
+        for u in ca.crt ca.key ca.srl server.crt server.key tc.key xor.pass scramble_mode; do pro_keep "$OVPN_PKI/$u"; done
+        for u in udp tcp; do pro_keep "$OVPN_DIR/eyad-$u.conf"; done
+    fi
+    compgen -G "$d/*.wants/udp-custom.service" >/dev/null && pro_keep "$UDPC_DIR/config.json"
     (( PRO_RESTORED )) && systemctl daemon-reload
     return 0
 }
