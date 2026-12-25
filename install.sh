@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-xrayfix-v6"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v9"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -831,6 +831,7 @@ full_install() {
     fi
     STEP_T=0
     touch "$FLAG_FILE"; echo "$BUILD_STAMP" > "$APP_DIR/.version"
+    pro_watchdog_auto >>"$LOG_FILE" 2>&1 || warn "Watchdog not installed (PRO TOOLS → Watchdog)."
     echo; ui_progress 1 1 | sed 's/^/  /'; echo
     ok "Installation finished. Type ${W}menu${N} any time to open the panel."
     install_summary
@@ -1395,6 +1396,7 @@ main() {
         if [[ "$(cat "$APP_DIR/.version" 2>/dev/null)" != "$BUILD_STAMP" ]]; then
             eyad_hooks_install >>"$LOG_FILE" 2>&1
             upgrade_ssh_ws
+            pro_watchdog_auto >>"$LOG_FILE" 2>&1
         fi
     fi
     main_menu
@@ -6280,16 +6282,240 @@ pro_wd_alert() {    # <key> <html>   at most one alert per key every 10 minutes
     pro_tg_message "$2" || pro_wd_log "alert not sent: $PRO_TG_ERR"
 }
 
+pro_conf_file() {   # <service>  -> the config file that can be rolled back
+    case "$1" in xray) echo "$XRAY_CONF" ;; nginx) echo "$NGINX_CONF" ;; haproxy) echo "$HAP_CFG" ;; *) return 1 ;; esac
+}
+pro_snapshot() {    # keep the last config that passed its test on a healthy service
+    local f d="$EG_STATE/lastgood"
+    f="$(pro_conf_file "$1")" && [[ -s "$f" ]] || return 0
+    cmp -s "$f" "$d/$1" && return 0
+    pro_config_ok "$1" || return 0
+    mkdir -p "$d" && chmod 700 "$d" && cp -f "$f" "$d/$1"
+}
+pro_rollback() {    # put the last good config back; undo if it fails the test too
+    local f d="$EG_STATE/lastgood"
+    f="$(pro_conf_file "$1")" && [[ -s "$d/$1" && -f "$f" ]] || return 1
+    cp -f "$f" "$d/$1.broken" || return 1
+    cat "$d/$1" > "$f"      # keeps the owner and mode of the live file
+    pro_config_ok "$1" && return 0
+    cat "$d/$1.broken" > "$f"; return 1
+}
+pro_disk_guard() {  # a full disk stops services: free space at 90 %
+    local use; use="$(df -P / | awk 'NR==2{gsub(/%/,"",$5); print $5}')"
+    [[ "$use" =~ ^[0-9]+$ ]] && (( use >= 90 )) || return 0
+    journalctl --vacuum-size=100M >/dev/null 2>&1
+    find /var/log -xdev -type f -name '*.log' -size +50M -exec truncate -s 0 {} + 2>/dev/null
+    apt-get clean >/dev/null 2>&1
+    pro_wd_log "disk was ${use}% full: logs and package cache cleaned"
+    pro_wd_alert disk "🧹 Disk on <code>$(get_ip)</code> was ${use}% full. Old logs cleaned."
+}
+pro_watchdog_auto() {   # on by default, unless the owner removed or paused it
+    [[ -f "$APP_DIR/.watchdog_off" || -f "$WD_PAUSE" ]] && return 0
+    pro_watchdog_install
+}
+
+pro_db_sane() {     # <file>: an empty file is valid (all users deleted); garbage is not
+    [[ -f "$1" ]] || return 1
+    [[ "$(tr -d '\0' < "$1" | wc -c)" -eq "$(wc -c < "$1")" ]] || return 1
+    if [[ "$1" == *.json ]]; then
+        ! command -v jq >/dev/null 2>&1 || jq empty "$1" >/dev/null 2>&1
+    else
+        ! grep -vqE '^[[:space:]]*(#.*)?$|\|' "$1"
+    fi
+}
+pro_data_guard() {  # keep copies of the user databases; bring back a lost or corrupted one
+    local n f d="$EG_STATE/userdata" day
+    mkdir -p "$d/last" && chmod 700 "$d" "$d/last" || return 0
+    day="$d/$(date +%F)"
+    (
+        flock -w 20 8 || exit 0     # same lock as the account engine
+        for n in ssh_accounts.db xray_users.db user_limits.db user_quotas.db suspended_xray.json; do
+            f="$APP_DIR/$n"
+            if pro_db_sane "$f"; then
+                cmp -s "$f" "$d/last/$n" || cp -p "$f" "$d/last/$n"
+                [[ -f "$day/$n" ]] || { mkdir -p "$day" && chmod 700 "$day" && cp -p "$f" "$day/$n"; }
+            elif [[ -f "$d/last/$n" ]]; then
+                [[ -f "$f" ]] && cp -p "$f" "$d/$n.broken"
+                cp -p "$d/last/$n" "$f" || continue
+                pro_wd_log "user data: $n was lost or corrupted, restored"
+                pro_wd_alert "data-$n" "🗂 <code>$n</code> on <code>$(get_ip)</code> was lost or corrupted. Restored the last good copy."
+            fi
+        done
+    ) 8>"$EG_LOCK"
+    # daily copies: keep the newest 7
+    find "$d" -mindepth 1 -maxdepth 1 -type d -name '20*' | sort -r | tail -n +8 | xargs -r rm -rf
+}
+pro_ws_ok() {       # <url> [curl args]: does a WebSocket upgrade go all the way through?
+    local url="$1" code; shift
+    code="$(curl -sk -o /dev/null -w '%{http_code}' --http1.1 --max-time 5 -H 'Connection: Upgrade' \
+        -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+        -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "$@" "$url" 2>/dev/null)"
+    [[ "$code" == 101 ]]
+}
+pro_path_one() {    # <key> <label> <units> <url> [curl args]
+    local key="$1" label="$2" units="$3" mark="$EG_STATE/path_$1" u; shift 3
+    if pro_ws_ok "$@"; then touch "$mark"; rm -f "$mark.tried"; return 0; fi
+    [[ -f "$mark" ]] || return 0              # never worked here: not ours to fix
+    sleep 3; pro_ws_ok "$@" && return 0
+    # one repair attempt per 30 minutes: never a restart loop
+    [[ -n "$(find "$mark.tried" -mmin -30 2>/dev/null)" ]] && return 0
+    touch "$mark.tried"
+    for u in $units; do
+        systemctl is-enabled --quiet "$u" 2>/dev/null || continue
+        pro_config_ok "$u" && systemctl restart "$u" 2>>"$WD_LOG"
+    done
+    sleep 3
+    if pro_ws_ok "$@"; then
+        pro_wd_log "path $label: was broken, repaired"
+        pro_wd_alert "path-$key" "♻️ Connection path <b>$label</b> on <code>$(get_ip)</code> was broken. Repaired."
+    else
+        pro_wd_log "path $label: STILL BROKEN"
+        pro_wd_alert "path-$key" "🚨 Connection path <b>$label</b> on <code>$(get_ip)</code> is broken and a restart did not fix it."
+    fi
+}
+pro_path_check() {  # test what a client uses: port -> web server -> VPN service
+    local d; d="$(get_domain)"
+    mkdir -p "$EG_STATE"
+    pro_path_one ws80 "VLESS · 80" "xray nginx" "http://127.0.0.1:80/vless" -H "Host: ${d:-localhost}"
+    pro_path_one ssh80 "SSH WS · 80" "eyad-ws-ssh nginx" "http://127.0.0.1:80/" -H "Host: ${d:-localhost}"
+    [[ -n "$d" ]] && pro_path_one ws443 "VLESS · 443" "xray nginx haproxy" "https://$d/vless" --resolve "$d:443:127.0.0.1"
+    return 0
+}
+
+pro_due() {         # <key> <minutes>: true at most once per period
+    local mark="$EG_STATE/due_$1"
+    mkdir -p "$EG_STATE"
+    [[ -n "$(find "$mark" -mmin "-$2" 2>/dev/null)" ]] && return 1
+    touch "$mark"
+}
+pro_keep() {        # <file>: keep a copy, or put the file back if it is gone or empty
+    local f="$1" c="$EG_STATE/files$1"
+    if [[ -s "$f" ]]; then
+        [[ "$(stat -c '%s %Y' "$f")" == "$(stat -c '%s %Y' "$c" 2>/dev/null)" ]] && return 0
+        mkdir -p "${c%/*}" && cp -p "$f" "$c.new" && mv -f "$c.new" "$c"
+    elif [[ -s "$c" ]]; then
+        mkdir -p "${f%/*}" && cp -p "$c" "$f.new" && mv -f "$f.new" "$f" || return 1
+        PRO_RESTORED=1
+        pro_wd_log "file: restored $f"
+        pro_wd_alert "file-${f##*/}" "🧩 <code>$f</code> on <code>$(get_ip)</code> was missing. Restored."
+    fi
+}
+pro_file_guard() {  # only for services that are still enabled: a removed feature stays removed
+    local d="${SYSD:-/etc/systemd/system}" u name pattern bin
+    [[ -f "$FLAG_FILE" ]] || return 0
+    mkdir -p "$EG_STATE/files" && chmod 700 "$EG_STATE/files" || return 0
+    PRO_RESTORED=0
+    pro_keep /usr/local/bin/menu
+    pro_keep "$EG_CORE"
+    # unit files: present now, or saved earlier and still linked from a .wants folder
+    for u in $( { ls "$d"/eyad*.service "$d"/udp-custom.service "$d"/xray.service 2>/dev/null
+                  find "$EG_STATE/files$d" -maxdepth 1 -name '*.service' 2>/dev/null | sed "s|^$EG_STATE/files||"; } | sort -u ); do
+        name="${u##*/}"; pattern="$name"
+        [[ "$name" == *@.service ]] && pattern="${name%.service}*.service"
+        compgen -G "$d/*.wants/$pattern" >/dev/null || continue
+        pro_keep "$u"
+        [[ -f "$u" ]] || continue
+        bin="$(sed -n 's/^ExecStart=[-@+!]*\([^ ]*\).*/\1/p' "$u" | tail -n1)"
+        case "$bin" in /usr/local/*|/etc/*|/opt/*) pro_keep "$bin" ;; esac
+    done
+    (( PRO_RESTORED )) && systemctl daemon-reload
+    return 0
+}
+pro_ssh_guard() {   # a broken sshd_config locks you out at the next restart: undo it now
+    local f="${SSHD_CONF:-/etc/ssh/sshd_config}" d="$EG_STATE/lastgood"
+    command -v sshd >/dev/null 2>&1 && [[ -f "$f" ]] || return 0
+    mkdir -p /run/sshd "$d" && chmod 700 "$d"
+    if sshd -t >/dev/null 2>&1; then
+        cmp -s "$f" "$d/sshd_config" || cp -p "$f" "$d/sshd_config"
+        return 0
+    fi
+    [[ -s "$d/sshd_config" ]] || return 0
+    cp -p "$f" "$d/sshd_config.broken"
+    cat "$d/sshd_config" > "$f"
+    if sshd -t >/dev/null 2>&1; then
+        pro_wd_log "ssh: broken sshd_config replaced with the last good one"
+        pro_wd_alert sshd-conf "🔐 Broken SSH config on <code>$(get_ip)</code> was replaced with the last good one."
+    else                # the fault is elsewhere: leave the owner's file as it was
+        cat "$d/sshd_config.broken" > "$f"
+        pro_wd_alert sshd-conf "🛑 SSH config test fails on <code>$(get_ip)</code>. Fix it before any restart."
+    fi
+}
+pro_firewall_guard() {  # SSH, 80 and 443 must stay open; an explicit DENY is respected
+    local p st
+    command -v ufw >/dev/null 2>&1 || return 0
+    st="$(ufw status 2>/dev/null)"
+    grep -q '^Status: active' <<<"$st" || return 0
+    for p in "$(ssh_port_now)" 80 443; do
+        [[ -n "$p" ]] || continue
+        grep -qE "^$p(/tcp)?[[:space:]]" <<<"$st" && continue
+        ufw allow "$p/tcp" >/dev/null 2>&1 || continue
+        pro_wd_log "firewall: reopened $p/tcp"
+        pro_wd_alert "fw-$p" "🧱 Port $p on <code>$(get_ip)</code> had no firewall rule. Opened again."
+    done
+}
+pro_ssl_guard() {   # under 10 days left means the normal renewal failed: try again, once a day
+    [[ -s "${SSL_FULLCHAIN:-}" ]] || return 0
+    openssl x509 -checkend $((10 * 86400)) -noout -in "$SSL_FULLCHAIN" >/dev/null 2>&1 && return 0
+    pro_due ssl 1440 || return 0
+    pro_wd_log "ssl: certificate expires within 10 days, renewing"
+    pro_renew_ssl 9>&- >/dev/null 2>&1
+    openssl x509 -checkend $((10 * 86400)) -noout -in "$SSL_FULLCHAIN" >/dev/null 2>&1 && return 0
+    pro_wd_alert ssl "🔒 Certificate on <code>$(get_ip)</code> expires within 10 days and was not renewed. Check DNS and port 80."
+}
+pro_ram_guard() {   # under 7 % free twice in a row: restart the heaviest VPN service
+    local free mark="$EG_STATE/ram_low" u m top="" max=0
+    free="$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if (t) printf "%d", a*100/t}' "${MEMINFO:-/proc/meminfo}")"
+    [[ "$free" =~ ^[0-9]+$ ]] || return 0
+    if (( free >= 7 )); then rm -f "$mark"; return 0; fi
+    [[ -f "$mark" ]] || { mkdir -p "$EG_STATE"; touch "$mark"; return 0; }
+    pro_due ram 30 || return 0
+    for u in xray nginx haproxy eyad-ws-ssh udp-custom eyad-hysteria eyad-slowdns eyad-udpgw eyadtech-tgbot; do
+        m="$(systemctl show -p MemoryCurrent --value "$u" 2>/dev/null)"
+        [[ "$m" =~ ^[0-9]{1,15}$ ]] && (( m > max )) && { max=$m; top=$u; }
+    done
+    [[ -n "$top" ]] && pro_config_ok "$top" && systemctl restart "$top" 2>>"$WD_LOG"
+    pro_wd_log "ram: ${free}% free, restarted ${top:-nothing}"
+    pro_wd_alert ram "🧠 Memory low on <code>$(get_ip)</code> (${free}% free). Restarted: ${top:-nothing}."
+}
+pro_daily_report() {    # one message a day after 20:00 Morocco time
+    local hour day mark="$EG_STATE/report_day" down="" state s n disk ram
+    hour="$(TZ=Africa/Casablanca date +%H)"; day="$(TZ=Africa/Casablanca date +%F)"
+    (( 10#$hour >= 20 )) || return 0
+    [[ "$(cat "$mark" 2>/dev/null)" == "$day" ]] && return 0
+    for s in $(pro_services); do systemctl is-active --quiet "$s" || down+="$s "; done
+    n="$(grep -c "^$(date +%F)" "$WD_LOG" 2>/dev/null)"
+    state="✅ all running"; [[ -n "$down" ]] && state="❌ down: $down"
+    disk="$(df -P / | awk 'NR==2{print $5}')"
+    ram="$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if (t) printf "%d%%", a*100/t}' "${MEMINFO:-/proc/meminfo}")"
+    pro_tg_message "📋 <b>Daily report</b> <code>$(get_ip)</code>
+Services: $state
+Watchdog events today: ${n:-0}
+Disk used: $disk · RAM free: $ram" && { mkdir -p "$EG_STATE"; echo "$day" > "$mark"; }
+    return 0
+}
+
 pro_watchdog_run() {    # CLI: menu --watchdog
     local s why host
     [[ -f "$WD_PAUSE" ]] && return 0
     exec 9>"$PRO_LOCK"; flock -n 9 || return 0
     host="$(get_ip)"
+    pro_disk_guard
+    pro_data_guard
+    pro_file_guard
+    pro_ssh_guard
+    pro_firewall_guard
+    pro_ssl_guard
+    pro_ram_guard
     pro_choke_check
     for s in $(pro_services); do
-        pro_healthy "$s" && continue
+        pro_healthy "$s" && { pro_snapshot "$s"; continue; }
         sleep 3; pro_healthy "$s" && continue          # confirm before touching anything
         why="$WD_WHY"; pro_wd_log "$s: $why"
+        [[ "$s" == xray ]] && xray_log_perms >/dev/null 2>&1
+        if ! pro_config_ok "$s" && pro_rollback "$s"; then
+            pro_wd_log "$s: broken config replaced with the last good one"
+            pro_wd_alert "$s-rollback" "⏪ <b>$s</b> on <code>$host</code>: broken config replaced with the last good one. Check your recent changes."
+        fi
         if ! pro_config_ok "$s"; then
             pro_wd_log "$s: config test failed, not restarted"
             pro_wd_alert "$s" "🛑 <b>$s</b> on <code>$host</code>: $why and its config test fails. Fix it by hand."
@@ -6307,6 +6533,7 @@ pro_watchdog_run() {    # CLI: menu --watchdog
             pro_wd_alert "$s-down" "🚨 <b>$s</b> on <code>$host</code> is still down: $WD_WHY"
         fi
     done
+    pro_path_check
     # SlowDNS also needs its 53 -> 5300 redirect (a firewall reload can drop it)
     if systemctl is-enabled --quiet eyad-slowdns-nat 2>/dev/null \
        && ! iptables -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-ports "$SDNS_PORT" 2>/dev/null; then
@@ -6316,6 +6543,7 @@ pro_watchdog_run() {    # CLI: menu --watchdog
        && ! iptables -t nat -C PREROUTING -p udp --dport "$OVPN_PORT" -m addrtype --dst-type LOCAL -j ACCEPT 2>/dev/null; then
         systemctl restart eyad-openvpn-nat && pro_wd_log "OpenVPN NAT rules restored"
     fi
+    pro_daily_report
     exec 9>&-
 }
 
@@ -6332,15 +6560,16 @@ pro_watchdog_install() {
     ensure_pkg cron crontab || return 1
     command -v ss >/dev/null || ensure_pkg iproute2 ss || return 1
     mkdir -p "$APP_DIR"
-    printf '#!/bin/sh\nexec /usr/local/bin/menu --watchdog\n' > "$WD_SCRIPT"; chmod 700 "$WD_SCRIPT"
+    printf '#!/bin/sh\nm=/usr/local/bin/menu\n[ -s "$m" ] || cp -p %s/files"$m" "$m"\nexec "$m" --watchdog\n' "$EG_STATE" > "$WD_SCRIPT"; chmod 700 "$WD_SCRIPT"
     pro_dropins || return 1
     printf 'PATH=%s\n* * * * * root %s >/dev/null 2>&1\n' "$PATH" "$WD_SCRIPT" > "$WD_CRON"; chmod 644 "$WD_CRON"
     printf '%s {\n    weekly\n    rotate 4\n    compress\n    missingok\n    notifempty\n}\n' "$WD_LOG" > /etc/logrotate.d/eyadtech-watchdog
     systemctl enable --now cron >/dev/null 2>&1
-    rm -f "$WD_PAUSE"; touch "$APP_DIR/.watchdog_on"
+    rm -f "$WD_PAUSE" "$APP_DIR/.watchdog_off"; touch "$APP_DIR/.watchdog_on"
 }
 
 pro_watchdog_remove() {
+    mkdir -p "$APP_DIR"; touch "$APP_DIR/.watchdog_off"
     rm -f "$WD_CRON" "$WD_SCRIPT" "$APP_DIR/.watchdog_on" "$WD_PAUSE" /etc/systemd/system/*.service.d/eyad-autoheal.conf
     systemctl daemon-reload
 }
