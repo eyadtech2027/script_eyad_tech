@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v16"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v17"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -7765,10 +7765,12 @@ def online_xray(window=60):
 
 
 class Limiter:
-    WINDOW = 20          # seconds of access.log compared for each Xray account
+    WINDOW = 60          # seconds of access.log compared for each Xray account
+    QUIET = 60           # the over-limit timer survives short silences of one device
 
     def __init__(self):
         self.seen, self.over, self.pos, self.inode = {}, {}, 0, None
+        self.last = {}       # key -> last time it was over the limit
         self.pending, self.heavy = [], 0
 
     def read_log(self, now):
@@ -7841,8 +7843,12 @@ class Limiter:
                 count = len(ips)
                 grace = xray_grace
             if count <= maxdev:
+                # phones open connections in bursts: one quiet moment must not restart the timer
+                if key in self.over and now - self.last.get(key, 0) < self.QUIET:
+                    watched.add(key)
                 continue
             watched.add(key)
+            self.last[key] = now
             first = self.over.setdefault(key, now)
             if now - first >= grace:
                 try:
