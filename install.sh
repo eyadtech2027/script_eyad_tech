@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v10"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v12"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -7565,16 +7565,18 @@ def alert_params(proto, name, text):
 
 # -------------------------------- limiter -----------------------------------
 def ssh_sessions():
-    """{user: (session count, sorted non-loopback IPs)}"""
+    """{user: (device count, sorted client IPs)}"""
     pids = {}
     for line in run("ps", "-eo", "pid=,args=").stdout.split("\n"):
         m = re.match(r"\s*(\d+)\s+sshd(?:-session)?: ([A-Za-z0-9_-]+)(?:@\S+)?\s*$", line)
         if m:
             pids[m.group(1)] = m.group(2)
+    # only connections INTO sshd are clients; the tunnel's own outgoing ones are websites
+    ports = set(re.findall(r"(?m)^port (\d+)$", run("sshd", "-T").stdout)) or {"22"}
     peers = {}
     for line in run("ss", "-Htnp", "state", "established").stdout.split("\n"):
         f = line.split()
-        if len(f) < 4 or "sshd" not in line:
+        if len(f) < 4 or "sshd" not in line or f[2].rsplit(":", 1)[-1] not in ports:
             continue
         ip = f[3].rsplit(":", 1)[0].strip("[]").replace("::ffff:", "")
         if ip.startswith("127.") or ip == "::1":
@@ -7583,11 +7585,14 @@ def ssh_sessions():
             peers[pid] = ip
     out = {}
     for pid, user in pids.items():
-        n, ips = out.get(user, (0, set()))
+        unknown, ips = out.get(user, (0, set()))
         if pid in peers:
             ips.add(peers[pid])
-        out[user] = (n + 1, ips)
-    return {u: (n, sorted(ips)) for u, (n, ips) in out.items()}
+        else:
+            unknown += 1        # e.g. SSH over WebSocket: the real address is not visible
+        out[user] = (unknown, ips)
+    # connections from one address are one device; each unknown one still counts
+    return {u: (unknown + len({device_key(ip) for ip in ips}), sorted(ips)) for u, (unknown, ips) in out.items()}
 
 
 LOG_RE = re.compile(r"from (?:(?:tcp|udp):)?(\[[0-9A-Fa-f:.]+\]|[0-9A-Fa-f:.]+):\d+ accepted .*email: (\S+)")
