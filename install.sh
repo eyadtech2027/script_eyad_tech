@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v12"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v15"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -6357,6 +6357,7 @@ pro_path_one() {    # <key> <label> <units> <url> [curl args]
     if pro_ws_ok "$@"; then touch "$mark"; rm -f "$mark.tried"; return 0; fi
     [[ -f "$mark" ]] || return 0              # never worked here: not ours to fix
     sleep 3; pro_ws_ok "$@" && return 0
+    pro_strike "path_$key" || return 0          # three minutes in a row before touching it
     # one repair attempt per 30 minutes: never a restart loop
     [[ -n "$(find "$mark.tried" -mmin -30 2>/dev/null)" ]] && return 0
     touch "$mark.tried"
@@ -6376,6 +6377,7 @@ pro_path_one() {    # <key> <label> <units> <url> [curl args]
 pro_path_check() {  # test what a client uses: port -> web server -> VPN service
     local d; d="$(get_domain)"
     mkdir -p "$EG_STATE"
+    pro_choked && return 0                      # busy server: slow answers prove nothing
     pro_path_one ws80 "VLESS · 80" "xray nginx" "http://127.0.0.1:80/vless" -H "Host: ${d:-localhost}"
     pro_path_one ssh80 "SSH WS · 80" "eyad-ws-ssh nginx" "http://127.0.0.1:80/" -H "Host: ${d:-localhost}"
     [[ -n "$d" ]] && pro_path_one ws443 "VLESS · 443" "xray nginx haproxy" "https://$d/vless" --resolve "$d:443:127.0.0.1"
@@ -6483,21 +6485,72 @@ pro_ram_guard() {   # under 7 % free twice in a row: restart the heaviest VPN se
     pro_wd_log "ram: ${free}% free, restarted ${top:-nothing}"
     pro_wd_alert ram "🧠 Memory low on <code>$(get_ip)</code> (${free}% free). Restarted: ${top:-nothing}."
 }
-pro_daily_report() {    # one message a day after 20:00 Morocco time
-    local hour day mark="$EG_STATE/report_day" down="" state s n disk ram
-    hour="$(TZ=Africa/Casablanca date +%H)"; day="$(TZ=Africa/Casablanca date +%F)"
-    (( 10#$hour >= 20 )) || return 0
-    [[ "$(cat "$mark" 2>/dev/null)" == "$day" ]] && return 0
+pro_strike() {      # <key>: true on the third failed check in a row (checks run every minute)
+    local f="$EG_STATE/strike_$1" n
+    mkdir -p "$EG_STATE"
+    [[ -n "$(find "$f" -mmin -5 2>/dev/null)" ]] || rm -f "$f"
+    n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$f"
+    (( n >= 3 ))
+}
+pro_restart_allowed() {     # <service>: at most 3 restarts per hour, never a loop
+    local f="$EG_STATE/restarts_$1" now recent n=0
+    mkdir -p "$EG_STATE"; now="$(date +%s)"
+    recent="$(awk -v t=$((now - 3600)) '$1 > t' "$f" 2>/dev/null)"
+    [[ -n "$recent" ]] && n="$(wc -l <<<"$recent")"
+    (( n < 3 )) || return 1
+    printf '%s\n' ${recent} "$now" > "$f"
+}
+pro_night_report() {    # services, resources and what each account used today
+    local s down="" state disk ram n usage
     for s in $(pro_services); do systemctl is-active --quiet "$s" || down+="$s "; done
-    n="$(grep -c "^$(date +%F)" "$WD_LOG" 2>/dev/null)"
     state="✅ all running"; [[ -n "$down" ]] && state="❌ down: $down"
     disk="$(df -P / | awk 'NR==2{print $5}')"
     ram="$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if (t) printf "%d%%", a*100/t}' "${MEMINFO:-/proc/meminfo}")"
-    pro_tg_message "📋 <b>Daily report</b> <code>$(get_ip)</code>
+    n="$(grep -c "^$(date -d yesterday +%F)\|^$(date +%F)" "$WD_LOG" 2>/dev/null)"
+    usage="$(sort -t'|' -k4,4nr "$APP_DIR/user_quotas.db" 2>/dev/null \
+        | awk -F'|' '$4 > 0 { t += $4; if (++c <= 15) printf "%s (%s): %.2f GB\n", $2, $1, $4/1073741824 }
+                     END { printf "Total: %.2f GB, %d accounts", t/1073741824, c }')"
+    pro_tg_message "📋 <b>Night report</b> <code>$(get_ip)</code>
 Services: $state
-Watchdog events today: ${n:-0}
-Disk used: $disk · RAM free: $ram" && { mkdir -p "$EG_STATE"; echo "$day" > "$mark"; }
-    return 0
+Events since yesterday: ${n:-0}
+Disk used: $disk · RAM free: $ram
+$usage"
+}
+pro_usage_reset() {     # consumed GB back to 0; a copy of the old counters is kept 30 days
+    local q="$APP_DIR/user_quotas.db" d="$EG_STATE/usage" proto name cap used
+    [[ -f "$APP_DIR/.keep_usage" || ! -s "$q" ]] && return 0
+    mkdir -p "$d" && chmod 700 "$d" && cp -p "$q" "$d/$(date +%F).db" || return 1   # no copy, no reset
+    find "$d" -name '*.db' -mtime +30 -delete
+    while IFS='|' read -r proto name cap used; do
+        [[ "$cap" =~ ^[0-9]+$ && "$used" =~ ^[0-9]+$ ]] && (( used > 0 )) || continue
+        eg quota-set "$proto" "$name" "$cap" --reset </dev/null >/dev/null 2>&1 \
+            || pro_wd_log "usage: could not reset $proto $name"
+    done < "$d/$(date +%F).db"
+    pro_wd_log "usage: counters reset"
+}
+pro_night() {       # 03:00 Morocco time, once a day: report, reset usage, reboot
+    local hour day mark="$EG_STATE/night_day" up s
+    hour="$(TZ=Africa/Casablanca date +%H)"; day="$(TZ=Africa/Casablanca date +%F)"
+    [[ "$hour" == 03 ]] || return 0
+    [[ "$(cat "$mark" 2>/dev/null)" == "$day" ]] && return 0
+    mkdir -p "$EG_STATE"; echo "$day" > "$mark" || return 0     # written first: never twice a night
+    pro_night_report || pro_wd_log "night: report not sent"
+    pro_usage_reset
+    [[ -f "$APP_DIR/.no_night_reboot" ]] && return 0
+    read -r up _ < "${UPTIMEF:-/proc/uptime}"
+    (( ${up%.*} >= 3600 )) || return 0
+    pgrep -x 'apt-get|apt|dpkg' >/dev/null 2>&1 && { pro_wd_log "night: reboot skipped, package install running"; return 0; }
+    # a broken config would not come back up after a reboot
+    for s in $(pro_services) ssh; do
+        if ! pro_config_ok "$s" || { [[ "$s" == ssh ]] && ! sshd -t >/dev/null 2>&1; }; then
+            pro_wd_log "night: reboot skipped, $s config test failed"
+            pro_wd_alert night "🛑 <code>$(get_ip)</code>: night reboot skipped, $s config is broken."
+            return 0
+        fi
+    done
+    touch "$REBOOT_PENDING"; pro_wd_log "night: rebooting"
+    eg bw >/dev/null 2>&1; sync
+    reboot
 }
 
 pro_watchdog_run() {    # CLI: menu --watchdog
@@ -6514,9 +6567,14 @@ pro_watchdog_run() {    # CLI: menu --watchdog
     pro_ram_guard
     pro_choke_check
     for s in $(pro_services); do
-        pro_healthy "$s" && { pro_snapshot "$s"; continue; }
+        pro_healthy "$s" && { rm -f "$EG_STATE/strike_$s"; pro_snapshot "$s"; continue; }
         sleep 3; pro_healthy "$s" && continue          # confirm before touching anything
         why="$WD_WHY"; pro_wd_log "$s: $why"
+        # running but slow: a busy server answers late, and a restart would cut everyone off
+        if [[ "$why" != "not running" ]]; then
+            pro_choked && continue
+            pro_strike "$s" || continue
+        fi
         [[ "$s" == xray ]] && xray_log_perms >/dev/null 2>&1
         if ! pro_config_ok "$s" && pro_rollback "$s"; then
             pro_wd_log "$s: broken config replaced with the last good one"
@@ -6525,6 +6583,10 @@ pro_watchdog_run() {    # CLI: menu --watchdog
         if ! pro_config_ok "$s"; then
             pro_wd_log "$s: config test failed, not restarted"
             pro_wd_alert "$s" "🛑 <b>$s</b> on <code>$host</code>: $why and its config test fails. Fix it by hand."
+            continue
+        fi
+        if ! pro_restart_allowed "$s"; then
+            pro_wd_alert "$s-loop" "🚨 <b>$s</b> on <code>$host</code> keeps failing ($why). Already restarted 3 times this hour."
             continue
         fi
         systemctl reset-failed "$s" 2>/dev/null
@@ -6549,7 +6611,7 @@ pro_watchdog_run() {    # CLI: menu --watchdog
        && ! iptables -t nat -C PREROUTING -p udp --dport "$OVPN_PORT" -m addrtype --dst-type LOCAL -j ACCEPT 2>/dev/null; then
         systemctl restart eyad-openvpn-nat && pro_wd_log "OpenVPN NAT rules restored"
     fi
-    pro_daily_report
+    pro_night
     exec 9>&-
 }
 
@@ -7564,6 +7626,11 @@ def alert_params(proto, name, text):
 
 
 # -------------------------------- limiter -----------------------------------
+def own_ips():
+    """the server's own addresses: traffic coming back from itself is not a device"""
+    return set(run("hostname", "-I").stdout.split()) | {server_ip()}
+
+
 def ssh_sessions():
     """{user: (device count, sorted client IPs)}"""
     pids = {}
@@ -7573,7 +7640,7 @@ def ssh_sessions():
             pids[m.group(1)] = m.group(2)
     # only connections INTO sshd are clients; the tunnel's own outgoing ones are websites
     ports = set(re.findall(r"(?m)^port (\d+)$", run("sshd", "-T").stdout)) or {"22"}
-    peers = {}
+    peers, own = {}, own_ips()
     for line in run("ss", "-Htnp", "state", "established").stdout.split("\n"):
         f = line.split()
         if len(f) < 4 or "sshd" not in line or f[2].rsplit(":", 1)[-1] not in ports:
@@ -7584,6 +7651,7 @@ def ssh_sessions():
         for pid in re.findall(r"pid=(\d+)", line):
             peers[pid] = ip
     out = {}
+    peers = {pid: ip for pid, ip in peers.items() if ip not in own}
     for pid, user in pids.items():
         unknown, ips = out.get(user, (0, set()))
         if pid in peers:
@@ -7680,12 +7748,13 @@ class Limiter:
             chunk = f.read(8 * 1024 * 1024)
         end = chunk.rfind(b"\n") + 1
         self.pos += end
+        own = own_ips() if end else set()
         for line in chunk[:end].decode("utf-8", "replace").split("\n"):
             m = LOG_RE.search(line)
             if not m:
                 continue
             ip = m.group(1).strip("[]").replace("::ffff:", "")
-            if ip.startswith("127.") or ip == "::1":
+            if ip.startswith("127.") or ip == "::1" or ip in own:
                 continue
             self.seen.setdefault(m.group(2), []).append((log_time(line, now), ip))
         if st.st_size > 50 * 1024 * 1024:
@@ -7711,7 +7780,7 @@ class Limiter:
         conf = env()
         g, x = conf.get("LIMIT_GRACE", ""), conf.get("XRAY_GRACE", "")
         ssh_grace = int(g) if g.isdigit() else 120
-        xray_grace = int(x) if x.isdigit() else 0          # 0 = suspend at once
+        xray_grace = int(x) if x.isdigit() and int(x) > 0 else ssh_grace   # a moving phone is not two
         table = limits()
         for k, v in xusers().items():
             if k[0] in STRICT:
@@ -8442,6 +8511,11 @@ pro_choke_check() {
     read -r up _ < "${UPTIMEF:-/proc/uptime}"
     (( ${up%.*} >= 600 )) || return 0               # let a fresh boot settle
     host="$(get_ip)"
+    if [[ ! -f "$APP_DIR/.auto_reboot" ]]; then    # default: warn only, never cut clients off
+        pro_wd_log "CHOKED ($CHOKE_WHY): warning only"
+        pro_wd_alert choke "⚠️ <code>$host</code> is under heavy load ($CHOKE_WHY). Nothing was restarted."
+        return 0
+    fi
     if [[ -z "$(find "$CHOKE_MARK" -mmin -5 2>/dev/null)" ]]; then
         # Stage 1: soft recovery
         touch "$CHOKE_MARK"; pro_wd_log "CHOKED ($CHOKE_WHY): soft recovery"
