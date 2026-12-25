@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v15"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v16"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -519,7 +519,7 @@ write_nginx_conf() {
         echo "    server_name $sn;"
         echo '    location ^~ /.well-known/acme-challenge/ { root /var/www/html; default_type text/plain; }'
         # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
-        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
+        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
         for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS"; do
             printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
@@ -552,6 +552,7 @@ setup_ssh_ws() {
 #!/usr/bin/env python3
 # EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
 import asyncio
+import os
 import socket
 LISTEN = ("127.0.0.1", __LPORT__)
 SSH = ("127.0.0.1", __SSHPORT__)
@@ -595,7 +596,26 @@ def nodelay(w):
     except Exception:
         pass
 
+MAP_DIR = "/run/eyad-ws-ssh"   # <local port towards sshd> -> real client address
+
+def remember(sw, head):
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"x-real-ip":
+            try:
+                ip = value.strip().decode("ascii")
+                socket.inet_pton(socket.AF_INET6 if ":" in ip else socket.AF_INET, ip)
+                os.makedirs(MAP_DIR, 0o700, exist_ok=True)
+                path = "%s/%d" % (MAP_DIR, sw.get_extra_info("sockname")[1])
+                with open(path, "w") as f:
+                    f.write(ip)
+                return path
+            except (OSError, ValueError):
+                return None
+    return None
+
 async def handle(cr, cw):
+    path = None
     try:
         nodelay(cw)
         buf = b""
@@ -608,6 +628,7 @@ async def handle(cr, cw):
         rest = buf.split(b"\r\n\r\n", 1)[1]
         sr, sw = await asyncio.open_connection(*SSH)
         nodelay(sw)
+        path = remember(sw, buf.split(b"\r\n\r\n", 1)[0])
         cw.write(build_resp())
         await cw.drain()
         if rest:
@@ -619,6 +640,12 @@ async def handle(cr, cw):
             cw.close()
         except Exception:
             pass
+    finally:
+        if path:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 async def main():
     srv = await asyncio.start_server(handle, *LISTEN)
@@ -7626,6 +7653,9 @@ def alert_params(proto, name, text):
 
 
 # -------------------------------- limiter -----------------------------------
+WS_MAP = "/run/eyad-ws-ssh"
+
+
 def own_ips():
     """the server's own addresses: traffic coming back from itself is not a device"""
     return set(run("hostname", "-I").stdout.split()) | {server_ip()}
@@ -7645,9 +7675,15 @@ def ssh_sessions():
         f = line.split()
         if len(f) < 4 or "sshd" not in line or f[2].rsplit(":", 1)[-1] not in ports:
             continue
-        ip = f[3].rsplit(":", 1)[0].strip("[]").replace("::ffff:", "")
+        ip, port = f[3].rsplit(":", 1)
+        ip = ip.strip("[]").replace("::ffff:", "")
         if ip.startswith("127.") or ip == "::1":
-            continue
+            ip = ""                 # SSH over WebSocket: ask the bridge who is behind this port
+            with contextlib.suppress(OSError, ValueError):
+                with open("%s/%d" % (WS_MAP, int(port))) as fh:
+                    ip = fh.read().strip()
+            if not ip or ip.startswith("127."):
+                continue
         for pid in re.findall(r"pid=(\d+)", line):
             peers[pid] = ip
     out = {}
@@ -7659,8 +7695,9 @@ def ssh_sessions():
         else:
             unknown += 1        # e.g. SSH over WebSocket: the real address is not visible
         out[user] = (unknown, ips)
-    # connections from one address are one device; each unknown one still counts
-    return {u: (unknown + len({device_key(ip) for ip in ips}), sorted(ips)) for u, (unknown, ips) in out.items()}
+    # one address = one device. Connections with no visible address are never proof of a second one
+    return {u: (len({device_key(ip) for ip in ips}) or min(unknown, 1), sorted(ips))
+            for u, (unknown, ips) in out.items()}
 
 
 LOG_RE = re.compile(r"from (?:(?:tcp|udp):)?(\[[0-9A-Fa-f:.]+\]|[0-9A-Fa-f:.]+):\d+ accepted .*email: (\S+)")
