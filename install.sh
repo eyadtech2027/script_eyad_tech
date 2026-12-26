@@ -2520,13 +2520,19 @@ ssh_edit() {
     pause
 }
 
+ui_pick_user() {   # VAR : a number from the list becomes that username; a typed name still works
+    local _n="${!1}"
+    [[ "$_n" =~ ^[0-9]{1,4}$ && -n "${UI_PICK[10#$_n]:-}" ]] && printf -v "$1" '%s' "${UI_PICK[10#$_n]}"
+    return 0
+}
 ssh_renew() {
     save_on_change_backup
     local u d t base
     ui_page "SSH MANAGER › RENEW USER"
     ssh_list_inline
-    ui_in "Username" u
+    ui_in "Number or username" u; ui_pick_user u
     if ! { valid_name "$u" && ssh_is_managed "$u"; }; then err "User not found or protected."; pause; return; fi
+    info "Renewing: $u"
     ask_num "Add days" 30 1 3650 || { pause; return; }
     d="$(ssh_exp_days "$u")"; t=$(( $(date +%s) / 86400 ))
     if [[ -z "$d" || "$d" == "-1" || "$d" -lt "$t" ]]; then base="$t"; else base="$d"; fi
@@ -2651,7 +2657,8 @@ xray_edit_user() {   # proto label
     ui_page "${label^^} MANAGER › EDIT USER"
     xray_db_sync
     xray_status_list "$proto" "$label" all
-    ui_in "Username" name
+    ui_in "Number or username" name; ui_pick_user name
+    info "Selected: $name"
     valid_name "$name" || { err "Invalid name."; pause; return; }
     email="${name}@${proto}"
     grep -q "^${proto}|${name}|" "$DB_FILE" || xray_user_exists "$tag" "$email" \
@@ -3828,11 +3835,8 @@ setup_v2_components() {
 #    confirm "Question?" / pause
 # ============================================================================
 _ui_size() { UI_W=""; UI_W="$(ui_cols)"; }
-_ui_emit() {   # <expanded text that already fits>  -> one closed row
-    local w="${UI_W:-$(ui_cols)}" pad
-    _ui_strip "$1"; pad=$(( w - 6 - ${#_UI_PLAIN} )); (( pad < 0 )) && pad=0
-    # the column jump keeps the right border in place even with double-width characters (emoji)
-    printf ' %b│%b %s\033[0m%*s\033[%dG %b│%b\n' "$BD" "$N" "$1" "$pad" '' $(( w - 2 )) "$BD" "$N"
+_ui_emit() {   # open row with a thin left rail
+    printf '  %b▏%b %s\033[0m\n' "$BD" "$N" "$1"
 }
 ui_blank() { _ui_emit ""; }
 ui_raw() {   # ui_raw <literal text> [colour]   command output: never interpreted, hard wrapped
@@ -3976,12 +3980,14 @@ ui_pill() {   # ui_pill <state>
     printf '%b %s %b' "$col" "${s^^}" "$N"
 }
 ui_thead() {   # <#> <name heading> <right heading>   close with ui_tend
+    UI_PICK=()   # list number -> username
     local room=$(( ${UI_W:-$(ui_cols)} - 6 )) left pad
     left="$(_ui_pad "$1" 4)$2"; pad=$(( room - ${#left} - ${#3} )); (( pad < 1 )) && pad=1
     ui_top; ui_row "${D}${left}$(printf '%*s' "$pad" '')$3${N}"; ui_sep
     UI_TN=0
 }
 ui_trow() {    # <number> <name> <state or empty> <detail>
+    [[ "$1" =~ ^[0-9]+$ ]] && UI_PICK[$1]="$2"
     local room=$(( ${UI_W:-$(ui_cols)} - 6 )) left pad l
     (( UI_TN > 0 )) && ui_blank
     UI_TN=$(( UI_TN + 1 ))
@@ -4064,30 +4070,21 @@ ui_cols() {
 _ui_dash() { local n="$1" s; (( n < 1 )) && return; printf -v s '%*s' "$n" ''; printf '%s' "${s// /─}"; }
 ui_hr()   { _ui_dash $(( $(ui_cols) - 4 )); }
 ui_rule() { printf " %b%s%b\n" "$BD" " $(ui_hr)" "$N"; }
-ui_top()  { printf " %b╭%s╮%b\n" "$BD" "$(ui_hr)" "$N"; }
-ui_sep()  { printf " %b├%s┤%b\n" "$BD" "$(ui_hr)" "$N"; }
-ui_bot()  { printf " %b╰%s╯%b\n" "$BD" "$(ui_hr)" "$N"; }
+ui_top()  { echo; }
+ui_sep()  { printf '  %b▏ %s%b\n' "$BD" "$(_ui_dash $(( $(ui_cols) - 6 )))" "$N"; }
+ui_bot()  { :; }
 visible_len() {   # visible_len <text with colour codes>  -> printed width with ANSI sequences removed
     _ui_strip "$1"; echo "${#_UI_PLAIN}"
 }
 ui_pill_rgb() {   # one brand colour for every section (r;g;b)
     echo "211;47;47"
 }
-ui_pill_top() {   # ui_pill_top "TITLE" [r;g;b]   rounded top border with a solid colour pill:  ╭─ PILL ───╮
-    local title="$1" rgb="${2:-211;47;47}" badge bl dash cols
-    cols="$(ui_cols)"
-    if (( HC == 1 )) && [[ "${COLORTERM:-}" == *truecolor* || "${COLORTERM:-}" == *24bit* ]]; then
-        printf -v badge '\033[48;2;%sm\033[1;38;2;255;255;255m  %s  \033[0m' "$rgb" "$title"
-    else
-        printf -v badge '%b  %s  %b' "$BGC" "$title" "$N"
-    fi
-    bl="$(visible_len "$badge")"; dash=$(( cols - 5 - bl )); (( dash < 1 )) && dash=1
-    printf ' %b╭─%b%s%b%s╮%b\n' "$BD" "$N" "$badge" "$BD" "$(_ui_dash "$dash")" "$N"
+ui_pill_top() {   # ui_pill_top "TITLE" : red marker, title, hairline
+    local n=$(( $(ui_cols) - ${#1} - 7 )); (( n < 1 )) && n=1
+    printf ' %b▍%b %b%s%b %b%s%b\n' "$C" "$N" "$W" "$1" "$N" "$BD" "$(_ui_dash "$n")" "$N"
 }
-ui_accent() {   # thick royal-blue bottom bar that closes a card:  ╰━━━━━━━━╯
-    local n=$(( $(ui_cols) - 4 )) s
-    printf -v s '%*s' "$n" ''
-    printf ' %b╰%s╯%b\n' "$ACC" "${s// /━}" "$N"
+ui_accent() {   # short red bar that closes a card
+    local s; printf -v s '%*s' 10 ''; printf '  %b%s%b\n' "$C" "${s// /━}" "$N"
 }
 _ui_line() {   # _ui_line <text with colour escapes>   wraps when too long
     local s l room=$(( ${UI_W:-$(ui_cols)} - 6 ))
@@ -4145,24 +4142,21 @@ _ui_logo() {   # 3-row block logo, every row is exactly 33 characters
 }
 
 ui_banner() {
-    local iw row blank bar item line=""
-    iw=$(( $(ui_cols) - 4 )); printf -v blank '%33s' ''
-    ui_top
+    local iw row bar item line=""
+    iw=$(( $(ui_cols) - 4 ))
+    echo
     if (( iw >= 33 )) && [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]]; then
-        while IFS= read -r row; do _ui_boxline "$blank" "$(ui_gradient "$row")"; done < <(_ui_logo)
+        while IFS= read -r row; do printf '  %b%s%b%b%s%b\n' "$W" "${row:0:18}" "$N" "$C" "${row:18}" "$N"; done < <(_ui_logo)
     else
-        _ui_boxline "E Y A D   T E C H" "$(ui_gradient "E Y A D   T E C H")"
+        printf '  %bEYAD %bTECH%b\n' "$W" "$C" "$N"
     fi
-    bar="$(_ui_dash $(( iw - 2 )))"; bar="${bar//─/▀}"
-    _ui_boxline "$bar" "${C}${bar}${N}"
+    printf -v bar '%*s' "$iw" ''
+    printf '  %b%s%b\n' "$C" "${bar// /━}" "$N"
     for item in "SSH" "VLESS REALITY" "XHTTP" "HYSTERIA" "OPENVPN XOR" "SLOWDNS" "UDP"; do
-        if [[ -n "$line" ]] && (( ${#line} + 3 + ${#item} > iw - 2 )); then
-            _ui_boxline "$line" "${D}${line}${N}"; line=""
-        fi
+        if [[ -n "$line" ]] && (( ${#line} + 3 + ${#item} > iw )); then printf '  %b%s%b\n' "$D" "$line" "$N"; line=""; fi
         line+="${line:+ · }$item"
     done
-    _ui_boxline "$line" "${D}${line}${N}"
-    ui_bot
+    printf '  %b%s%b\n' "$D" "$line" "$N"
 }
 
 ui_page() {   # ui_page "SECTION › PAGE"
@@ -4176,36 +4170,34 @@ ui_page() {   # ui_page "SECTION › PAGE"
     crumb="EYAD TECH"
     title="${title//  ›  / › }"
     [[ "$title" != "EYAD TECH" ]] && crumb+=" › ${title^^}"
-    _ui_wrap " ${C}▌${N} " " ${C}▌${N} " $(( $(ui_cols) - 4 )) "${W}${crumb}${N}"
+    printf ' %b %s %b\n' "$BGC" "${crumb:0:$(( $(ui_cols) - 4 ))}" "$N"
 }
 
-ui_opts() {   # ui_opts "@SECTION" "1:Label" ...   every @SECTION is its own rounded box with a colour pill
-    local cols half item k l cell left="" two=0 pad wide foot="${UI_FOOT:-0:Back}" open=0
+ui_opts() {   # ui_opts "@SECTION" "1:Label" ...   red number tiles, two columns on wide screens
+    local cols half item k l cell left="" leftw=0 w two=0 pad wide foot="${UI_FOOT:-0:Back}" open=0
     cols="$(ui_cols)"; (( cols >= 76 )) && two=1; half=$(( (cols - 6) / 2 ))
     for item in "$@"; do
         if [[ "$item" == @* ]]; then
-            if [[ -n "$left" ]]; then _ui_line "$left"; left=""; fi
-            if (( open )); then ui_bot; echo; fi
-            ui_pill_top "${item#@}" "$(ui_pill_rgb "${item#@}")"; open=1; continue
+            [[ -n "$left" ]] && { _ui_emit "$left"; left=""; }
+            (( open )) && echo
+            ui_pill_top "${item#@}"; open=1; continue
         fi
-        (( open )) || { ui_top; open=1; }
-        k="${item%%:*}"; l="${item#*:}"
-        cell="${C}$(printf '%3s' "$k")${N} ${BD}▸${N} ${W}${l}${N}"
-        if (( ! two )); then _ui_line "$cell"; continue; fi
-        if [[ -z "$left" ]]; then left="$cell"; continue; fi
-        printf -v pad '%b' "$left"; _ui_strip "$pad"; wide="${_UI_PLAIN//[^⚡]/}"; pad=$(( half - ${#_UI_PLAIN} - ${#wide} )); (( pad < 1 )) && pad=1
-        _ui_line "${left}$(printf '%*s' "$pad" '')${cell}"; left=""
+        (( open )) || { echo; open=1; }
+        k="${item%%:*}"; l="${item#*:}"; wide="${l//[^⚡]/}"
+        printf -v cell '%b %2s %b  %b%s%b' "$BGC" "$k" "$N" "$W" "$l" "$N"
+        w=$(( 6 + ${#l} + ${#wide} ))
+        if (( ! two )); then _ui_emit "$cell"; continue; fi
+        if [[ -z "$left" ]]; then left="$cell"; leftw=$w; continue; fi
+        pad=$(( half - leftw )); (( pad < 2 )) && pad=2
+        _ui_emit "${left}$(printf '%*s' "$pad" '')${cell}"; left=""
     done
-    [[ -n "$left" ]] && _ui_line "$left"
-    if (( open )); then
-        ui_sep
-        ui_row "${D}$(printf '%3s' "${foot%%:*}") ▸ ${foot#*:}${N}"
-        ui_bot
-    fi
+    [[ -n "$left" ]] && _ui_emit "$left"
+    echo
+    printf '  %b %s  %s%b\n' "$D" "${foot%%:*}" "${foot#*:}" "$N"
 }
 
 ui_select() {   # "menu"/"0" = back, "exit"/"x" = shell (main menu only)
-    read -rp "$(printf '%b' "  ${C}❯${N} ${W}Select${N} ${BD}›${N} ")" "$1" || { echo; exit 0; }   # input closed
+    read -rp "$(printf '%b' "\n  ${C}❯❯${N} ")" "$1" || { echo; exit 0; }   # input closed
     local _v="${!1}"
     _v="${_v//[[:space:]]/}"
     case "${_v,,}" in 0) [[ "${UI_KEEP_ZERO:-0}" == 1 ]] || _v="menu" ;; menu|exit|x) _v="${_v,,}" ;; esac
