@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v19"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v21"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -523,6 +523,16 @@ write_nginx_conf() {
         for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS"; do
             printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
+        if [[ -s "$APP_DIR/legacy_paths.db" ]]; then    # paths of a migrated script, rewritten to ours
+            local lproto lpath lport
+            while IFS='|' read -r lproto lpath; do
+                case "$lproto" in vless) lport=$PORT_VLESS ;; vmess) lport=$PORT_VMESS ;; trojan) lport=$PORT_TROJAN ;; ss) lport=$PORT_SS ;; *) continue ;; esac
+                [[ "$lpath" =~ ^/[A-Za-z0-9._~/-]{1,100}$ ]] || continue
+                case "$lpath" in /|/vless|/vmess|/trojan|/ss|/ssh-ws|/xhttp) continue ;; esac
+                printf '    location = %s {\n        proxy_pass http://127.0.0.1:%s/%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' \
+                    "$lpath" "$lport" "$lproto"
+            done < "$APP_DIR/legacy_paths.db"
+        fi
         cat <<XEOF
     location /xhttp {
         proxy_pass http://127.0.0.1:$PORT_XHTTP;
@@ -813,11 +823,164 @@ ask_install_domain() {
     echo
 }
 
+# ------------------------- TLSP server (TLS Tunnel Plus) --------------------
+TLSP_DIR="/etc/eyadtech/tlsp"
+TLSP_CONF="$TLSP_DIR/config.env"
+TLSP_BIN="/usr/local/bin/tlsp-server"
+TLSP_UNIT="/etc/systemd/system/tlsp-server.service"
+TLSP_MARK="EYAD-TLSP-FALLBACK"      # tells the built-in responder apart from a real server
+
+tlsp_get() {    # KEY default
+    local v; v="$(sed -n "s/^$1=//p" "$TLSP_CONF" 2>/dev/null | tail -n1)"
+    echo "${v:-$2}"
+}
+
+tlsp_download() {   # TLSP_RELEASE_URL (https) + optional TLSP_SHA256; never replaces a binary on failure
+    local tmp sum
+    [[ "${TLSP_RELEASE_URL:-}" == https://* ]] || return 1
+    tmp="$(mktemp)" || return 1
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "$tmp" "$TLSP_RELEASE_URL" || [[ ! -s "$tmp" ]]; then
+        rm -f "$tmp"; echo "tlsp: download failed"; return 1
+    fi
+    if [[ -n "${TLSP_SHA256:-}" ]]; then
+        sum="$(sha256sum "$tmp" | awk '{print $1}')"
+        [[ "$sum" == "${TLSP_SHA256,,}" ]] || { rm -f "$tmp"; echo "tlsp: SHA256 mismatch, download rejected"; return 1; }
+    else
+        echo "tlsp: WARNING: no TLSP_SHA256 given, the download is not verified"
+    fi
+    install -m 755 "$tmp" "$TLSP_BIN"; local rc=$?
+    rm -f "$tmp"; return $rc
+}
+
+tlsp_write_fallback() {
+    cat > "$TLSP_BIN.new" <<'TLSPPY'
+#!/usr/bin/env python3
+# EYAD-TLSP-FALLBACK - health + handshake responder for testing. It does NOT forward any traffic.
+import asyncio, base64, hashlib, hmac, os
+from urllib.parse import urlsplit, parse_qs
+
+ADDR = os.environ.get("TLSP_LISTEN_ADDR", "0.0.0.0")
+PORT = int(os.environ.get("TLSP_PORT", "8885"))
+PATH = os.environ.get("TLSP_PATH", "/tlsp")
+TOKEN = os.environ.get("TLSP_TOKEN", "")
+slots = None
+
+
+def reply(status, body=""):
+    return ("HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (status, len(body), body)).encode()
+
+
+async def serve(reader, writer):
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
+    lines = head.decode("latin-1").split("\r\n")
+    url = urlsplit(lines[0].split(" ")[1])
+    hdr = {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:]) if k}
+    auth = hdr.get("authorization", "")
+    token = (hdr.get("x-tlsp-token") or (auth[7:] if auth[:7].lower() == "bearer " else "")
+             or parse_qs(url.query).get("token", [""])[0])
+    if url.path != PATH:
+        writer.write(reply("404 Not Found"))
+    elif not TOKEN or not hmac.compare_digest(token.encode(), TOKEN.encode()):
+        writer.write(reply("403 Forbidden"))
+    elif hdr.get("upgrade", "").lower() != "websocket":
+        writer.write(reply("200 OK", "TLSP OK\n"))
+    else:
+        key = hdr.get("sec-websocket-key", "")
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        writer.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode())
+        await writer.drain()
+        await asyncio.wait_for(reader.read(4096), 30)
+    await writer.drain()
+
+
+async def handle(reader, writer):
+    try:
+        if not slots.locked():
+            async with slots:
+                await serve(reader, writer)
+    except Exception:
+        pass
+    finally:
+        writer.close()
+
+
+async def main():
+    global slots
+    slots = asyncio.Semaphore(200)
+    server = await asyncio.start_server(handle, ADDR, PORT, limit=8192)
+    async with server:
+        await server.serve_forever()
+
+
+asyncio.run(main())
+TLSPPY
+    chmod 755 "$TLSP_BIN.new" && mv -f "$TLSP_BIN.new" "$TLSP_BIN"
+}
+
+setup_tlsp_server() {
+    local port
+    mkdir -p "$TLSP_DIR" && chmod 700 "$TLSP_DIR" || return 1
+    if [[ ! -f "$TLSP_CONF" ]]; then
+        ( umask 077; printf '%s\n' "TLSP_LISTEN_ADDR=0.0.0.0" "TLSP_PORT=8885" "TLSP_PATH=/tlsp" "TLSP_TOKEN=eyad-test-001" > "$TLSP_CONF" ) || return 1
+    fi
+    port="$(tlsp_get TLSP_PORT 8885)"
+    [[ "$port" =~ ^[0-9]+$ ]] || { echo "tlsp: bad TLSP_PORT in $TLSP_CONF"; return 1; }
+    # a real binary already here is kept; a configured release URL replaces only our test responder
+    if [[ ! -x "$TLSP_BIN" ]] || grep -q "$TLSP_MARK" "$TLSP_BIN" 2>/dev/null; then
+        tlsp_download || { command -v python3 >/dev/null 2>&1 && tlsp_write_fallback; } || return 1
+    fi
+    cat > "$TLSP_UNIT" <<UNIT || return 1
+[Unit]
+Description=EYAD TECH TLSP server (TLS Tunnel Plus)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=$TLSP_CONF
+ExecStart=$TLSP_BIN
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+DynamicUser=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload || return 1
+    systemctl enable tlsp-server || return 1
+    systemctl restart tlsp-server || return 1
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw allow "$port/tcp" || true
+    fi
+    sleep 1
+    systemctl is-active --quiet tlsp-server && ss -Htln "sport = :$port" 2>/dev/null | grep -q .
+}
+
+tlsp_status() {
+    local port state listen="no" kind="release binary"
+    port="$(tlsp_get TLSP_PORT 8885)"
+    state="$(systemctl is-active tlsp-server 2>/dev/null)"
+    ss -Htln "sport = :$port" 2>/dev/null | grep -q . && listen="yes"
+    grep -q "$TLSP_MARK" "$TLSP_BIN" 2>/dev/null && kind="test responder (no tunnelling)"
+    echo
+    ui_title "TLSP SERVER"
+    ui_kv "State" "${state:-unknown}"
+    ui_kv "Port $port" "listening: $listen"
+    ui_kv "Path" "$(tlsp_get TLSP_PATH /tlsp)"
+    ui_kv "Token" "$(tlsp_get TLSP_TOKEN '-')"
+    ui_kv "Server" "$kind"
+    ui_bot
+    [[ "$(tlsp_get TLSP_TOKEN '')" == eyad-test-001 ]] \
+        && warn "Test token in use. Change TLSP_TOKEN in $TLSP_CONF before production, then: systemctl restart tlsp-server"
+    return 0
+}
+
 full_install() {
     clear
     ui_banner
     echo
-    : > "$LOG_FILE"; STEP_N=0; STEP_T=22
+    : > "$LOG_FILE"; STEP_N=0; STEP_T=23
     ui_phase "PHASE 1 · SYSTEM & KERNEL TUNING"
     run_step "Swap (2GB, if needed)"                  setup_swap || true
     run_step "Time sync (NTP)"                         setup_time_sync || true
@@ -854,6 +1017,7 @@ full_install() {
             || warn "OpenVPN XOR skipped - retry from menu → 8 → 1 (see $LOG_FILE)."
     fi
     run_step "Hysteria v1.3.5" hy_auto || warn "Hysteria skipped - retry from menu → 9."
+    run_step "TLSP server (port 8885)" setup_tlsp_server || warn "TLSP server setup skipped/failed (non-fatal)"
     if ! run_step "Installing 'menu' shortcut + cron" install_shortcut; then
         warn "Shortcut not installed (check SCRIPT_URL). You can still run this script directly."
     fi
@@ -863,6 +1027,7 @@ full_install() {
     echo; ui_progress 1 1 | sed 's/^/  /'; echo
     ok "Installation finished. Type ${W}menu${N} any time to open the panel."
     install_summary
+    tlsp_status || true
     sleep 2
 }
 
@@ -1373,6 +1538,323 @@ main_menu() {
     done
 }
 
+# ------------------------- migrate from another script ----------------------
+LEGACY_IMPORT="/root/eyad-legacy-import.json"
+LEGACY_PATHS="$APP_DIR/legacy_paths.db"     # proto|path   (old WebSocket paths kept alive)
+
+legacy_backup() {   # everything the purge can touch, verified, before anything changes
+    local p paths=()
+    LEGACY_TAR="/root/legacy-script-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
+    for p in etc/x-ui etc/x-ui-english etc/xray usr/local/etc/xray etc/v2ray usr/local/etc/v2ray \
+             etc/nginx/nginx.conf etc/nginx/conf.d etc/nginx/sites-enabled etc/nginx/sites-available etc/haproxy \
+             etc/stunnel etc/dropbear etc/systemd/system etc/cron.d etc/crontab var/spool/cron/crontabs \
+             usr/local/bin/menu usr/bin/menu; do
+        [[ -e "/$p" ]] && paths+=("$p")
+    done
+    (( ${#paths[@]} )) || paths=(etc/hostname)
+    ( umask 077; tar -czf "$LEGACY_TAR" -C / "${paths[@]}" 2>>"$LOG_FILE" )
+    (( $? <= 1 )) && chmod 600 "$LEGACY_TAR" && tar -tzf "$LEGACY_TAR" >/dev/null 2>&1
+}
+
+legacy_extract() {  # <default device limit>: read every account into $LEGACY_IMPORT, change nothing else
+    ( umask 077; python3 - "$LEGACY_IMPORT" "$1" <<'LEGACYPY'
+import datetime, json, os, re, sqlite3, sys
+
+ROOT = os.environ.get("LEGACY_ROOT", "")
+OUT, LIMIT = sys.argv[1], int(sys.argv[2])
+TODAY = datetime.date.today()
+PLUS30 = (TODAY + datetime.timedelta(days=30)).isoformat()
+PROTOS = {"vless": "vless", "vmess": "vmess", "trojan": "trojan", "shadowsocks": "ss"}
+AEAD = ("aes-128-gcm", "aes-256-gcm", "chacha20-poly1305", "chacha20-ietf-poly1305", "xchacha20-poly1305", "xchacha20-ietf-poly1305")
+DEFAULT_PATHS = ("/", "/vless", "/vmess", "/trojan", "/ss", "/ssh-ws", "/xhttp")
+users, paths, names, seen, warnings = [], {}, set(), set(), []
+
+
+def obj(x):
+    if isinstance(x, str):
+        x = json.loads(x or "{}")
+    return x if isinstance(x, dict) else {}
+
+
+def clean_name(raw, proto):
+    base = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw or "").split("@")[0]).strip("_")[:28]
+    if len(base) < 3:
+        base = ("u_" + base) if base else "imported"
+    name, n = base, 1
+    while (proto, name) in names:
+        n += 1
+        name = "%s-%d" % (base[:28], n)
+    names.add((proto, name))
+    return name
+
+
+def add_path(proto, stream):
+    net = stream.get("network", "tcp")
+    if net != "ws":
+        warnings.append("%s accounts on '%s' transport need a new link" % (proto, net))
+        return
+    path = str(obj(stream.get("wsSettings")).get("path", "/")).split("?")[0]
+    if not re.match(r"^/[A-Za-z0-9._~/-]{0,100}$", path) or path.startswith("/.well-known"):
+        warnings.append("WebSocket path not kept: %r" % path[:60])
+    elif path not in DEFAULT_PATHS:
+        if paths.setdefault(path, proto) != proto:
+            warnings.append("path %s was shared; it now serves %s only" % (path, paths[path]))
+
+
+def add(proto, client, method="", expiry=None, quota=0, used=0, enabled=True, limit=0):
+    secret = str(client.get("id" if proto in ("vless", "vmess") else "password") or "").strip()
+    if not secret or (proto, secret) in seen:
+        return
+    if proto == "ss":
+        method = client.get("method") or method
+        if method not in AEAD:
+            warnings.append("Shadowsocks cipher %r is not supported" % method)
+            return
+    seen.add((proto, secret))
+    expiry = expiry or PLUS30
+    reason = "expired" if expiry < TODAY.isoformat() else ""
+    if quota and used >= quota:
+        reason = "quota"
+    if not enabled and not reason:
+        reason = "expired"
+    users.append({"proto": proto, "name": clean_name(client.get("email"), proto), "secret": secret, "method": method,
+                  "expiry": expiry, "quota": int(quota), "used": int(used), "suspend": reason,
+                  "limit": int(limit) if limit else LIMIT})
+
+
+def when(ms):
+    ms = int(ms or 0)
+    if ms > 0:
+        return datetime.date.fromtimestamp(ms / 1000).isoformat()
+    if ms < 0:          # 3x-ui: validity that starts at first use
+        return (TODAY + datetime.timedelta(milliseconds=-ms)).isoformat()
+    return None
+
+
+def panel(path):
+    db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+    db.row_factory = sqlite3.Row
+    traffic = {}
+    for r in db.execute("select * from client_traffics"):
+        traffic[r["email"]] = dict(r)
+    for ib in db.execute("select * from inbounds"):
+        proto = PROTOS.get(ib["protocol"])
+        if not proto:
+            warnings.append("panel inbound protocol %r is not migrated" % ib["protocol"])
+            continue
+        settings = obj(ib["settings"])
+        add_path(proto, obj(ib["stream_settings"]))
+        on = bool(ib["enable"]) if "enable" in ib.keys() else True
+        for c in settings.get("clients") or []:
+            t = traffic.get(c.get("email"), {})
+            add(proto, c, settings.get("method", ""),
+                expiry=when(t.get("expiry_time") or c.get("expiryTime")),
+                quota=t.get("total") or c.get("totalGB") or 0,
+                used=(t.get("up") or 0) + (t.get("down") or 0),
+                enabled=on and c.get("enable", True) is not False and t.get("enable", 1) not in (0, False),
+                limit=c.get("limitIp") or 0)
+
+
+def config(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    # many install scripts record "### name 2027-01-31" above each client
+    dates = dict(re.findall(r"(?m)^\s*(?:###|#&|#!|#\$|#=#|#@|#%)\s*([^\s#]+)\s+(\d{4}-\d\d-\d\d)", text))
+    text = re.sub(r"(?m)^\s*(?:#|//).*$", "", text)
+    text = re.sub(r",(\s*[}\]])", r"\1", text)
+    cfg = json.loads(text)
+    inbounds = cfg.get("inbounds") or cfg.get("inbound") or []
+    for ib in inbounds if isinstance(inbounds, list) else [inbounds]:
+        proto = PROTOS.get(ib.get("protocol"))
+        if not proto:
+            continue
+        settings = obj(ib.get("settings"))
+        clients = settings.get("clients") or ([settings] if settings.get("password") else [])
+        if clients:
+            add_path(proto, obj(ib.get("streamSettings")))
+        for c in clients:
+            add(proto, c, settings.get("method", ""), expiry=dates.get(c.get("email")))
+
+
+failed = []
+for reader, files in ((panel, ("/etc/x-ui/x-ui.db", "/etc/x-ui-english/x-ui.db")),
+                      (config, ("/etc/xray/config.json", "/usr/local/etc/xray/config.json",
+                                "/etc/v2ray/config.json", "/usr/local/etc/v2ray/config.json"))):
+    for name in files:
+        if os.path.isfile(ROOT + name):
+            try:
+                reader(ROOT + name)
+            except Exception as e:
+                failed.append("%s: %s" % (name, e))
+if failed:          # never purge what could not be read
+    sys.exit("Could not read:\n  " + "\n  ".join(failed))
+
+admins = set()
+with open(ROOT + "/etc/group") as f:
+    for line in f:
+        p = line.strip().split(":")
+        if len(p) == 4 and p[0] in ("sudo", "admin", "wheel", "root"):
+            admins.update(p[3].split(","))
+ssh, untouched = [], []
+with open(ROOT + "/etc/passwd") as f:
+    for line in f:
+        p = line.strip().split(":")
+        if len(p) == 7 and p[2].isdigit() and 1000 <= int(p[2]) < 65534 and p[0] != "nobody" and p[0] not in admins:
+            ok = p[6] in ("/bin/false", "/usr/sbin/nologin") and re.match(r"^[A-Za-z0-9_-]{3,32}$", p[0])
+            (ssh if ok else untouched).append(p[0])
+data = {"users": users, "paths": paths, "ssh": ssh, "ssh_untouched": untouched,
+        "ssh_limit": LIMIT, "warnings": sorted(set(warnings))}
+with open(OUT + ".tmp", "w") as f:
+    json.dump(data, f, indent=1)
+os.replace(OUT + ".tmp", OUT)
+for w in data["warnings"]:
+    print("  ! " + w)
+print("Found: %d Xray accounts, %d SSH accounts" % (len(users), len(ssh)))
+LEGACYPY
+    )
+}
+
+legacy_ssh_safe() {   # the purge stops dropbear / sslh / stunnel: the admin must not depend on them
+    local port; port="$(awk '{print $4}' <<<"${SSH_CONNECTION:-}")"; port="${port:-22}"
+    ss -Htlnp "sport = :$port" 2>/dev/null | grep -qE '"(sshd|systemd)"'
+}
+
+legacy_purge() {
+    local u f
+    for u in x-ui 3x-ui v2ray v2ray@ dropbear stunnel4 sslh squid ws-epro ws-dropbear ws-openssh ws-stunnel trojan-go \
+             badvpn-udpgw udp-mini xray xray@ udp-custom udp-request zivpn hysteria hysteria-server client-sldns server-sldns \
+             $(systemctl list-unit-files --no-legend 'ohp*' 2>/dev/null | awk '{sub(/\.service$/, "", $1); print $1}'); do
+        [[ "$u" == eyad* ]] && continue
+        systemctl disable --now "$u" >>"$LOG_FILE" 2>&1
+        rm -rf "/etc/systemd/system/$u.service" "/etc/systemd/system/$u.service.d"
+    done
+    systemctl stop nginx haproxy >>"$LOG_FILE" 2>&1
+    rm -rf /usr/local/x-ui /etc/x-ui /etc/v2ray /usr/local/etc/v2ray /etc/dropbear
+    rm -f /usr/local/bin/x-ui /usr/bin/x-ui /usr/local/bin/v2ray /usr/local/bin/xray /usr/local/etc/xray/config.json
+    for f in /usr/bin/menu /usr/local/bin/menu; do [[ "$f" -ef "$0" ]] || rm -f "$f"; done
+    # only cron files that belong to a VPN script; system and eyadtech files are never touched
+    for f in /etc/cron.d/*; do
+        [[ -f "$f" ]] || continue
+        case "${f##*/}" in eyad*|e2scrub_all|sysstat|php|popularity-contest|apt*|logrotate|certbot|mdadm|anacron) continue ;; esac
+        grep -qiE 'xray|v2ray|x-ui|trojan|badvpn|stunnel|dropbear|sslh|squid|(^|[ /])ws-|/bin/menu|vpn|autokill|tendang|userexpired|(^|[ /])xp([ ;_-]|$)' "$f" \
+            || [[ "${f##*/}" == xp* ]] || continue
+        rm -f "$f"
+    done
+    rm -f /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*
+    systemctl daemon-reload
+    systemctl is-active --quiet ssh sshd ssh.socket 2>/dev/null || systemctl start ssh >>"$LOG_FILE" 2>&1
+}
+
+legacy_start() {    # menu option 3, before full_install
+    local yes
+    ui_page "MIGRATE FROM ANOTHER SCRIPT"
+    if [[ -f "$LEGACY_IMPORT" ]]; then
+        warn "An unfinished migration was found: its saved accounts will be imported."
+        return 0
+    fi
+    warn "This REMOVES the old VPN script or panel, its Nginx sites and its services."
+    echo "  Websites served by Nginx on this server stop working."
+    echo "  A full safety backup is saved first: /root/legacy-script-backup-<timestamp>.tar.gz"
+    echo "  Old links keep working only for WebSocket accounts, with the SAME domain."
+    echo
+    confirm "Start the migration?" || return 1
+    command -v python3 >/dev/null 2>&1 || { err "python3 is required."; return 1; }
+    legacy_ssh_safe || { err "Your SSH port is not served by sshd (dropbear/sslh?). Reconnect on the OpenSSH port first."; return 1; }
+    ask_num "Device limit for imported accounts (0 = unlimited)" 1 0 100000 || return 1
+    : >>"$LOG_FILE"
+    legacy_backup || { err "Safety backup failed. Nothing was changed."; return 1; }
+    ok "Backup: $LEGACY_TAR"
+    legacy_extract "$NUM" || { rm -f "$LEGACY_IMPORT"; err "Could not read the old accounts. Nothing was changed."; return 1; }
+    python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$LEGACY_IMPORT" || { err "Import file is invalid. Nothing was changed."; return 1; }
+    confirm "Remove the old script now and install EYAD TECH?" || { rm -f "$LEGACY_IMPORT"; return 1; }
+    legacy_purge
+}
+
+legacy_inject() {   # after full_install: put the saved accounts into EYAD TECH
+    local out
+    [[ -f "$LEGACY_IMPORT" && -f "$EG_CORE" ]] || return 0
+    out="$(python3 - "$EG_CORE" "$LEGACY_IMPORT" <<'INJECTPY'
+import importlib.util, json, sys
+
+spec = importlib.util.spec_from_file_location("core", sys.argv[1])
+core = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(core)
+with open(sys.argv[2]) as f:
+    data = json.load(f)
+GB = 1024 ** 3
+core.migrate()
+with core.locked():
+    cfg, susp = core.load_xray(), core.susp_load()
+    rows = {tuple(x.split("|")[:2]): x for x in core.read_lines(core.XDB)}
+    quotas, limits = core.quotas(), {}
+    for u in data["users"]:
+        p, n = u["proto"], u["name"]
+        email = "%s@%s" % (n, p)
+        client = {"email": email, "id" if p in ("vless", "vmess") else "password": u["secret"]}
+        if p == "vmess":
+            client["alterId"] = 0
+        if p == "ss":
+            client["method"] = u["method"]
+        live = core.clients(cfg, p)
+        live[:] = [c for c in live if c.get("email") != email]
+        if u["suspend"]:
+            susp["%s:%s" % (p, n)] = client
+        else:
+            live.append(client)
+        state = {"": "active", "expired": "expired"}.get(u["suspend"], "suspended")
+        rows[(p, n)] = "%s|%s|%s|%s" % (p, n, u["expiry"], state)
+        limits[(p, n)] = (u["limit"], u["suspend"] or "active")
+        cap = -(-u["quota"] // GB)          # whole GB; "used" keeps the exact remainder
+        quotas[(p, n)] = [cap, max(0, cap * GB - (u["quota"] - u["used"])) if cap else 0]
+    core.susp_save(susp)
+    core.write_lines(core.XDB, list(rows.values()), 0o644)
+    core.save_quotas(quotas)
+    for (p, n), (dev, status) in limits.items():
+        core.set_limit(p, n, maxdev=dev, status=status)
+    for name in data["ssh"]:
+        core.set_limit("ssh", name, maxdev=data["ssh_limit"], status="active")
+    core.apply_xray(cfg)                    # one test + one restart, old config back on failure
+count = lambda p: sum(u["proto"] == p for u in data["users"])
+print("COUNTS %d %d %d %d %d" % (len(data["ssh"]), count("vless"), count("vmess"), count("trojan"), count("ss")))
+print("OFF %d" % sum(bool(u["suspend"]) for u in data["users"]))
+print("QUOTA %d" % sum(u["quota"] > 0 for u in data["users"]))
+if data["ssh_untouched"]:
+    print("UNTOUCHED " + " ".join(data["ssh_untouched"]))
+for path, proto in data["paths"].items():
+    print("PATH %s|%s" % (proto, path))
+for w in data["warnings"]:
+    print("WARN " + w)
+INJECTPY
+)" || { err "Import failed: accounts are kept in $LEGACY_IMPORT and retried on the next 'menu'."; return 1; }
+
+    local c_ssh c_vl c_vm c_tr c_ss off quota
+    read -r _ c_ssh c_vl c_vm c_tr c_ss < <(grep '^COUNTS ' <<<"$out")
+    off="$(awk '$1=="OFF"{print $2}' <<<"$out")"; quota="$(awk '$1=="QUOTA"{print $2}' <<<"$out")"
+    (( quota > 0 )) && touch "$APP_DIR/.keep_usage"   # imported quotas are totals, not daily allowances
+    sed -n 's/^PATH //p' <<<"$out" > "$LEGACY_PATHS"
+    if [[ -s "$LEGACY_PATHS" ]]; then
+        cp -p "$NGINX_CONF" "$NGINX_CONF.pre-legacy" 2>/dev/null
+        if ! write_nginx_conf "$(domains_all | tr '\n' ' ')" >>"$LOG_FILE" 2>&1; then
+            rm -f "$LEGACY_PATHS"; mv -f "$NGINX_CONF.pre-legacy" "$NGINX_CONF"; nginx_apply >>"$LOG_FILE" 2>&1
+            warn "Old WebSocket paths could not be added: those links need the new path."
+        fi
+        rm -f "$NGINX_CONF.pre-legacy"
+    fi
+    rm -f "$LEGACY_IMPORT"
+
+    echo
+    ui_title "MIGRATION COMPLETE"
+    ui_kv "SSH" "$c_ssh"; ui_kv "VLESS" "$c_vl"; ui_kv "VMess" "$c_vm"; ui_kv "Trojan" "$c_tr"; ui_kv "SS" "$c_ss"
+    ui_kv "Disabled" "$off (expired / over quota)"
+    ui_bot
+    sed -n 's/^WARN /  ! /p' <<<"$out"
+    grep -q '^UNTOUCHED ' <<<"$out" && warn "Login-shell users left as they are (not managed): $(sed -n 's/^UNTOUCHED //p' <<<"$out")"
+    (( quota > 0 )) && warn "Nightly usage reset is OFF on this server, so imported quotas stay totals."
+    grep -qiE 'xray|v2ray|x-ui|autokill|userdel|/menu|xp' /etc/crontab <(crontab -l 2>/dev/null) 2>/dev/null \
+        && warn "Old entries may remain in /etc/crontab or root's crontab: check them."
+    pause
+}
+
 main() {
     check_root
     if [[ "$1" == "--cleanup" ]]; then cleanup_expired; exit 0; fi
@@ -1389,6 +1871,11 @@ main() {
         --vps-check|--vps-short) exit 0 ;;             # retired: ignore a leftover cron job or old bot
         --ssl-retry)       ssl_retry_run; exit $? ;;
         --online-count)    count_online; exit 0 ;;
+        tlsp-setup|--tlsp-setup)
+            : >>"$LOG_FILE"
+            setup_tlsp_server 2>&1 | tee -a "$LOG_FILE"
+            (( PIPESTATUS[0] == 0 )) || warn "TLSP server setup skipped/failed (non-fatal)"
+            tlsp_status; exit 0 ;;
         --account-card)    valid_name "$3" && account_card "$2" "$3" "$4"; exit $? ;;
         --ovpn-export)     ovpn_installed && ovpn_export >&2 && { ovpn_client_file udp; ovpn_client_file tcp; }; exit $? ;;
         --msg-remove) valid_name "$2" && msg_user_remove "$2"; exit 0 ;;
@@ -1412,6 +1899,10 @@ main() {
             ui_welcome
             ui_select first
             [[ "$first" == exit || "$first" == x ]] && exit 0
+            if [[ "$first" == 3 ]]; then
+                legacy_start && break
+                pause; continue
+            fi
             [[ "$first" == 2 ]] || break
             pro_migrate_menu && { main_menu; return; }
             confirm "Restore did not finish. Back to the first screen?" || exit 1
@@ -1427,6 +1918,7 @@ main() {
             pro_watchdog_auto >>"$LOG_FILE" 2>&1
         fi
     fi
+    [[ -f "$LEGACY_IMPORT" && -f "$FLAG_FILE" ]] && legacy_inject
     main_menu
 }
 
@@ -3083,7 +3575,7 @@ ui_welcome() {   # first-boot screen
     ui_kv "Kernel" "$(uname -r)"
     ui_kv "Arch" "$(uname -m)"
     ui_bot
-    UI_FOOT="x:Exit" ui_opts "1:Fresh installation" "2:Migrate & restore backup"
+    UI_FOOT="x:Exit" ui_opts "1:Fresh installation" "2:Migrate & restore backup" "3:Migrate from another VPN script & install EYAD TECH"
 }
 install_summary() {
     echo
