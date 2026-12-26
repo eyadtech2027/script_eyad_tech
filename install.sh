@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v21"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v22"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -690,7 +690,7 @@ upgrade_ssh_ws() {
     clear
     ui_banner
     ui_phase "UPDATE"
-    : >> "$LOG_FILE"; STEP_N=0; STEP_T=14
+    : >> "$LOG_FILE"; STEP_N=0; STEP_T=15
     xray_db_sync >>"$LOG_FILE" 2>&1
     run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
     run_step "Disabling unused daemons"        disable_bloat_services || true
@@ -706,6 +706,7 @@ upgrade_ssh_ws() {
     run_step "Installing extra tools (limiter/stats/msg)" setup_v2_components || true
     run_step "BadVPN UDPGW (first build takes a few min)" udpgw_setup || true
     run_step "Hysteria v1.3.5"                 hy_auto || warn "Hysteria skipped (menu → 9)."
+    run_step "TLSP relay (port 8885)"           setup_tlsp_server || warn "TLSP relay not updated (menu → tlsp-setup)."
     STEP_T=0
     echo "$BUILD_STAMP" > "$APP_DIR/.version"
     echo; ok "Update done: SSH + all protocols on 80 / 443 / 8080 ..."
@@ -824,15 +825,47 @@ ask_install_domain() {
 }
 
 # ------------------------- TLSP server (TLS Tunnel Plus) --------------------
+# TLSP relay: one token-checked port (default 8885) carrying SSH and Xray traffic.
 TLSP_DIR="/etc/eyadtech/tlsp"
 TLSP_CONF="$TLSP_DIR/config.env"
 TLSP_BIN="/usr/local/bin/tlsp-server"
 TLSP_UNIT="/etc/systemd/system/tlsp-server.service"
-TLSP_MARK="EYAD-TLSP-FALLBACK"      # tells the built-in responder apart from a real server
+TLSP_MARK="EYAD-TLSP-RELAY"          # marks the relay this script installs
+TLSP_OLD_MARK="EYAD-TLSP-FALLBACK"   # the retired test responder: always replaced
 
 tlsp_get() {    # KEY default
     local v; v="$(sed -n "s/^$1=//p" "$TLSP_CONF" 2>/dev/null | tail -n1)"
     echo "${v:-$2}"
+}
+
+tlsp_ensure() {   # KEY VALUE : adds a missing key only; an existing value is never changed
+    grep -q "^$1=" "$TLSP_CONF" 2>/dev/null && return 0
+    [[ -s "$TLSP_CONF" && -n "$(tail -c1 "$TLSP_CONF")" ]] && echo >> "$TLSP_CONF"
+    printf '%s=%s\n' "$1" "$2" >> "$TLSP_CONF"
+}
+
+tlsp_detect_xray() {   # -> "PORT PATH" of the first local WebSocket inbound in $XRAY_CONF, else "10000 /"
+    local found=""
+    if [[ -r "$XRAY_CONF" ]] && command -v python3 >/dev/null 2>&1; then
+        found="$(python3 -c '
+import json, sys
+try:
+    for ib in json.load(open(sys.argv[1])).get("inbounds") or []:
+        ss = ib.get("streamSettings") or {}
+        port = ib.get("port")
+        if ss.get("network") == "ws" and isinstance(port, int) and 0 < port < 65536:
+            print("%d %s" % (port, (ss.get("wsSettings") or {}).get("path") or "/"))
+            break
+except Exception:
+    pass
+' "$XRAY_CONF" 2>/dev/null)"
+    fi
+    if [[ "$found" =~ ^([0-9]{1,5})[[:space:]](/[^[:space:]]*)$ ]] \
+        && (( 10#${BASH_REMATCH[1]} >= 1 && 10#${BASH_REMATCH[1]} <= 65535 )); then
+        echo "${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+    else
+        echo "10000 /"
+    fi
 }
 
 tlsp_download() {   # TLSP_RELEASE_URL (https) + optional TLSP_SHA256; never replaces a binary on failure
@@ -852,63 +885,322 @@ tlsp_download() {   # TLSP_RELEASE_URL (https) + optional TLSP_SHA256; never rep
     rm -f "$tmp"; return $rc
 }
 
-tlsp_write_fallback() {
+tlsp_write_relay() {   # installs the relay (stdlib Python 3 only, no pip packages)
     cat > "$TLSP_BIN.new" <<'TLSPPY'
 #!/usr/bin/env python3
-# EYAD-TLSP-FALLBACK - health + handshake responder for testing. It does NOT forward any traffic.
-import asyncio, base64, hashlib, hmac, os
+# EYAD-TLSP-RELAY - asyncio relay for SSH and Xray behind one token-checked port (standard library only).
+#   GET TLSP_PATH with a valid token, route ssh (default): WebSocket frames are unwrapped and the bytes are
+#                                                         relayed to TLSP_SSH_TARGET (sshd).
+#   ...?target=xray (or X-TLSP-Target: xray):             the request is handed to the local Xray WebSocket
+#                                                         inbound (TLSP_XRAY_TARGET, path TLSP_XRAY_PATH) with
+#                                                         the client IP set the way nginx sets it.
+#   GET /health from 127.0.0.1 only:                      TLSP_RELAY_OK
+import asyncio, base64, hashlib, hmac, ipaddress, json, os, struct, sys
 from urllib.parse import urlsplit, parse_qs
 
-ADDR = os.environ.get("TLSP_LISTEN_ADDR", "0.0.0.0")
-PORT = int(os.environ.get("TLSP_PORT", "8885"))
-PATH = os.environ.get("TLSP_PATH", "/tlsp")
-TOKEN = os.environ.get("TLSP_TOKEN", "")
-slots = None
+ENV = os.environ.get
+LISTEN_ADDR = ENV("TLSP_LISTEN_ADDR", "0.0.0.0")
+LISTEN_PORT = int(ENV("TLSP_PORT", "8885"))
+PATH = ENV("TLSP_PATH", "/tlsp")
+TOKEN = ENV("TLSP_TOKEN", "").encode()
+XRAY_PATH = ENV("TLSP_XRAY_PATH", "/") or "/"
+MAX_CONN = int(ENV("TLSP_MAX_CONN", "2000"))          # simultaneous connections
+IDLE = float(ENV("TLSP_IDLE_TIMEOUT", "900"))         # seconds without traffic before a session is dropped
+HANDSHAKE_TIMEOUT = 10
+CONNECT_TIMEOUT = 10
+CHUNK = 16384
+MAX_FRAME = 1 << 20
+WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+HEALTH_BODY = b"TLSP_RELAY_OK\n"
+STRIP_HEADERS = {"x-tlsp-token", "x-tlsp-target", "authorization",
+                 "x-real-ip", "x-forwarded-for", "x-eyad-edge"}
 
 
-def reply(status, body=""):
-    return ("HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s" % (status, len(body), body)).encode()
+def parse_target(spec):
+    host, sep, port = spec.rpartition(":")
+    if not sep or not port.isdigit() or not 0 < int(port) < 65536:
+        sys.exit("tlsp: bad target %r (use host:port)" % spec)
+    return (host.strip("[]") or "127.0.0.1"), int(port)
 
 
-async def serve(reader, writer):
-    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 10)
-    lines = head.decode("latin-1").split("\r\n")
-    url = urlsplit(lines[0].split(" ")[1])
-    hdr = {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in lines[1:]) if k}
-    auth = hdr.get("authorization", "")
-    token = (hdr.get("x-tlsp-token") or (auth[7:] if auth[:7].lower() == "bearer " else "")
-             or parse_qs(url.query).get("token", [""])[0])
+TARGETS = {
+    "ssh": parse_target(ENV("TLSP_SSH_TARGET", "127.0.0.1:22")),
+    "xray": parse_target(ENV("TLSP_XRAY_TARGET", "127.0.0.1:10000")),
+}
+DEFAULT_ROUTE = ENV("TLSP_DEFAULT_ROUTE", "ssh").strip().lower()
+if DEFAULT_ROUTE not in TARGETS:
+    sys.exit("tlsp: TLSP_DEFAULT_ROUTE must be ssh or xray")
+if not TOKEN:
+    print("tlsp: TLSP_TOKEN is empty, all connections will be refused", file=sys.stderr)
+
+active = 0
+
+
+class ProtocolError(Exception):
+    pass
+
+
+def reply(status, body=b""):
+    head = "HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (status, len(body))
+    return head.encode() + body
+
+
+def token_ok(candidate):
+    return bool(TOKEN) and hmac.compare_digest(candidate, TOKEN)
+
+
+def is_loopback(host):
+    try:
+        ip = ipaddress.ip_address(host)
+        if getattr(ip, "ipv4_mapped", None):
+            ip = ip.ipv4_mapped
+        return ip.is_loopback
+    except ValueError:
+        return False
+
+
+def frame(opcode, payload=b""):          # server frames are never masked
+    n = len(payload)
+    if n < 126:
+        head = struct.pack("!BB", 0x80 | opcode, n)
+    elif n < 65536:
+        head = struct.pack("!BBH", 0x80 | opcode, 126, n)
+    else:
+        head = struct.pack("!BBQ", 0x80 | opcode, 127, n)
+    return head + payload
+
+
+def unmask(data, key):
+    n = len(data)
+    if not n:
+        return b""
+    mask = (key * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(mask, "big")).to_bytes(n, "big")
+
+
+async def read_frame(reader):            # one client frame -> (opcode, unmasked payload)
+    b1, b2 = await reader.readexactly(2)
+    fin, opcode = b1 & 0x80, b1 & 0x0F
+    if not b2 & 0x80:
+        raise ProtocolError("client frame is not masked")
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+    if length > MAX_FRAME or (opcode & 0x08 and (length > 125 or not fin)):
+        raise ProtocolError("frame not allowed")
+    key = await reader.readexactly(4)
+    return opcode, unmask(await reader.readexactly(length), key)
+
+
+async def both(*coros):                  # both directions run; if one fails, the other is cancelled
+    tasks = [asyncio.ensure_future(c) for c in coros]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def half_close(w):
+    try:
+        if w.can_write_eof():
+            w.write_eof()
+    except OSError:
+        pass
+
+
+async def ws_up(creader, cwriter, twriter):          # client WebSocket frames -> target bytes
+    try:
+        while True:
+            opcode, payload = await asyncio.wait_for(read_frame(creader), IDLE)
+            if opcode in (0x0, 0x1, 0x2):
+                if payload:
+                    twriter.write(payload)
+                    await twriter.drain()
+            elif opcode == 0x8:                      # close: echo it and end the client side
+                cwriter.write(frame(0x8, payload[:2]))
+                cwriter.close()
+                return
+            elif opcode == 0x9:                      # ping -> pong
+                cwriter.write(frame(0xA, payload))
+            elif opcode != 0xA:                      # pong is ignored, anything else is an error
+                raise ProtocolError("unknown opcode")
+    except (asyncio.IncompleteReadError, ConnectionError):
+        return
+    finally:
+        half_close(twriter)
+
+
+async def ws_down(treader, cwriter):                 # target bytes -> server WebSocket frames
+    while True:
+        data = await asyncio.wait_for(treader.read(CHUNK), IDLE)
+        if not data:
+            break
+        cwriter.write(frame(0x2, data))
+        await cwriter.drain()
+    cwriter.write(frame(0x8, struct.pack("!H", 1000)))
+    cwriter.close()
+
+
+async def raw_up(creader, twriter):
+    while True:
+        data = await asyncio.wait_for(creader.read(CHUNK), IDLE)
+        if not data:
+            break
+        twriter.write(data)
+        await twriter.drain()
+    half_close(twriter)
+
+
+async def raw_down(treader, cwriter):
+    while True:
+        data = await asyncio.wait_for(treader.read(CHUNK), IDLE)
+        if not data:
+            break
+        cwriter.write(data)
+        await cwriter.drain()
+    cwriter.close()
+
+
+async def open_target(route):
+    host, port = TARGETS[route]
+    return await asyncio.wait_for(asyncio.open_connection(host, port), CONNECT_TIMEOUT)
+
+
+def handshake_token(payload):                        # first WebSocket message: token text or {"token": "..."}
+    text = payload.decode("utf-8", "replace").strip()
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return str(obj.get("token", "")).encode()
+    except ValueError:
+        pass
+    return text.encode()
+
+
+async def session(reader, writer, peer):
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), HANDSHAKE_TIMEOUT)
+    lines = head[:-4].decode("latin-1").split("\r\n")
+    parts = lines[0].split(" ")
+    if len(parts) != 3:
+        writer.write(reply("400 Bad Request"))
+        return
+    method, raw_target, version = parts
+    url = urlsplit(raw_target)
+
+    if url.path == "/health" and is_loopback(peer[0]):
+        writer.write(reply("200 OK", HEALTH_BODY))
+        return
     if url.path != PATH:
         writer.write(reply("404 Not Found"))
-    elif not TOKEN or not hmac.compare_digest(token.encode(), TOKEN.encode()):
+        return
+
+    hdr = {}
+    for line in lines[1:]:
+        key, sep, value = line.partition(":")
+        if sep:
+            hdr[key.strip().lower()] = value.strip()
+    query = parse_qs(url.query)
+    auth = hdr.get("authorization", "")
+    token = (hdr.get("x-tlsp-token", "")
+             or (auth[7:].strip() if auth[:7].lower() == "bearer " else "")
+             or (query.get("token") or [""])[0])
+    route = ((query.get("target") or [""])[0] or hdr.get("x-tlsp-target", "") or DEFAULT_ROUTE).strip().lower()
+    websocket = ("upgrade" in hdr.get("connection", "").lower()
+                 and hdr.get("upgrade", "").lower() == "websocket")
+
+    authed = False
+    if token:
+        if not token_ok(token.encode()):
+            writer.write(reply("403 Forbidden"))
+            return
+        authed = True
+    elif not (websocket and route == "ssh"):        # no token: only the SSH WebSocket handshake frame may follow
         writer.write(reply("403 Forbidden"))
-    elif hdr.get("upgrade", "").lower() != "websocket":
-        writer.write(reply("200 OK", "TLSP OK\n"))
-    else:
+        return
+    if route not in TARGETS:
+        writer.write(reply("400 Bad Request"))
+        return
+
+    if route == "xray":
+        try:
+            treader, twriter = await open_target("xray")
+        except (OSError, asyncio.TimeoutError):
+            writer.write(reply("502 Bad Gateway"))
+            return
+        try:
+            kept = [l for l in lines[1:] if l.partition(":")[0].strip().lower() not in STRIP_HEADERS]
+            kept += ["X-Real-IP: %s" % peer[0], "X-Forwarded-For: %s" % peer[0], "X-Eyad-Edge: 1"]
+            request = "%s %s %s\r\n%s\r\n\r\n" % (method, XRAY_PATH, version, "\r\n".join(kept))
+            twriter.write(request.encode("latin-1"))
+            await twriter.drain()
+            await both(raw_up(reader, twriter), raw_down(treader, writer))
+        finally:
+            twriter.close()
+        return
+
+    if websocket:
         key = hdr.get("sec-websocket-key", "")
-        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        if not key:
+            writer.write(reply("400 Bad Request"))
+            return
+        accept = base64.b64encode(hashlib.sha1(key.encode() + WS_GUID).digest()).decode()
         writer.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                       "Sec-WebSocket-Accept: %s\r\n\r\n" % accept).encode())
         await writer.drain()
-        await asyncio.wait_for(reader.read(4096), 30)
-    await writer.drain()
+        if not authed:                               # no header token: the first message must carry it
+            opcode, payload = await asyncio.wait_for(read_frame(reader), HANDSHAKE_TIMEOUT)
+            if opcode not in (0x1, 0x2) or not token_ok(handshake_token(payload)):
+                writer.write(frame(0x8, struct.pack("!H", 1008)))
+                return
+
+    try:
+        treader, twriter = await open_target("ssh")
+    except (OSError, asyncio.TimeoutError):
+        if websocket:                                # the upgrade is already done: close with 1011
+            writer.write(frame(0x8, struct.pack("!H", 1011)))
+        else:
+            writer.write(reply("502 Bad Gateway"))
+        return
+    try:
+        if websocket:
+            await both(ws_up(reader, writer, twriter), ws_down(treader, writer))
+        else:
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+            await both(raw_up(reader, twriter), raw_down(treader, writer))
+    finally:
+        twriter.close()
 
 
 async def handle(reader, writer):
+    global active
+    if active >= MAX_CONN:
+        writer.write(reply("503 Service Unavailable"))
+        writer.close()
+        return
+    active += 1
     try:
-        if not slots.locked():
-            async with slots:
-                await serve(reader, writer)
-    except Exception:
-        pass
+        peer = writer.get_extra_info("peername") or ("0.0.0.0", 0)
+        await session(reader, writer, peer)
+    except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
+            ProtocolError, OSError):
+        pass                                         # bad input, idle timeouts and resets end only that connection
+    except Exception as exc:
+        print("tlsp: session error: %s" % type(exc).__name__, file=sys.stderr)
     finally:
+        active -= 1
         writer.close()
 
 
 async def main():
-    global slots
-    slots = asyncio.Semaphore(200)
-    server = await asyncio.start_server(handle, ADDR, PORT, limit=8192)
+    server = await asyncio.start_server(handle, LISTEN_ADDR, LISTEN_PORT, limit=65536, backlog=512)
+    print("tlsp: relay on %s:%d  ssh=%s:%d  xray=%s:%d  default=%s" % (
+        LISTEN_ADDR, LISTEN_PORT, TARGETS["ssh"][0], TARGETS["ssh"][1],
+        TARGETS["xray"][0], TARGETS["xray"][1], DEFAULT_ROUTE), flush=True)
     async with server:
         await server.serve_forever()
 
@@ -919,20 +1211,29 @@ TLSPPY
 }
 
 setup_tlsp_server() {
-    local port
+    local port xport xpath
     mkdir -p "$TLSP_DIR" && chmod 700 "$TLSP_DIR" || return 1
-    if [[ ! -f "$TLSP_CONF" ]]; then
-        ( umask 077; printf '%s\n' "TLSP_LISTEN_ADDR=0.0.0.0" "TLSP_PORT=8885" "TLSP_PATH=/tlsp" "TLSP_TOKEN=eyad-test-001" > "$TLSP_CONF" ) || return 1
-    fi
+    ( umask 077; [[ -f "$TLSP_CONF" ]] || : > "$TLSP_CONF" ) || return 1
+    chmod 600 "$TLSP_CONF"
+    # existing values are kept; only keys that are missing get their defaults
+    tlsp_ensure TLSP_LISTEN_ADDR 0.0.0.0
+    tlsp_ensure TLSP_PORT 8885
+    tlsp_ensure TLSP_PATH /tlsp
+    tlsp_ensure TLSP_TOKEN eyad-test-001              # test token: rotate before production
+    tlsp_ensure TLSP_SSH_TARGET 127.0.0.1:22
+    read -r xport xpath <<< "$(tlsp_detect_xray)"
+    tlsp_ensure TLSP_XRAY_TARGET "127.0.0.1:$xport"
+    tlsp_ensure TLSP_XRAY_PATH "$xpath"
+    tlsp_ensure TLSP_DEFAULT_ROUTE ssh
     port="$(tlsp_get TLSP_PORT 8885)"
     [[ "$port" =~ ^[0-9]+$ ]] || { echo "tlsp: bad TLSP_PORT in $TLSP_CONF"; return 1; }
-    # a real binary already here is kept; a configured release URL replaces only our test responder
-    if [[ ! -x "$TLSP_BIN" ]] || grep -q "$TLSP_MARK" "$TLSP_BIN" 2>/dev/null; then
-        tlsp_download || { command -v python3 >/dev/null 2>&1 && tlsp_write_fallback; } || return 1
+    # a release binary that is not ours is kept; our relay and the old test responder are replaced
+    if [[ ! -x "$TLSP_BIN" ]] || grep -qE "$TLSP_MARK|$TLSP_OLD_MARK" "$TLSP_BIN" 2>/dev/null; then
+        tlsp_download || { command -v python3 >/dev/null 2>&1 && tlsp_write_relay; } || return 1
     fi
     cat > "$TLSP_UNIT" <<UNIT || return 1
 [Unit]
-Description=EYAD TECH TLSP server (TLS Tunnel Plus)
+Description=EYAD TECH TLSP relay (SSH + Xray)
 After=network-online.target
 Wants=network-online.target
 
@@ -962,7 +1263,8 @@ tlsp_status() {
     port="$(tlsp_get TLSP_PORT 8885)"
     state="$(systemctl is-active tlsp-server 2>/dev/null)"
     ss -Htln "sport = :$port" 2>/dev/null | grep -q . && listen="yes"
-    grep -q "$TLSP_MARK" "$TLSP_BIN" 2>/dev/null && kind="test responder (no tunnelling)"
+    if grep -q "$TLSP_MARK" "$TLSP_BIN" 2>/dev/null; then kind="relay (ssh+xray)"
+    elif grep -q "$TLSP_OLD_MARK" "$TLSP_BIN" 2>/dev/null; then kind="old test responder (run tlsp-setup)"; fi
     echo
     ui_title "TLSP SERVER"
     ui_kv "State" "${state:-unknown}"
