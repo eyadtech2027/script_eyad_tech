@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v18"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v19"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -681,6 +681,7 @@ upgrade_ssh_ws() {
     ui_banner
     ui_phase "UPDATE"
     : >> "$LOG_FILE"; STEP_N=0; STEP_T=14
+    xray_db_sync >>"$LOG_FILE" 2>&1
     run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
     run_step "Disabling unused daemons"        disable_bloat_services || true
     run_step "Updating Xray-core"              install_xray upgrade || warn "Xray update failed: previous core kept."
@@ -1633,9 +1634,33 @@ xray_enable_stats() {    # idempotent: per-user traffic counters
     restart_xray
 }
 
+xray_db_sync() {   # add Xray users missing from the database; never changes existing rows, never fails
+    local proto email name susp="$APP_DIR/suspended_xray.json" exp
+    command -v jq >/dev/null 2>&1 || return 0
+    exp="$(date -d '+30 days' +%F)" || return 0
+    (
+        flock -w 10 8 || exit 0     # same lock as the account engine
+        add() {     # email-or-name status
+            name="${1%@"$proto"}"
+            valid_name "$name" || return 0
+            awk -F'|' -v p="$proto" -v n="$name" '$1==p && $2==n{f=1} END{exit !f}' "$DB_FILE" 2>/dev/null && return 0
+            [[ -s "$DB_FILE" && -n "$(tail -c1 "$DB_FILE")" ]] && echo >> "$DB_FILE"
+            printf '%s|%s|%s|%s\n' "$proto" "$name" "$exp" "$2" >> "$DB_FILE"
+        }
+        for proto in vless vmess trojan ss; do
+            while read -r email; do add "$email" active; done < <(jq -r --arg t "${proto}-ws" \
+                '.inbounds[] | select(.tag==$t) | .settings.clients[]?.email // empty' "$XRAY_CONF" 2>/dev/null)
+            while read -r email; do add "$email" suspended; done < <(jq -r --arg p "${proto}:" \
+                'keys[] | select(startswith($p)) | ltrimstr($p)' "$susp" 2>/dev/null)
+        done
+    ) 8>"${EG_LOCK:-/run/eyadtech-core.lock}" 2>/dev/null
+    return 0
+}
+
 xray_status_list() {   # proto label mode(all|active|expired|suspended)
     local proto="$1" mode="$3" n=0 p name exp st m
     local -A state=()
+    xray_db_sync
     while IFS='|' read -r p name m st; do [[ "$p" == "$proto" ]] && state[$name]="$st"; done < <(eg list)
     ui_thead "#" "Username" "State"
     while IFS='|' read -r p name exp _; do
@@ -1693,11 +1718,14 @@ xray_conn_info() {   # proto label
 xray_edit_user() {   # proto label
     local proto="$1" label="$2" tag="${1}-ws" name email c today cur base exp id
     ui_page "${label^^} MANAGER › EDIT USER"
+    xray_db_sync
     xray_status_list "$proto" "$label" all
     ui_in "Username" name
     valid_name "$name" || { err "Invalid name."; pause; return; }
     email="${name}@${proto}"
-    grep -q "^${proto}|${name}|" "$DB_FILE" || xray_user_exists "$tag" "$email" || { err "User not found."; pause; return; }
+    grep -q "^${proto}|${name}|" "$DB_FILE" || xray_user_exists "$tag" "$email" \
+        || jq -e --arg k "${proto}:${name}" 'has($k)' "$APP_DIR/suspended_xray.json" >/dev/null 2>&1 \
+        || { err "User not found."; pause; return; }
     ui_opts "1:Extend validity (add days)" "2:Regenerate secret"
     ui_select c
     case "$c" in
@@ -2837,6 +2865,7 @@ setup_v2_components() {
     mkdir -p "$MSG_DIR" "$EXPORT_DIR" "$BACKUP_DIR"
     chmod 700 "$EXPORT_DIR" "$BACKUP_DIR"
     touch "$DB_FILE"
+    xray_db_sync
     xray_enable_stats || true
     setup_ssh_limiter || true
     msg_apply_banner || true
@@ -6066,6 +6095,7 @@ pro_restore_services() {
     local ns s h
     setup_ssh_ws >>"$LOG_FILE" 2>&1 || warn "SSH-WS bridge failed."
     setup_v2_components >>"$LOG_FILE" 2>&1
+    xray_db_sync >>"$LOG_FILE" 2>&1
     if [[ -f "$XRAY_CONF" ]]; then
         if xray run -test -c "$XRAY_CONF" >>"$LOG_FILE" 2>&1; then ok "Xray config valid."; else err "Restored Xray config failed the test (see $LOG_FILE)."; fi
     fi
