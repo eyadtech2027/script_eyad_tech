@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v22"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v23"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -22,11 +22,11 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 _ncol="$(tput colors 2>/dev/null)"; [[ "$_ncol" =~ ^[0-9]+$ ]] || _ncol=8
 if (( _ncol >= 256 )); then
     HC=1
-    R='\033[1;38;5;203m'; G='\033[1;38;5;48m';  Y='\033[38;5;250m';   B='\033[1;38;5;255m'
-    M='\033[38;5;250m';   C='\033[1;38;5;39m';  W='\033[1;38;5;255m'; N='\033[0m'
-    D='\033[38;5;250m';   BD='\033[38;5;60m';   BGC='\033[48;5;24m\033[1;38;5;255m'
-    BG_OK='\033[48;5;22m\033[1;38;5;48m';    BG_BAD='\033[48;5;52m\033[1;38;5;203m'
-    BG_WARN='\033[48;5;236m\033[1;38;5;203m'; BG_OFF='\033[48;5;236m\033[38;5;250m'
+    R='\033[1;38;5;203m'; G='\033[1;38;5;71m';  Y='\033[38;5;246m';   B='\033[1;38;5;231m'
+    M='\033[38;5;246m';   C='\033[1;38;5;160m'; W='\033[1;38;5;231m'; N='\033[0m'
+    D='\033[38;5;246m';   BD='\033[38;5;238m';  BGC='\033[48;5;160m\033[1;38;5;231m'
+    BG_OK='\033[48;5;22m\033[1;38;5;231m';    BG_BAD='\033[48;5;52m\033[1;38;5;231m'
+    BG_WARN='\033[48;5;236m\033[1;38;5;203m'; BG_OFF='\033[48;5;236m\033[38;5;246m'
 else
     HC=0
     R='\033[1;31m'; G='\033[1;32m'; Y='\033[1;33m'; B='\033[1;34m'
@@ -38,7 +38,7 @@ fi
 unset _ncol
 BG_AMBER='\033[43m\033[30m'; [[ "$HC" == 1 ]] && BG_AMBER='\033[48;5;214m\033[1;38;5;16m'
 MUTED_R='\033[38;5;167m'; [[ "$HC" == 1 ]] || MUTED_R="$R"
-ACC='\033[1;38;2;41;121;255m'; [[ "$HC" == 1 ]] || ACC="$C"
+ACC="$C"   # one crimson accent, 256 or 16 colours
 UI_W=""; UI_TN=0; UI_FOOT=""; CARD_HOST=""
 _UI_RE=$'\033\\[[0-9;]*m'                 # matches one colour sequence
 
@@ -76,6 +76,88 @@ TLS_EXTRA_PORTS="8443"                              # extra TLS port served by H
 SS_METHOD="aes-256-gcm"
 
 # ---------------------------- Small helpers ---------------------------------
+
+# ---------------------------- Security helpers ------------------------------
+# Pinned SHA256 values. Take them from a source you trust, NOT from the download location.
+# They can also be added at run time:  menu --pin <component> <sha256>
+SHA_GO_AMD64="904b924d435eaea086515bc63235b192ea441bd8c9b198c507e85009e6e4c7f0"   # go1.22.5, go.dev/dl
+SHA_GO_ARM64="8d21325bfcf431be3660527c1a39d3d9ad71535fabdf5041c826e44e31642b5a"   # go1.22.5, go.dev/dl
+SHA_HYSTERIA=""     # hysteria-linux-amd64 v1.3.5
+SHA_UDPC=""         # udp-custom
+SHA_SDNS=""         # prebuilt dnstt-server (only used with a custom bin_url)
+
+pinned_sha() {   # <component> : the owner's pin file wins over the built-in value
+    local v=""
+    v="$(awk -v c="$1" '$2==c{h=$1} END{print h}' "$APP_DIR/checksums" 2>/dev/null)"
+    if [[ -z "$v" ]]; then
+        case "$1" in
+            go-amd64) v="$SHA_GO_AMD64" ;; go-arm64) v="$SHA_GO_ARM64" ;;
+            hysteria) v="$SHA_HYSTERIA" ;; udp-custom) v="$SHA_UDPC" ;; sdns) v="$SHA_SDNS" ;;
+        esac
+    fi
+    echo "${v,,}"
+}
+
+verify_pin() {   # <file> <component> : fails closed
+    local want got
+    want="$(pinned_sha "$2")"
+    if [[ ! "$want" =~ ^[0-9a-f]{64}$ ]]; then
+        case "$2" in   # no pin yet: these still install, as before, with a warning
+            hysteria|udp-custom|sdns) echo "WARNING: $2 is not SHA256-verified (menu --pin $2 <sha256>)"; return 0 ;;
+        esac
+        echo "$2: no trusted SHA256 pinned, not installed"; return 1
+    fi
+    got="$(sha256sum "$1" 2>/dev/null | awk '{print $1}')"
+    [[ "$got" == "$want" ]] || { echo "$2: SHA256 mismatch, file rejected"; return 1; }
+}
+
+pin_set() {   # <component> <sha256>
+    [[ "$1" =~ ^(go-amd64|go-arm64|hysteria|udp-custom|sdns|tlsp)$ && "$2" =~ ^[0-9a-fA-F]{64}$ ]] \
+        || { echo "usage: menu --pin <go-amd64|go-arm64|hysteria|udp-custom|sdns|tlsp> <sha256>"; return 1; }
+    mkdir -p "$APP_DIR" && ( umask 077; printf '%s %s\n' "${2,,}" "$1" >> "$APP_DIR/checksums" ) && echo "Pinned $1."
+}
+
+ssh_ports() {   # every port SSH really uses: effective config, this session, live listeners
+    local p
+    p="$( { sshd -T 2>/dev/null | awk '$1=="port"{print $2}'
+            [[ -n "${SSH_CONNECTION:-}" ]] && awk '{print $4}' <<<"$SSH_CONNECTION"
+            ss -Htlnp 2>/dev/null | awk '/"sshd"/{n=split($4,a,":"); print a[n]}'
+          } | grep -E '^[0-9]+$' | sort -un )"
+    echo "${p:-22}"
+}
+
+ufw_allow_ssh() {   # fails if any SSH rule cannot be added: never enable UFW after that
+    local p
+    for p in $(ssh_ports); do ufw allow "${p}/tcp" >/dev/null || return 1; done
+}
+
+archive_safe() {   # <tar.gz> : no absolute / ".." paths, no escaping links, no device files
+    python3 - "$1" <<'PYEOF'
+import posixpath, sys, tarfile
+
+def outside(p):
+    return p.startswith("/") or p == ".." or p.startswith("../")
+
+try:
+    links = set()
+    with tarfile.open(sys.argv[1]) as t:
+        for m in t:
+            n = posixpath.normpath(m.name)
+            if outside(n) or not (m.isfile() or m.isdir() or m.issym() or m.islnk()):
+                sys.exit(1)
+            parts = n.split("/")
+            if any("/".join(parts[:i]) in links for i in range(1, len(parts))):
+                sys.exit(1)                       # a member written through a link
+            if m.issym():
+                if m.linkname.startswith("/") or outside(posixpath.normpath(posixpath.join(posixpath.dirname(n), m.linkname))):
+                    sys.exit(1)
+                links.add(n)
+            elif m.islnk() and outside(posixpath.normpath(m.linkname)):
+                sys.exit(1)
+except (OSError, tarfile.TarError, EOFError):
+    sys.exit(1)
+PYEOF
+}
 
 check_root() {
     if [[ $EUID -ne 0 ]]; then
@@ -381,7 +463,7 @@ EOF
         sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' "$main" && added=1
     fi
     if sshd -t; then
-        systemctl restart ssh 2>/dev/null || systemctl restart sshd
+        systemctl reload ssh 2>/dev/null || systemctl reload sshd
     else
         echo "sshd -t failed - tuning removed, SSH left unchanged"
         rm -f "$f"
@@ -392,14 +474,25 @@ EOF
 }
 
 configure_ssh() {
-    local f
+    local f bak rc=0
+    bak="$(mktemp -d)" || return 1
+    cp -a /etc/ssh/sshd_config "$bak/main" || { rm -rf "$bak"; return 1; }
+    [[ -d /etc/ssh/sshd_config.d ]] && cp -a /etc/ssh/sshd_config.d "$bak/d"
     for f in /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; do
         [[ -f "$f" ]] || continue
         sed -i -E 's/^\s*#?\s*PasswordAuthentication\s+.*/PasswordAuthentication yes/' "$f"
     done
-    grep -qE '^PasswordAuthentication yes' /etc/ssh/sshd_config || echo "PasswordAuthentication yes" >> /etc/ssh/sshd_config
-    ssh_allow_forwarding || return 1
-    sshd -t && { systemctl restart ssh 2>/dev/null || systemctl restart sshd; } || return 1
+    grep -qE '^PasswordAuthentication yes' /etc/ssh/sshd_config || sed -i '1i PasswordAuthentication yes' /etc/ssh/sshd_config
+    mkdir -p /run/sshd
+    ssh_allow_forwarding && sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || systemctl restart ssh; } || rc=1
+    if (( rc )); then
+        cp -a "$bak/main" /etc/ssh/sshd_config
+        [[ -d "$bak/d" ]] && { rm -f /etc/ssh/sshd_config.d/*.conf; cp -a "$bak/d/." /etc/ssh/sshd_config.d/; }
+        sshd -t && { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; }
+        echo "SSH change failed: previous configuration restored"
+        rm -rf "$bak"; return 1
+    fi
+    rm -rf "$bak"
     configure_ssh_tuning
 }
 
@@ -556,7 +649,7 @@ XEOF
 
 setup_ssh_ws() {
     local sp owner_esc
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_port_now)"
     owner_esc="${OWNER_NAME//\\/\\\\}"; owner_esc="${owner_esc//\"/\\\"}"
     cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
 #!/usr/bin/env python3
@@ -734,8 +827,8 @@ setup_antitorrent_fw() {   # block well-known BitTorrent ports (keeps the VPS IP
 
 setup_firewall() {
     local sp p
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
-    ufw allow "${sp}/tcp"
+    sp="$(ssh_port_now)"
+    ufw_allow_ssh || { echo "Cannot add the SSH rule: firewall NOT enabled"; return 1; }
     for p in 22 80 443 8080 10000 $NGINX_EXTRA_PORTS $TLS_EXTRA_PORTS; do ufw allow "${p}/tcp"; done
     ufw allow "$(hy_port)/udp"
     setup_antitorrent_fw
@@ -762,6 +855,7 @@ script_file_ok() {   # complete and parsable: never install a truncated or wrong
 update_script() {
     local tmp="/usr/local/bin/.menu.new" tok=""
     ui_page "SERVER › UPDATE SCRIPT"
+    exec 7>/run/eyadtech-update.lock && flock -n 7 || { warn "An update is already running."; pause; return; }
     if ! fetch_script "$tmp"; then
         warn "Download failed. A private repository needs a GitHub token."
         ui_secret "GitHub token [cancel]" tok
@@ -771,11 +865,13 @@ update_script() {
     fi
     script_file_ok "$tmp" || { err "Downloaded file is incomplete: nothing changed."; rm -f "$tmp"; pause; return; }
     if cmp -s "$tmp" /usr/local/bin/menu; then ok "Already up to date."; rm -f "$tmp"; pause; return; fi
+    info "New file SHA256: $(sha256sum "$tmp" | cut -c1-64)"
     confirm "Install the new version?" || { rm -f "$tmp"; pause; return; }
     cp -p /usr/local/bin/menu /usr/local/bin/menu.prev 2>/dev/null
     chmod 700 "$tmp" && mv -f "$tmp" /usr/local/bin/menu || { err "Install failed."; pause; return; }
     ok "Updated. Previous version: /usr/local/bin/menu.prev"
     sleep 2
+    exec 7>&-
     exec /usr/local/bin/menu
 }
 
@@ -833,6 +929,26 @@ TLSP_UNIT="/etc/systemd/system/tlsp-server.service"
 TLSP_MARK="EYAD-TLSP-RELAY"          # marks the relay this script installs
 TLSP_OLD_MARK="EYAD-TLSP-FALLBACK"   # the retired test responder: always replaced
 
+tlsp_new_token() {   # 256 random bits, hex
+    local t; t="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+    [[ "$t" =~ ^[0-9a-f]{64}$ ]] && echo "$t"
+}
+
+tlsp_set_token() {   # replaces the token line atomically; the value never appears in "ps"
+    local t tmp
+    t="$(tlsp_new_token)" || return 1
+    tmp="$(mktemp "$TLSP_DIR/.cfg.XXXXXX")" || return 1
+    { grep -v '^TLSP_TOKEN=' "$TLSP_CONF"; printf 'TLSP_TOKEN=%s\n' "$t"; } > "$tmp"
+    chmod 600 "$tmp" && mv -f "$tmp" "$TLSP_CONF"
+}
+
+tlsp_mask() { local t; t="$(tlsp_get TLSP_TOKEN '')"; [[ -n "$t" ]] && echo "****${t: -4}" || echo "-"; }
+
+tlsp_rotate() {
+    [[ -f "$TLSP_CONF" ]] || { echo "tlsp: not installed"; return 1; }
+    tlsp_set_token && systemctl restart tlsp-server && echo "New token set. Show it with: menu --tlsp-token"
+}
+
 tlsp_get() {    # KEY default
     local v; v="$(sed -n "s/^$1=//p" "$TLSP_CONF" 2>/dev/null | tail -n1)"
     echo "${v:-$2}"
@@ -875,12 +991,9 @@ tlsp_download() {   # TLSP_RELEASE_URL (https) + optional TLSP_SHA256; never rep
     if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "$tmp" "$TLSP_RELEASE_URL" || [[ ! -s "$tmp" ]]; then
         rm -f "$tmp"; echo "tlsp: download failed"; return 1
     fi
-    if [[ -n "${TLSP_SHA256:-}" ]]; then
-        sum="$(sha256sum "$tmp" | awk '{print $1}')"
-        [[ "$sum" == "${TLSP_SHA256,,}" ]] || { rm -f "$tmp"; echo "tlsp: SHA256 mismatch, download rejected"; return 1; }
-    else
-        echo "tlsp: WARNING: no TLSP_SHA256 given, the download is not verified"
-    fi
+    local want="${TLSP_SHA256:-$(pinned_sha tlsp)}"
+    sum="$(sha256sum "$tmp" | awk '{print $1}')"
+    [[ "${want,,}" =~ ^[0-9a-f]{64}$ && "$sum" == "${want,,}" ]] || { rm -f "$tmp"; echo "tlsp: SHA256 missing or mismatched, download rejected"; return 1; }
     install -m 755 "$tmp" "$TLSP_BIN"; local rc=$?
     rm -f "$tmp"; return $rc
 }
@@ -903,8 +1016,15 @@ LISTEN_ADDR = ENV("TLSP_LISTEN_ADDR", "0.0.0.0")
 LISTEN_PORT = int(ENV("TLSP_PORT", "8885"))
 PATH = ENV("TLSP_PATH", "/tlsp")
 TOKEN = ENV("TLSP_TOKEN", "").encode()
+if TOKEN == b"eyad-test-001":                          # public test value: never accepted
+    TOKEN = b""
+ALLOW_QUERY = ENV("TLSP_ALLOW_QUERY_TOKEN", "0") == "1"
 XRAY_PATH = ENV("TLSP_XRAY_PATH", "/") or "/"
-MAX_CONN = int(ENV("TLSP_MAX_CONN", "2000"))          # simultaneous connections
+try:
+    MAX_CONN = max(1, int(ENV("TLSP_MAX_CONN", "2000")))   # a ceiling, not a capacity promise
+except ValueError:
+    MAX_CONN = 2000
+MAX_CONN = min(MAX_CONN, 32000)                        # two descriptors each, LimitNOFILE=65535
 IDLE = float(ENV("TLSP_IDLE_TIMEOUT", "900"))         # seconds without traffic before a session is dropped
 HANDSHAKE_TIMEOUT = 10
 CONNECT_TIMEOUT = 10
@@ -946,7 +1066,7 @@ def reply(status, body=b""):
 
 
 def token_ok(candidate):
-    return bool(TOKEN) and hmac.compare_digest(candidate, TOKEN)
+    return bool(TOKEN) and len(candidate) <= 256 and hmac.compare_digest(candidate, TOKEN)
 
 
 def is_loopback(host):
@@ -1107,7 +1227,7 @@ async def session(reader, writer, peer):
     auth = hdr.get("authorization", "")
     token = (hdr.get("x-tlsp-token", "")
              or (auth[7:].strip() if auth[:7].lower() == "bearer " else "")
-             or (query.get("token") or [""])[0])
+             or ((query.get("token") or [""])[0] if ALLOW_QUERY else ""))
     route = ((query.get("target") or [""])[0] or hdr.get("x-tlsp-target", "") or DEFAULT_ROUTE).strip().lower()
     websocket = ("upgrade" in hdr.get("connection", "").lower()
                  and hdr.get("upgrade", "").lower() == "websocket")
@@ -1219,7 +1339,11 @@ setup_tlsp_server() {
     tlsp_ensure TLSP_LISTEN_ADDR 0.0.0.0
     tlsp_ensure TLSP_PORT 8885
     tlsp_ensure TLSP_PATH /tlsp
-    tlsp_ensure TLSP_TOKEN eyad-test-001              # test token: rotate before production
+    # ?token= in the URL: off on new installs, kept on for servers that already had TLSP (old clients)
+    if grep -q '^TLSP_TOKEN=' "$TLSP_CONF"; then tlsp_ensure TLSP_ALLOW_QUERY_TOKEN 1; else tlsp_ensure TLSP_ALLOW_QUERY_TOKEN 0; fi
+    case "$(tlsp_get TLSP_TOKEN '')" in
+        ""|eyad-test-001) tlsp_set_token || { echo "tlsp: cannot generate a token"; return 1; } ;;
+    esac
     tlsp_ensure TLSP_SSH_TARGET 127.0.0.1:22
     read -r xport xpath <<< "$(tlsp_detect_xray)"
     tlsp_ensure TLSP_XRAY_TARGET "127.0.0.1:$xport"
@@ -1244,6 +1368,15 @@ Restart=always
 RestartSec=3
 LimitNOFILE=65535
 DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=full
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -1270,11 +1403,9 @@ tlsp_status() {
     ui_kv "State" "${state:-unknown}"
     ui_kv "Port $port" "listening: $listen"
     ui_kv "Path" "$(tlsp_get TLSP_PATH /tlsp)"
-    ui_kv "Token" "$(tlsp_get TLSP_TOKEN '-')"
+    ui_kv "Token" "$(tlsp_mask)"
     ui_kv "Server" "$kind"
     ui_bot
-    [[ "$(tlsp_get TLSP_TOKEN '')" == eyad-test-001 ]] \
-        && warn "Test token in use. Change TLSP_TOKEN in $TLSP_CONF before production, then: systemctl restart tlsp-server"
     return 0
 }
 
@@ -2178,6 +2309,9 @@ main() {
             setup_tlsp_server 2>&1 | tee -a "$LOG_FILE"
             (( PIPESTATUS[0] == 0 )) || warn "TLSP server setup skipped/failed (non-fatal)"
             tlsp_status; exit 0 ;;
+        --tlsp-rotate)     tlsp_rotate; exit $? ;;
+        --tlsp-token)      [[ -t 1 ]] || { echo "Run this in a terminal." >&2; exit 1; }; tlsp_get TLSP_TOKEN '-'; exit 0 ;;
+        --pin)             pin_set "$2" "$3"; exit $? ;;
         --account-card)    valid_name "$3" && account_card "$2" "$3" "$4"; exit $? ;;
         --ovpn-export)     ovpn_installed && ovpn_export >&2 && { ovpn_client_file udp; ovpn_client_file tcp; }; exit $? ;;
         --msg-remove) valid_name "$2" && msg_user_remove "$2"; exit 0 ;;
@@ -2217,6 +2351,9 @@ main() {
         if [[ "$(cat "$APP_DIR/.version" 2>/dev/null)" != "$BUILD_STAMP" ]]; then
             eyad_hooks_install >>"$LOG_FILE" 2>&1
             upgrade_ssh_ws
+            if [[ -f "$TLSP_CONF" ]]; then      # replaces the old relay and the test token
+                setup_tlsp_server >>"$LOG_FILE" 2>&1 || warn "TLSP update failed (see $LOG_FILE)."
+            fi
             pro_watchdog_auto >>"$LOG_FILE" 2>&1
         fi
     fi
@@ -2980,7 +3117,7 @@ f2b_install() {   # [maxretry] [bantime]
     local ign="127.0.0.1/8 ::1" sp
     ensure_pkg fail2ban fail2ban-client || { err "Could not install fail2ban."; return 1; }
     [[ -n "$SSH_CLIENT" ]] && ign+=" ${SSH_CLIENT%% *}"
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_ports | paste -sd,)"
     cat > /etc/fail2ban/jail.d/eyadtech.local <<EOF
 [DEFAULT]
 ignoreip = $ign
@@ -3150,6 +3287,7 @@ backup_restore() {
         printf '%s' "$pw" | openssl enc -d -aes-256-cbc -pbkdf2 -in "$f" -out "$plain" -pass stdin 2>/dev/null \
             || { err "Wrong passphrase / corrupt file."; rm -rf "$st"; pause; return; }
     fi
+    archive_safe "$plain" || { err "Unsafe or damaged archive: nothing restored."; rm -rf "$st"; pause; return; }
     mkdir -p "$st/x"
     tar -xzf "$plain" -C "$st/x" 2>/dev/null || { err "Cannot read archive."; rm -rf "$st"; pause; return; }
     ui_title "ARCHIVE"; ui_kv "Contains" "$(ls "$st/x" | tr '\n' ' ')"; ui_bot
@@ -3185,7 +3323,7 @@ backup_restore() {
     if [[ "$scope" == 1 || "$scope" == 3 ]] && [[ -s "$st/x/ssh/accounts.passwd" ]]; then
         n=0
         while IFS=: read -r u _; do
-            [[ -n "$u" ]] || continue
+            [[ "$u" =~ ^[a-z_][A-Za-z0-9_.-]{0,31}$ ]] || continue
             id "$u" &>/dev/null && continue
             line="$(grep "^${u}:" "$st/x/ssh/accounts.shadow")"
             h="$(cut -d: -f2 <<<"$line")"; ex="$(cut -d: -f8 <<<"$line")"
@@ -3234,7 +3372,7 @@ backup_download() {
     ui_copyline "SCP" "scp root@$(get_ip):$PICKED ."
     echo
     q="Open a one-time plain HTTP link (5 min)?"
-    [[ "$PICKED" == *.enc ]] || q="Backup is NOT encrypted. Open a plain HTTP link anyway (5 min)?"
+    [[ "$PICKED" == *.enc ]] || { warn "Not encrypted: no web link. Use the SCP line above."; pause; return; }
     if confirm "$q"; then
         port=$((RANDOM % 40000 + 20000)); tok="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
         ufw allow "${port}/tcp" >/dev/null 2>&1
@@ -3284,11 +3422,17 @@ backup_manage() {
 
 # ------------------------------- FIREWALL -----------------------------------
 valid_port() { [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 )); }
-valid_ip()   { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}(/[0-9]{1,2})?$ ]]; }
+valid_ip()   {   # IPv4 / IPv6, with or without CIDR
+    [[ "$1" =~ ^[0-9A-Fa-f:.]+(/[0-9]{1,3})?$ ]] && python3 -c 'import ipaddress,sys; ipaddress.ip_network(sys.argv[1], strict=False)' "$1" 2>/dev/null
+}
+ip_covers() {   # <ip or cidr> <address>
+    python3 -c 'import ipaddress as i,sys; sys.exit(0 if i.ip_address(sys.argv[2]) in i.ip_network(sys.argv[1],strict=False) else 1)' "$1" "$2" 2>/dev/null
+}
 protected_port() {
     hy_installed && [[ "$1" == "$(hy_port)" ]] && return 0
     ovpn_installed && [[ "$1" == "$(ovpn_port udp)" || "$1" == "$(ovpn_port tcp)" ]] && return 0
-    [[ "$1" == 22 || "$1" == 80 || "$1" == 443 || "$1" == "$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)" ]] && return 0
+    [[ "$1" == 22 || "$1" == 80 || "$1" == 443 ]] && return 0
+    grep -qx -- "$1" <<<"$(ssh_ports)" && return 0
     return 1
 }
 
@@ -3324,7 +3468,7 @@ fw_ip() {   # allow|deny
     ui_in "IP or CIDR" ip; valid_ip "$ip" || { err "Invalid IP."; pause; return; }
     ui_in "Port [all]" p
     [[ -z "$p" ]] || valid_port "$p" || { err "Invalid port."; pause; return; }
-    if [[ "$1" == "deny" && "$ip" == "${SSH_CLIENT%% *}" ]]; then err "That is your own current IP - refused."; pause; return; fi
+    if [[ "$1" == "deny" && -n "${SSH_CLIENT:-}" ]] && ip_covers "$ip" "${SSH_CLIENT%% *}"; then err "That is your own current IP - refused."; pause; return; fi
     if [[ -n "$p" ]]; then ufw "$1" from "$ip" to any port "$p"; else ufw "$1" from "$ip"; fi 2>&1 | ui_block "RESULT"
     pause
 }
@@ -3335,6 +3479,13 @@ fw_delete() {
     ufw status numbered 2>&1 | ui_block "RULES"
     ui_in "Rule number" n; [[ "$n" =~ ^[0-9]+$ ]] || { err "Invalid number."; pause; return; }
     ufw status numbered | grep -E "^\[ *$n\]" | ui_block "SELECTED"
+    local rule sp
+    rule="$(ufw status numbered | grep -E "^\[ *$n\]")"
+    for sp in $(ssh_ports); do
+        if grep -qE "\][[:space:]]+($sp(/tcp)?|OpenSSH)[[:space:]].*ALLOW" <<<"$rule"; then
+            warn "This rule keeps SSH (port $sp) open: deleting it can lock you out."
+        fi
+    done
     confirm "Delete rule $n?" && ufw --force delete "$n" 2>&1 | ui_block "RESULT"
     pause
 }
@@ -3344,8 +3495,8 @@ fw_toggle() {
     ui_page "FIREWALL › ENABLE / DISABLE"
     ufw status 2>&1 | head -1 | ui_block "FIREWALL"
     if ufw status | grep -q inactive; then
-        sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
-        confirm "Enable UFW (ports $sp, 80, 443 stay open)?" && { ufw allow "${sp}/tcp" >/dev/null; ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw --force enable 2>&1 | ui_block "RESULT"; }
+        sp="$(ssh_port_now)"
+        confirm "Enable UFW (ports $sp, 80, 443 stay open)?" && { ufw_allow_ssh && ufw allow 80/tcp >/dev/null; ufw allow 443/tcp >/dev/null; ufw --force enable 2>&1 | ui_block "RESULT"; }
     else
         confirm "DISABLE the firewall (all ports become reachable)?" && ufw disable 2>&1 | ui_block "RESULT"
     fi
@@ -3626,7 +3777,7 @@ msg_test() {
     local sp out u="eyad-msg-test"
     ui_page "SERVER MESSAGE › TEST"
     command -v ssh >/dev/null 2>&1 || { err "ssh client not installed."; pause; return; }
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_port_now)"
     out="$(ssh -o PreferredAuthentications=none -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
                -o ConnectTimeout=6 -p "$sp" "${u}@127.0.0.1" true 2>&1 | grep -v -E '^Warning: Permanently|Permission denied|^$' )"
     if [[ -n "$out" ]]; then ui_block "RECEIVED BANNER" <<<"$out"; else warn "No banner received."; fi
@@ -3919,20 +4070,13 @@ ui_bot()  { printf " %b╰%s╯%b\n" "$BD" "$(ui_hr)" "$N"; }
 visible_len() {   # visible_len <text with colour codes>  -> printed width with ANSI sequences removed
     _ui_strip "$1"; echo "${#_UI_PLAIN}"
 }
-ui_pill_rgb() {   # section name -> colour of its pill (r;g;b)
-    case "$1" in
-        "SYSTEM & HOST")        echo "21;101;192" ;;
-        "ACTIVE ENGINES")       echo "0;131;143" ;;
-        "PROTOCOLS & ACCOUNTS") echo "40;53;147" ;;
-        "TUNNEL & UDP ENGINES") echo "0;105;92" ;;
-        "SYSTEM & PRO TOOLS")   echo "55;71;79" ;;
-        *)                      echo "25;118;210" ;;
-    esac
+ui_pill_rgb() {   # one brand colour for every section (r;g;b)
+    echo "211;47;47"
 }
 ui_pill_top() {   # ui_pill_top "TITLE" [r;g;b]   rounded top border with a solid colour pill:  ╭─ PILL ───╮
-    local title="$1" rgb="${2:-25;118;210}" badge bl dash cols
+    local title="$1" rgb="${2:-211;47;47}" badge bl dash cols
     cols="$(ui_cols)"
-    if (( HC == 1 )); then
+    if (( HC == 1 )) && [[ "${COLORTERM:-}" == *truecolor* || "${COLORTERM:-}" == *24bit* ]]; then
         printf -v badge '\033[48;2;%sm\033[1;38;2;255;255;255m  %s  \033[0m' "$rgb" "$title"
     else
         printf -v badge '%b  %s  %b' "$BGC" "$title" "$N"
@@ -3980,20 +4124,8 @@ _ui_fold() {   # <width> <text>   word wrap to lines of at most <width>; only ov
 }
 ui_row() { _ui_line "$*"; }
 
-ui_gradient() {   # ui_gradient "plain text"  -> #00E5FF -> #2979FF (truecolour), 256-colour fallback
-    local t="$1" i n=${#1} f r g b
-    if (( HC == 1 && n > 0 )); then
-        for (( i = 0; i < n; i++ )); do
-            f=0; (( n > 1 )) && f=$(( i * 1000 / (n - 1) ))
-            r=$(( (0 * (1000 - f) + 41 * f) / 1000 ))
-            g=$(( (229 * (1000 - f) + 121 * f) / 1000 ))
-            b=$(( 255 ))
-            printf '\033[1;38;2;%d;%d;%dm%s' "$r" "$g" "$b" "${t:i:1}"
-        done
-        printf '\033[0m'
-    else
-        printf '%b%s%b' "$C" "$t" "$N"
-    fi
+ui_gradient() {   # ui_gradient "plain text"  -> solid brand white
+    printf '%b%s%b' "$W" "$1" "$N"
 }
 
 _ui_boxline() {   # _ui_boxline "<plain text>" "<coloured text>"   centred line inside the banner box
@@ -4022,7 +4154,7 @@ ui_banner() {
         _ui_boxline "E Y A D   T E C H" "$(ui_gradient "E Y A D   T E C H")"
     fi
     bar="$(_ui_dash $(( iw - 2 )))"; bar="${bar//─/▀}"
-    _ui_boxline "$bar" "$(ui_gradient "$bar")"
+    _ui_boxline "$bar" "${C}${bar}${N}"
     for item in "SSH" "VLESS REALITY" "XHTTP" "HYSTERIA" "OPENVPN XOR" "SLOWDNS" "UDP"; do
         if [[ -n "$line" ]] && (( ${#line} + 3 + ${#item} > iw - 2 )); then
             _ui_boxline "$line" "${D}${line}${N}"; line=""
@@ -4304,7 +4436,7 @@ install_ssl_with_fallback() {   # <domain> [extra domains...]  : Let's Encrypt -
 write_haproxy_cfg() {   # -> $HAP_CFG.new
     save_on_change_backup
     local sp v6=0 p rsni=""
-    sp="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; sp="${sp:-22}"
+    sp="$(ssh_port_now)"
     [[ -e /proc/net/if_inet6 ]] && v6=1
     jq -e '.inbounds[] | select(.tag=="vless-reality")' "$XRAY_CONF" >/dev/null 2>&1 && rsni="$(reality_get REALITY_SNI)"
     valid_domain "$rsni" || rsni=""
@@ -4641,7 +4773,7 @@ ssh_account_details() {
 ssh_conn_info() {
     local port host
     host="$(get_host)"
-    port="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config)"; port="${port:-22}"
+    port="$(ssh_port_now)"
     ui_title "SSH CONNECTION"
     ui_kv "Host" "$host"
     ui_kv "Direct" "$port"
@@ -5466,6 +5598,8 @@ udpc_firewall() {   # udpc_firewall open|close   (the client hops over the whole
 udpc_download() {   # tries: custom URL -> $UDPC_URL -> built-in mirrors; keeps only a real ELF binary
     local tmp="$UDPC_DIR/.dl.tmp" u size; local -a list=()
     mkdir -p "$UDPC_DIR"
+    # without a pin, a working binary already on this server is kept as it is
+    [[ -z "$(pinned_sha udp-custom)" && -x "$UDPC_BIN" ]] && elf_ok "$UDPC_BIN" && return 0
     [[ -s "$UDPC_URL_FILE" ]] && list+=("$(head -1 "$UDPC_URL_FILE")")
     [[ -n "${UDPC_URL:-}" ]] && list+=("$UDPC_URL")
     list+=("${UDPC_URLS[@]}")
@@ -5473,7 +5607,7 @@ udpc_download() {   # tries: custom URL -> $UDPC_URL -> built-in mirrors; keeps 
         rm -f "$tmp"
         curl -fsSL --max-time 120 -o "$tmp" "$u" || continue
         size="$(stat -c %s "$tmp" 2>/dev/null || echo 0)"
-        if (( size > 200000 )) && elf_ok "$tmp"; then
+        if (( size > 200000 )) && verify_pin "$tmp" udp-custom && elf_ok "$tmp"; then
             chmod +x "$tmp"; mv -f "$tmp" "$UDPC_BIN"; echo "$u" > "$UDPC_DIR/.source"; return 0
         fi
     done
@@ -5647,7 +5781,7 @@ sdns_available() { sdns_installed && sdns_running; }
 sdns_ns()        { cat "$SDNS_NS_FILE" 2>/dev/null | tr -d '[:space:]'; }
 sdns_nshost()    { cat "$SDNS_HOST_FILE" 2>/dev/null | tr -d '[:space:]'; }
 sdns_pub()       { cat "$SDNS_PUB" 2>/dev/null | tr -d '[:space:]'; }
-ssh_port_now()   { local p; p="$(awk '/^Port /{print $2; exit}' /etc/ssh/sshd_config 2>/dev/null)"; echo "${p:-22}"; }
+ssh_port_now()   { local p; p="$(sshd -T 2>/dev/null | awk '$1=="port"{print $2; exit}')"; echo "${p:-22}"; }
 
 sdns_bin_works() {   # sdns_bin_works <binary> : makes a throw-away key and checks the server really starts and keeps running
     local b="$1" d rc
@@ -5667,7 +5801,7 @@ sdns_get_binary() {
     mkdir -p "$SDNS_DIR"
     if [[ -s "$SDNS_BINURL_FILE" ]]; then       # 1) a prebuilt binary supplied by the owner
         url="$(head -1 "$SDNS_BINURL_FILE")"
-        if curl -fsSL --max-time 180 -o "$SDNS_BIN.tmp" "$url" && elf_ok "$SDNS_BIN.tmp" && chmod +x "$SDNS_BIN.tmp" && sdns_bin_works "$SDNS_BIN.tmp"; then
+        if curl -fsSL --max-time 180 -o "$SDNS_BIN.tmp" "$url" && verify_pin "$SDNS_BIN.tmp" sdns && elf_ok "$SDNS_BIN.tmp" && chmod +x "$SDNS_BIN.tmp" && sdns_bin_works "$SDNS_BIN.tmp"; then
             mv -f "$SDNS_BIN.tmp" "$SDNS_BIN"; return 0
         fi
         rm -f "$SDNS_BIN.tmp"
@@ -5677,7 +5811,10 @@ sdns_get_binary() {
     gobin=/usr/local/eyad-go/go/bin/go
     if [[ ! -x "$gobin" ]]; then
         mkdir -p /usr/local/eyad-go
-        curl -fsSL --max-time 600 "https://go.dev/dl/go${SDNS_GO_VERSION}.linux-${goarch}.tar.gz" | tar -xz -C /usr/local/eyad-go
+        local gotgz; gotgz="$(mktemp)" || return 1
+        curl -fsSL --proto '=https' --max-time 600 -o "$gotgz" "https://go.dev/dl/go${SDNS_GO_VERSION}.linux-${goarch}.tar.gz" \
+            && verify_pin "$gotgz" "go-$goarch" && tar -xzf "$gotgz" -C /usr/local/eyad-go
+        rm -f "$gotgz"
     fi
     if [[ ! -x "$gobin" ]]; then                # fallback: distro Go
         apt-get install -y golang-go || return 1
@@ -6948,7 +7085,7 @@ pro_restore() {     # pro_restore [file]
         ui_secret "Backup password" pass
         pro_decrypt "$f" "$st/b.tar.gz" "$pass" || { err "Wrong password or damaged file."; rm -rf "$st"; pause; return 1; }
     fi
-    if tar -tzf "$st/b.tar.gz" | grep -qE '^/|(^|/)\.\.(/|$)'; then err "Unsafe paths in archive."; rm -rf "$st"; pause; return 1; fi
+    if ! archive_safe "$st/b.tar.gz"; then err "Unsafe paths or links in archive."; rm -rf "$st"; pause; return 1; fi
     mkdir "$st/x" && tar -xzf "$st/b.tar.gz" -C "$st/x" || { err "Cannot unpack."; rm -rf "$st"; pause; return 1; }
     [[ -f "$st/x/accounts/passwd" && -d "$st/x/rootfs" ]] || { err "This is not a PRO TOOLS backup."; rm -rf "$st"; pause; return 1; }
     confirm "Restore YOUR backup $(basename "$f")? Overwrites configs as root." || { rm -rf "$st"; return 1; }
@@ -7304,7 +7441,7 @@ pro_firewall_guard() {  # SSH, 80 and 443 must stay open; an explicit DENY is re
     command -v ufw >/dev/null 2>&1 || return 0
     st="$(ufw status 2>/dev/null)"
     grep -q '^Status: active' <<<"$st" || return 0
-    for p in "$(ssh_port_now)" 80 443; do
+    for p in $(ssh_ports) 80 443; do
         [[ -n "$p" ]] || continue
         grep -qE "^$p(/tcp)?[[:space:]]" <<<"$st" && continue
         ufw allow "$p/tcp" >/dev/null 2>&1 || continue
@@ -9703,7 +9840,7 @@ hy_download() {
     [[ -x "$HY_BIN" ]] && elf_ok "$HY_BIN" && return 0
     case "$(uname -m)" in x86_64|amd64) ;; *) echo "Hysteria module: x86_64 only"; return 1 ;; esac
     mkdir -p "$HY_DIR"
-    curl -fL --retry 3 --max-time 180 "$HY_URL" -o "$HY_BIN.tmp" && elf_ok "$HY_BIN.tmp" \
+    curl -fL --proto '=https' --retry 3 --max-time 180 "$HY_URL" -o "$HY_BIN.tmp" && verify_pin "$HY_BIN.tmp" hysteria && elf_ok "$HY_BIN.tmp" \
         && chmod 755 "$HY_BIN.tmp" && mv -f "$HY_BIN.tmp" "$HY_BIN" || { rm -f "$HY_BIN.tmp"; return 1; }
 }
 
