@@ -4149,13 +4149,15 @@ _ui_logo() {   # 5-row block logo, every row is exactly 49 characters (E Y A D �
     done
 }
 
-_ui_hero() {   # big framed block-letter logo; degrades to a compact tag on narrow terminals
+_ui_hero() {   # bordered block-letter logo with corner "node" accents; degrades on narrow terminals
     local iw=$(( $(ui_cols) - 4 )) row rule
-    if (( iw >= 52 )) && [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]]; then
-        printf -v rule '%*s' "$iw" ''; rule="${rule// /━}"
-        printf '  %b%s%b\n' "$C" "$rule" "$N"
-        while IFS= read -r row; do printf '  %b%s%b%b%s%b\n' "$W" "${row:0:23}" "$N" "$C" "${row:23}" "$N"; done < <(_ui_logo)
-        printf '  %b%s%b\n' "$C" "$rule" "$N"
+    if (( iw >= 55 )) && [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]]; then
+        printf -v rule '%51s' ''; rule="${rule//' '/━}"
+        printf '  %b●%s●%b\n' "$C" "$rule" "$N"
+        while IFS= read -r row; do
+            printf '  %b│ %b%s%b%b%s%b %b│%b\n' "$C" "$W" "${row:0:23}" "$N" "$C" "${row:23}" "$N" "$C" "$N"
+        done < <(_ui_logo)
+        printf '  %b●%s●%b\n' "$C" "$rule" "$N"
     else
         printf '  %b┫%b %bEYAD %bTECH%b %b┣%b\n' "$C" "$N" "$W" "$C" "$N" "$C" "$N"
     fi
