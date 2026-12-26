@@ -1520,53 +1520,59 @@ sys_metrics() {   # -> CPU_PCT RAM_USED RAM_TOTAL LA1 LA2 LA3 UP_TEXT   (one awk
 
 draw_header() {
     _ui_size; clear
-    local UI_KV_W=13
-    local dom cols bw ncol spec label opt units i n_vm n_vl n_tr n_ss
-    local -a cells=() states=()
+    local dom cols="$UI_W" w cw i spec label units n_vm n_vl n_tr n_ss up
+    local -a states=() names=() cells=()
     local -A SVC_STATE=()
     load_server_info
     [[ -n "$OS_NAME" ]] || OS_NAME="$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")"
     dom="$(get_domain)"; [[ -z "$dom" ]] && dom="not set"
     sys_metrics
-    cols="$UI_W"; bw=$(( cols - 29 )); (( bw > 30 )) && bw=30; (( bw < 8 )) && bw=8
+    w=$(( cols - 2 ))
 
-    ui_banner
     echo
-    ui_pill_top "SYSTEM & HOST" "$(ui_pill_rgb "SYSTEM & HOST")"
-    ui_row "${D}${OS_NAME} · up ${UP_TEXT}${N}"
-    ui_blank
-    ui_row "${D}CPU  ${N} $(mem_bar "$CPU_PCT" 100 "$bw")"
-    ui_row "${D}RAM  ${N} $(mem_bar "$RAM_USED" "$RAM_TOTAL" "$bw") ${D}${RAM_USED}/${RAM_TOTAL}M${N}"
-    ui_row "${D}LOAD ${N} ${W}${LA1}  ${LA2}  ${LA3}${N}"
-    ui_blank
-    ui_kv "◈ IP" "$SERVER_IP"
+    _ui_band "E Y A D   T E C H" "$SCRIPT_VERSION"
+    printf '  %b%s · up %s%b\n\n' "$D" "${OS_NAME:0:w-20}" "$UP_TEXT" "$N"
+
+    cw=$(( (w - 4) / 3 ))
+    local ram=$(( RAM_TOTAL > 0 ? RAM_USED * 100 / RAM_TOTAL : 0 ))
+    _ui_edge "┌" "┬" "┐" 3 "$cw"
+    _ui_cells "$cw" "$D" "CPU" "RAM" "ONLINE"
+    _ui_cells "$cw" "$W" "${CPU_PCT}%" "${ram}%" "$(count_online)"
+    _ui_cells "$cw" "$C" "$(_ui_meter "$CPU_PCT" $(( cw - 2 )))" "$(_ui_meter "$ram" $(( cw - 2 )))" "users"
+    _ui_edge "└" "┴" "┘" 3 "$cw"
+    ui_kv "IP" "$SERVER_IP"
     ui_domain "$dom"
-    ui_kv "◈ ISP · CITY" "$SERVER_ISP · $SERVER_CITY"
-    ui_kv "◈ OWNER" "$OWNER_NAME"
-    ui_bot
+    ui_kv "ISP" "$SERVER_ISP · $SERVER_CITY"
+    ui_kv "OWNER" "$OWNER_NAME"
     echo
 
-    ui_pill_top "ACTIVE ENGINES" "$(ui_pill_rgb "ACTIVE ENGINES")"
-    ncol=2; (( cols >= 52 )) && ncol=3; (( cols >= 76 )) && ncol=5
+    _ui_band "SERVICES"
     mapfile -t states < <(systemctl is-active "${DASH_UNITS[@]}" 2>/dev/null)
     for i in "${!DASH_UNITS[@]}"; do SVC_STATE["${DASH_UNITS[i]}"]="${states[i]}"; done
+    for spec in "SSH|ssh sshd" "WS|eyad-ws-ssh" "NGINX|nginx" "XRAY|xray" "HAPROXY|haproxy" \
+                "UDP|udp-custom udp_custom udpcustom" "DNS|eyad-slowdns" \
+                "OVPN|eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp" \
+                "UDPGW|eyad-udpgw" "HYST|eyad-hysteria"; do
+        IFS='|' read -r label units <<< "$spec"
+        # shellcheck disable=SC2086
+        cells+=("$(svc_chip "$label" 0 $units)")
+    done
+    _ui_grid $(( cols >= 76 ? 5 : (cols >= 40 ? 3 : 2) )) "${cells[@]}"
+    echo
+
     read -r n_vm n_vl n_tr n_ss < <(jq -r '[("vmess-ws","vless-ws","trojan-ws","ss-ws") as $t
         | ([.inbounds[] | select(.tag==$t) | .settings.clients | length] | add // 0)] | join(" ")' "$XRAY_CONF" 2>/dev/null)
-    for spec in "SSH|0|ssh sshd" "SSH-WS|0|eyad-ws-ssh" "NGINX|0|nginx" "XRAY|0|xray" "HAPROXY|1|haproxy" \
-                "UDP-CUSTOM|1|udp-custom udp_custom udpcustom" "SLOWDNS|1|eyad-slowdns" \
-                "OPENVPN|1|eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp" \
-                "UDPGW|1|eyad-udpgw" "HYSTERIA|1|eyad-hysteria"; do
-        IFS='|' read -r label opt units <<< "$spec"
-        # shellcheck disable=SC2086
-        cells+=("$(svc_chip "$label" "$opt" $units)")
-    done
-    _ui_grid "$ncol" "${cells[@]}"
-    ui_blank
-    ncol=2; (( cols >= 52 )) && ncol=3
-    _ui_grid "$ncol" "${D}ONLINE ${N}${G}$(count_online)${N}" "${D}SSH    ${N}${W}$(count_ssh)${N}" \
-        "${D}VMESS  ${N}${W}${n_vm:-0}${N}" "${D}VLESS  ${N}${W}${n_vl:-0}${N}" \
-        "${D}TROJAN ${N}${W}${n_tr:-0}${N}" "${D}SS     ${N}${W}${n_ss:-0}${N}"
-    ui_bot
+    cw=$(( (w - 6) / 5 ))
+    _ui_band "ACCOUNTS"
+    _ui_edge "┌" "┬" "┐" 5 "$cw"
+    _ui_cells "$cw" "$W" "$(count_ssh)" "${n_vm:-0}" "${n_vl:-0}" "${n_tr:-0}" "${n_ss:-0}"
+    _ui_cells "$cw" "$D" "SSH" "VMESS" "VLESS" "TROJAN" "SS"
+    _ui_edge "└" "┴" "┘" 5 "$cw"
+}
+_ui_meter() {   # <percent> <width>
+    local i f=$(( $1 * $2 / 100 )) out=""
+    for (( i = 0; i < $2 && i < 12; i++ )); do if (( i < f )); then out+="▰"; else out+="▱"; fi; done
+    echo "$out"
 }
 
 
@@ -1946,7 +1952,7 @@ main_menu() {
     while true; do
         draw_header
         echo
-        UI_FOOT="x:Exit" ui_opts "@PROTOCOLS & ACCOUNTS" "0:⚡ Quick Server Creator" "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks" \
+        UI_FOOT="x:Exit" ui_opts "@PROTOCOLS & ACCOUNTS" "0:Quick Create" "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks" \
             "@TUNNEL & UDP ENGINES" "6:UDP Custom" "7:SlowDNS" "8:OpenVPN XOR" "9:Hysteria v1.3.5" \
             "@SYSTEM & PRO TOOLS" "10:Domain & SSL" "11:Server & Security" "12:PRO TOOLS"
         UI_KEEP_ZERO=1; ui_select c; UI_KEEP_ZERO=0
@@ -4079,10 +4085,7 @@ visible_len() {   # visible_len <text with colour codes>  -> printed width with 
 ui_pill_rgb() {   # one brand colour for every section (r;g;b)
     echo "211;47;47"
 }
-ui_pill_top() {   # ui_pill_top "TITLE" : red marker, title, hairline
-    local n=$(( $(ui_cols) - ${#1} - 7 )); (( n < 1 )) && n=1
-    printf ' %b▍%b %b%s%b %b%s%b\n' "$C" "$N" "$W" "$1" "$N" "$BD" "$(_ui_dash "$n")" "$N"
-}
+ui_pill_top() { _ui_band "$1"; }
 ui_accent() {   # short red bar that closes a card
     local s; printf -v s '%*s' 10 ''; printf '  %b%s%b\n' "$C" "${s// /━}" "$N"
 }
@@ -4173,27 +4176,52 @@ ui_page() {   # ui_page "SECTION › PAGE"
     printf ' %b %s %b\n' "$BGC" "${crumb:0:$(( $(ui_cols) - 4 ))}" "$N"
 }
 
-ui_opts() {   # ui_opts "@SECTION" "1:Label" ...   red number tiles, two columns on wide screens
-    local cols half item k l cell left="" leftw=0 w two=0 pad wide foot="${UI_FOOT:-0:Back}" open=0
-    cols="$(ui_cols)"; (( cols >= 76 )) && two=1; half=$(( (cols - 6) / 2 ))
+_ui_band() {   # <left> [right] : full-width red bar
+    local w=$(( $(ui_cols) - 2 )) l=" $1" r="${2:+$2 }" p
+    l="${l:0:w}"; p=$(( w - ${#l} - ${#r} )); (( p < 0 )) && { r=""; p=$(( w - ${#l} )); }
+    printf ' %b%s%*s%s%b\n' "$BGC" "$l" "$p" '' "$r" "$N"
+}
+_ui_edge() {   # <left> <joint> <right> <columns> <cell width>
+    local i out="$1" seg; seg="$(_ui_dash "$5")"
+    for (( i = 1; i <= $4; i++ )); do out+="$seg"; (( i < $4 )) && out+="$2"; done
+    printf ' %b%s%s%b\n' "$BD" "$out" "$3" "$N"
+}
+_ui_cells() {   # <cell width> <text colour> <text>... : one bordered row, centred
+    local cw="$1" col="$2" t l; shift 2
+    printf ' %b│%b' "$BD" "$N"
+    for t in "$@"; do
+        t="${t:0:cw}"; l=$(( (cw - ${#t}) / 2 ))
+        printf '%*s%b%s%b%*s%b│%b' "$l" '' "$col" "$t" "$N" $(( cw - l - ${#t} )) '' "$BD" "$N"
+    done
+    echo
+}
+_ui_menu() {   # "key:Label"... : bordered tiles, two per row when every label fits
+    (( $# )) || return 0
+    local w=$(( $(ui_cols) - 2 )) n=2 cw it k l i=0
+    cw=$(( (w - 3) / 2 ))
+    for it in "$@"; do l="${it#*:}"; l="${l#⚡ }"; (( ${#l} + 4 > cw )) && n=1; done
+    (( n == 1 )) && cw=$(( w - 2 ))
+    _ui_edge "┌" "┬" "┐" "$n" "$cw"
+    for it in "$@"; do
+        k="${it%%:*}"; l="${it#*:}"; l="${l#⚡ }"; l="${l:0:cw-4}"
+        (( i % n == 0 )) && printf ' %b│%b' "$BD" "$N"
+        printf '%b %2s%b %b%s%b%*s%b│%b' "$BGC" "$k" "$N" "$W" "$l" "$N" $(( cw - 4 - ${#l} )) '' "$BD" "$N"
+        i=$(( i + 1 ))
+        if (( i % n == 0 )); then echo; (( i < $# )) && _ui_edge "├" "┼" "┤" "$n" "$cw"; fi
+    done
+    if (( i % n )); then printf '%*s%b│%b\n' "$cw" '' "$BD" "$N"; fi
+    _ui_edge "└" "┴" "┘" "$n" "$cw"
+}
+ui_opts() {   # ui_opts "@SECTION" "1:Label" ...
+    local item foot="${UI_FOOT:-0:Back}"
+    local -a group=()
     for item in "$@"; do
         if [[ "$item" == @* ]]; then
-            [[ -n "$left" ]] && { _ui_emit "$left"; left=""; }
-            (( open )) && echo
-            ui_pill_top "${item#@}"; open=1; continue
-        fi
-        (( open )) || { echo; open=1; }
-        k="${item%%:*}"; l="${item#*:}"; wide="${l//[^⚡]/}"
-        printf -v cell '%b %2s %b  %b%s%b' "$BGC" "$k" "$N" "$W" "$l" "$N"
-        w=$(( 6 + ${#l} + ${#wide} ))
-        if (( ! two )); then _ui_emit "$cell"; continue; fi
-        if [[ -z "$left" ]]; then left="$cell"; leftw=$w; continue; fi
-        pad=$(( half - leftw )); (( pad < 2 )) && pad=2
-        _ui_emit "${left}$(printf '%*s' "$pad" '')${cell}"; left=""
+            _ui_menu "${group[@]}"; group=(); echo; _ui_band "${item#@}"
+        else group+=("$item"); fi
     done
-    [[ -n "$left" ]] && _ui_emit "$left"
-    echo
-    printf '  %b %s  %s%b\n' "$D" "${foot%%:*}" "${foot#*:}" "$N"
+    _ui_menu "${group[@]}"
+    printf '  %b%s  %s%b\n' "$D" "${foot%%:*}" "${foot#*:}" "$N"
 }
 
 ui_select() {   # "menu"/"0" = back, "exit"/"x" = shell (main menu only)
