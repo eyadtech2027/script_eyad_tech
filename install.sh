@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v17"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-selfheal-v18"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -5790,7 +5790,7 @@ pro_save_env() {
     mkdir -p "$APP_DIR"
     local xg; xg="$(sed -n 's/^XRAY_GRACE=//p' "$PRO_ENV" 2>/dev/null | head -1)"   # keep the optional Xray delay
     ( umask 077; printf 'BOT_TOKEN=%s\nCHAT_ID=%s\nBACKUP_PASS=%s\nCHANNEL_ID=%s\nLIMIT_GRACE=%s\nXRAY_GRACE=%s\n' \
-        "$BOT_TOKEN" "$CHAT_ID" "$BACKUP_PASS" "$CHANNEL_ID" "${LIMIT_GRACE:-120}" "${xg:-0}" > "$PRO_ENV" )
+        "$BOT_TOKEN" "$CHAT_ID" "$BACKUP_PASS" "$CHANNEL_ID" "${LIMIT_GRACE:-150}" "${xg:-0}" > "$PRO_ENV" )
     chmod 600 "$PRO_ENV"
 }
 pro_tg_ready() { pro_load_env; [[ -n "$BOT_TOKEN" && -n "$CHAT_ID" ]]; }
@@ -5849,7 +5849,7 @@ pro_telegram_setup() {
     v="${v:-$CHANNEL_ID}"; [[ "$v" == "-" ]] && v=""
     [[ -z "$v" || "$v" =~ ^(-?[0-9]+|@[A-Za-z0-9_]{4,})$ ]] || { err "Invalid channel."; pause; return; }
     CHANNEL_ID="$v"
-    ask_num "Limit grace seconds" "${LIMIT_GRACE:-120}" 0 3600 || { pause; return; }
+    ask_num "Limit grace seconds" "${LIMIT_GRACE:-150}" 0 3600 || { pause; return; }
     LIMIT_GRACE="$NUM"
     pro_save_env
     ok "Saved. Keep the backup password: a new VPS needs it."
@@ -7661,8 +7661,13 @@ def own_ips():
     return set(run("hostname", "-I").stdout.split()) | {server_ip()}
 
 
-def ssh_sessions():
-    """{user: (device count, sorted client IPs)}"""
+SSH_IDLE = 20   # seconds without any new byte: a dead or idle session
+
+
+def ssh_sessions(traffic=None, now=None):
+    """{user: (device count, sorted client IPs)}
+    traffic: {pid: (total bytes, last time they grew)}; when given, idle sessions are left out"""
+    now = now or time.time()
     pids = {}
     for line in run("ps", "-eo", "pid=,args=").stdout.split("\n"):
         m = re.match(r"\s*(\d+)\s+sshd(?:-session)?: ([A-Za-z0-9_-]+)(?:@\S+)?\s*$", line)
@@ -7671,7 +7676,17 @@ def ssh_sessions():
     # only connections INTO sshd are clients; the tunnel's own outgoing ones are websites
     ports = set(re.findall(r"(?m)^port (\d+)$", run("sshd", "-T").stdout)) or {"22"}
     peers, own = {}, own_ips()
-    for line in run("ss", "-Htnp", "state", "established").stdout.split("\n"):
+    totals, owners = {}, []
+    for line in run("ss", "-Htinp", "state", "established").stdout.split("\n"):
+        if line[:1].isspace():      # tcp info of the socket on the line above
+            # bytes_acked, not bytes_sent: retransmits to a dead phone keep raising bytes_sent
+            c = dict(re.findall(r"\b(bytes_acked|bytes_sent|bytes_received):(\d+)", line))
+            n = int(c.get("bytes_acked", c.get("bytes_sent", 0))) + int(c.get("bytes_received", 0))
+            for pid in owners:
+                totals[pid] = totals.get(pid, 0) + n
+            owners = []
+            continue
+        owners = []
         f = line.split()
         if len(f) < 4 or "sshd" not in line or f[2].rsplit(":", 1)[-1] not in ports:
             continue
@@ -7684,11 +7699,25 @@ def ssh_sessions():
                     ip = fh.read().strip()
             if not ip or ip.startswith("127."):
                 continue
-        for pid in re.findall(r"pid=(\d+)", line):
+        owners = re.findall(r"pid=(\d+)", line)
+        for pid in owners:
             peers[pid] = ip
+    idle = set()
+    if traffic is not None:
+        for pid, total in totals.items():
+            last, active = traffic.get(pid, (None, now))
+            if last is None or total > last:
+                active = now
+            traffic[pid] = (total, active)
+            if now - active >= SSH_IDLE:
+                idle.add(pid)
+        for pid in set(traffic) - set(totals):
+            del traffic[pid]
     out = {}
     peers = {pid: ip for pid, ip in peers.items() if ip not in own}
     for pid, user in pids.items():
+        if pid in idle:
+            continue
         unknown, ips = out.get(user, (0, set()))
         if pid in peers:
             ips.add(peers[pid])
@@ -7729,18 +7758,25 @@ def device_key(ip):
 
 def concurrent_ips(events):
     """IPs in use at the same time; a one-way network switch (A A then B B) counts as one"""
-    span = {}
+    span, hits = {}, {}
     for t, ip in sorted(events):
         k = device_key(ip)
+        hits[k] = hits.get(k, 0) + 1
         first = span[k][0] if k in span else t
         span[k] = (first, t, ip)
+    # one stray or closing connection from an old address is not a device
+    live = {k: v for k, v in span.items() if hits[k] >= 2}
     best = []
-    for p, _, _ in span.values():
-        group = [ip for a, b, ip in span.values() if a <= p < b or a == p == b]
+    for p, _, _ in live.values():
+        group = [ip for a, b, ip in live.values() if a <= p < b or a == p == b]
         if len(group) > len(best):
             best = group
     if not best and span:
         best = [max(span.values(), key=lambda v: v[1])[2]]
+    # dual stack: one IPv4 plus one IPv6 /64 is one phone
+    v6 = [ip for ip in best if ":" in ip]
+    if len(v6) == 1 and len(best) == 2:
+        best = [ip for ip in best if ":" not in ip]
     return sorted(best)
 
 
@@ -7765,13 +7801,14 @@ def online_xray(window=60):
 
 
 class Limiter:
-    WINDOW = 60          # seconds of access.log compared for each Xray account
-    QUIET = 60           # the over-limit timer survives short silences of one device
+    WINDOW = 15          # seconds of access.log compared for each Xray account
+    QUIET = 10           # bridges a brief poll gap, never carries an old IP switch
 
     def __init__(self):
         self.seen, self.over, self.pos, self.inode = {}, {}, 0, None
         self.last = {}       # key -> last time it was over the limit
         self.pending, self.heavy = [], 0
+        self.traffic = {}    # sshd pid -> (bytes so far, last time they grew)
 
     def read_log(self, now):
         try:
@@ -7818,7 +7855,7 @@ class Limiter:
             self.pending.append(quota_alert(proto, name, max_gb, used))
         conf = env()
         g, x = conf.get("LIMIT_GRACE", ""), conf.get("XRAY_GRACE", "")
-        ssh_grace = int(g) if g.isdigit() else 120
+        ssh_grace = int(g) if g.isdigit() else 150
         xray_grace = int(x) if x.isdigit() and int(x) > 0 else ssh_grace   # a moving phone is not two
         table = limits()
         for k, v in xusers().items():
@@ -7835,7 +7872,7 @@ class Limiter:
                     if key in self.over:
                         watched.add(key)
                     continue
-                ssh = ssh_sessions() if ssh is None else ssh
+                ssh = ssh_sessions(self.traffic, now) if ssh is None else ssh
                 count, ips = ssh.get(name, (0, []))
                 grace = ssh_grace
             else:
@@ -7843,7 +7880,7 @@ class Limiter:
                 count = len(ips)
                 grace = xray_grace
             if count <= maxdev:
-                # phones open connections in bursts: one quiet moment must not restart the timer
+                # only a gap shorter than QUIET keeps the timer; anything longer starts again from 0
                 if key in self.over and now - self.last.get(key, 0) < self.QUIET:
                     watched.add(key)
                 continue
