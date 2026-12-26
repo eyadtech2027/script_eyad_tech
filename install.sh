@@ -1530,8 +1530,8 @@ draw_header() {
     w=$(( cols - 2 ))
 
     echo
-    _ui_band "E Y A D   T E C H" "$SCRIPT_VERSION"
-    printf '  %b%s · up %s%b\n\n' "$D" "${OS_NAME:0:w-20}" "$UP_TEXT" "$N"
+    _ui_hero
+    printf '  %b%s · up %s%b  %b%s%b\n\n' "$D" "${OS_NAME:0:w-20}" "$UP_TEXT" "$N" "$D" "$SCRIPT_VERSION" "$N"
 
     cw=$(( (w - 4) / 3 ))
     local ram=$(( RAM_TOTAL > 0 ? RAM_USED * 100 / RAM_TOTAL : 0 ))
@@ -4144,17 +4144,23 @@ _ui_logo() {   # 3-row block logo, every row is exactly 33 characters
     done
 }
 
+_ui_hero() {   # framed block-letter logo; degrades to a compact tag on narrow terminals
+    local iw=$(( $(ui_cols) - 4 )) row rule
+    if (( iw >= 33 )) && [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]]; then
+        printf -v rule '%*s' "$iw" ''; rule="${rule// /━}"
+        printf '  %b◢%s◣%b\n' "$C" "${rule:0:iw-2}" "$N"
+        while IFS= read -r row; do printf '  %b%s%b%b%s%b\n' "$W" "${row:0:18}" "$N" "$C" "${row:18}" "$N"; done < <(_ui_logo)
+        printf '  %b◥%s◤%b\n' "$C" "${rule:0:iw-2}" "$N"
+    else
+        printf '  %b┫%b %bEYAD %bTECH%b %b┣%b\n' "$C" "$N" "$W" "$C" "$N" "$C" "$N"
+    fi
+}
+
 ui_banner() {
-    local iw row bar item line=""
+    local iw item line=""
     iw=$(( $(ui_cols) - 4 ))
     echo
-    if (( iw >= 33 )) && [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]]; then
-        while IFS= read -r row; do printf '  %b%s%b%b%s%b\n' "$W" "${row:0:18}" "$N" "$C" "${row:18}" "$N"; done < <(_ui_logo)
-    else
-        printf '  %bEYAD %bTECH%b\n' "$W" "$C" "$N"
-    fi
-    printf -v bar '%*s' "$iw" ''
-    printf '  %b%s%b\n' "$C" "${bar// /━}" "$N"
+    _ui_hero
     for item in "SSH" "VLESS REALITY" "XHTTP" "HYSTERIA" "OPENVPN XOR" "SLOWDNS" "UDP"; do
         if [[ -n "$line" ]] && (( ${#line} + 3 + ${#item} > iw )); then printf '  %b%s%b\n' "$D" "$line" "$N"; line=""; fi
         line+="${line:+ · }$item"
@@ -4176,10 +4182,8 @@ ui_page() {   # ui_page "SECTION › PAGE"
     printf ' %b %s %b\n' "$BGC" "${crumb:0:$(( $(ui_cols) - 4 ))}" "$N"
 }
 
-_ui_band() {   # <left> [right] : full-width red bar
-    local w=$(( $(ui_cols) - 2 )) l=" $1" r="${2:+$2 }" p
-    l="${l:0:w}"; p=$(( w - ${#l} - ${#r} )); (( p < 0 )) && { r=""; p=$(( w - ${#l} )); }
-    printf ' %b%s%*s%s%b\n' "$BGC" "$l" "$p" '' "$r" "$N"
+_ui_band() {   # <label> : compact red tag (section headers / card titles), not a full-width bar
+    printf '  %b %s %b\n' "$BGC" "$1" "$N"
 }
 _ui_edge() {   # <left> <joint> <right> <columns> <cell width>
     local i out="$1" seg; seg="$(_ui_dash "$5")"
