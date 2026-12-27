@@ -4165,9 +4165,9 @@ _ui_logo() {   # 5-row block logo, every row is exactly 49 characters (E Y A D �
     done
 }
 
-_ui_hero() {   # framed gradient logo; degrades to a compact tag on narrow terminals
-    local w=${UI_W:-$(ui_cols)} i r a b row out pad k
-    local -a rows=() grad=(27 33 63 99 135 169 162 161)
+_ui_hero() {   # framed two-colour logo; degrades to a compact tag on narrow terminals
+    local w=${UI_W:-$(ui_cols)} i r a b row out pad
+    local -a rows=(); local cr bl; printf -v cr '%b' "$C"; printf -v bl '%b' "$B"
     _ui_line_h "╭" "╮"; UI_OPEN=1
     if (( w >= 56 )); then
         mapfile -t rows < <(_ui_logo)
@@ -4177,9 +4177,8 @@ _ui_hero() {   # framed gradient logo; degrades to a compact tag on narrow termi
             out="$(printf '%*s' "$pad" '')"
             for (( i = 0; i < 49; i++ )); do
                 a="${rows[r]:i:1}"; b="${rows[r+1]:i:1}"
-                if (( HC )); then out+=$'\033[38;5;'"${grad[i * 8 / 49]}m"
-                elif (( i == 0 )); then out+=$'\033[1;34m'
-                elif (( i == 25 )); then out+=$'\033[1;31m'; fi
+                if (( i == 0 )); then out+="$cr"           # EYAD: crimson
+                elif (( i == 25 )); then out+="$bl"; fi    # TECH: blue
                 if [[ "$a" != " " && "$b" != " " ]]; then out+="█"
                 elif [[ "$a" != " " ]]; then out+="▀"
                 elif [[ "$b" != " " ]]; then out+="▄"
@@ -4187,11 +4186,7 @@ _ui_hero() {   # framed gradient logo; degrades to a compact tag on narrow termi
             done
             _ui_emit "$out"
         done
-        out=""; k=$(( (w - 6) / 8 ))
-        for i in "${grad[@]}"; do
-            if (( HC )); then out+=$'\033[38;5;'"${i}m"; fi
-            row="$(printf '%*s' "$k" '')"; out+="${row// /▀}"
-        done
+        row="$(printf '%*s' $(( (w - 6) / 8 * 8 )) '')"; out="$bl${row// /▀}"   # blue line
         _ui_emit "$out"
     else
         ui_row "${B}EYAD ${C}TECH${N}"
