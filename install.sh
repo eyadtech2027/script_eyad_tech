@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v24"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v25"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -2317,6 +2317,7 @@ main() {
         --auto-backup|--tg-backup) pro_auto_backup; exit $? ;;
         --backup-now)      pro_manual_backup; exit $? ;;
         --bot)             shift; bot_cli "$@"; exit $? ;;
+        --bot-update)      bot_update; exit $? ;;
         --watchdog)  pro_watchdog_run; exit 0 ;;
         --renew-ssl) pro_renew_ssl; exit $? ;;
         --daily-vip-maintenance) pro_daily_maintenance; exit $? ;;
@@ -9307,12 +9308,12 @@ def handle(cq):
         answer("…")
         try:
             if not admin_action(parts[0], parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else ""):
-                send("Unknown button")
+                send("⌛ Old button. Send /menu")
         except Exception as e:
             send("❌ " + html.escape(str(e) if isinstance(e, Fail) else type(e).__name__))
         return
     if len(parts) != 3 or parts[0] not in ("reactivate", "delete") or parts[1] not in LABEL or not NAME_RE.match(parts[2]):
-        return answer("Unknown button")
+        return answer("Old button: send /menu")
     action, proto, name = parts
     rec = limits().get((proto, name))
     if not rec or rec[1] not in ("limit", "quota"):
@@ -9568,6 +9569,26 @@ tgbot_setup() {   # install / refresh the service; replaces the older button-onl
     [[ -f "$TGBOT_OFF" ]] && return 0
     systemctl enable eyad-tgbot >/dev/null 2>&1
     systemctl restart eyad-tgbot
+}
+
+bot_update() {    # CLI: bash install.sh --bot-update : redeploy the menu, engine and bot, then verify
+    [[ -f "$FLAG_FILE" ]] || { echo "EYAD TECH is not installed here: run the script without options."; return 1; }
+    install_shortcut || { echo "Could not install 'menu'."; return 1; }
+    eg_write_core && tgbot_write || { echo "Could not write the bot files."; return 1; }
+    local cache rc=0; cache="$(mktemp -d)"
+    PYTHONPYCACHEPREFIX="$cache" python3 -m py_compile "$EG_CORE" "$EG_TGBOT" || rc=1
+    rm -rf "$cache"
+    (( rc == 0 )) || { echo "Python syntax check FAILED."; return 1; }
+    echo "Python syntax: OK"
+    systemctl restart eyadtech-limiter || echo "WARNING: limiter did not restart."
+    tgbot_setup || { echo "Bot service did not start."; rc=1; }
+    if [[ -f "$TGBOT_OFF" ]]; then echo "The bot is set to Stopped: start it in menu > PRO TOOLS > 9."
+    else
+        sleep 5
+        if systemctl is-active --quiet eyad-tgbot; then echo "eyad-tgbot: active"; else echo "eyad-tgbot: NOT running"; rc=1; fi
+    fi
+    journalctl -u eyad-tgbot -n 30 --no-pager
+    return $rc
 }
 
 tgbot_edit() {    # token + Admin ID only; every other setting is kept
@@ -9853,7 +9874,7 @@ def dashboard(scr):
 
 def create_menu(scr):
     STATE.clear()
-    scr.show("⚡ <b>Quick Create</b>\nPick a protocol, or a ready-made random account.", [
+    scr.show("⚡ <b>Quick Create</b>", [
         [("SSH", "c:ssh"), ("VMess", "c:vmess"), ("VLESS", "c:vless")],
         [("Trojan", "c:trojan"), ("Shadowsocks", "c:ss")],
         [("🎲 Trial 1h", "pick:1h"), ("🎲 7 days", "pick:7d"), ("🎲 30 days", "pick:30d")],
@@ -9866,12 +9887,11 @@ def manager(scr, proto):
     n = {"a": 0, "e": 0, "s": 0}
     for r in rows:
         n[bucket(r[0], r[1], r[3])] += 1
-    scr.show("<b>%s Manager</b>\n🟢 Active: %d\n🔴 Expired: %d\n⏸ Suspended: %d\n\n"
-             "Tap a user in the list to renew, suspend, delete or export." % (LABEL[proto], n["a"], n["e"], n["s"]), [
+    scr.show("<b>%s Manager</b>\n🟢 Active: %d\n🔴 Expired: %d\n⏸ Paused: %d" % (LABEL[proto], n["a"], n["e"], n["s"]), [
                  [("➕ Create Account", "c:%s" % proto)],
                  [("📋 All Users", "l:%s:all:0" % proto)],
                  [("🟢 Active", "l:%s:a:0" % proto), ("🔴 Expired", "l:%s:e:0" % proto),
-                  ("⏸ Suspended", "l:%s:s:0" % proto)],
+                  ("⏸ Paused", "l:%s:s:0" % proto)],
                  HOME])
 
 
@@ -9881,14 +9901,17 @@ def user_list(scr, proto, flt, page):
     items.sort(key=lambda x: ("aes".index(x[0]), x[1][1].lower()))
     page = max(0, min(page, (len(items) - 1) // PAGE))
     part = items[page * PAGE:(page + 1) * PAGE]
-    titles = {"a": "🟢 ACTIVE", "e": "🔴 EXPIRED", "s": "⏸ SUSPENDED"}
+    titles = {"a": "🟢 ACTIVE", "e": "🔴 EXPIRED", "s": "⏸ PAUSED"}
     text, last, kb = "<b>%s users</b> (%d) — page %d" % (LABEL[proto], len(items), page + 1), None, []
     for b, r in part:
         if b != last:
             text += "\n\n<b>%s</b>" % titles[b]
             last = b
         text += "\n• <code>%s</code> — %s" % (esc(r[1]), expiry_text(proto, r[1]))
-        kb.append([("%s %s" % (titles[b][0], r[1]), "u:%s:%s" % (proto, r[1]))])
+        if core.NAME_RE.fullmatch(r[1]):
+            kb.append([("%s %s" % (titles[b][0], r[1]), "u:%s:%s" % (proto, r[1]))])
+        else:
+            text += " (Bash menu only)"
     if not part:
         text += "\n\nNo accounts here."
     nav = ([("◀️", "l:%s:%s:%d" % (proto, flt, page - 1))] if page else []) + \
@@ -9904,11 +9927,11 @@ def user_screen(scr, proto, name, note=""):
                         [[("⬅️ Back", "p:%s" % proto)] + HOME])
     b = bucket(proto, name, r[3])
     q = core.quotas().get((proto, name), [0, 0])
-    status = {"a": "🟢 active", "e": "🔴 expired", "s": "⏸ %s" % r[3]}[b]
+    status = {"a": "🟢 active", "e": "🔴 expired", "s": "⏸ %s" % ("paused" if r[3] == "suspended" else r[3])}[b]
     key = "%s:%s" % (proto, name)
-    kb = [[("♻️ Renew", "rn:" + key), ("🔗 Show / Export Link", "sl:" + key)]]
+    kb = [[("♻️ Renew", "rn:" + key), ("🔗 Export", "sl:" + key)]]
     if b == "a":
-        kb.append([("⏸ Suspend", "sp:" + key), ("🗑 Delete", "dq:" + key)])
+        kb.append([("⏸ Pause", "sp:" + key), ("🗑 Delete", "dq:" + key)])
     elif b == "s":
         kb.append([("▶️ Resume", "rs:" + key), ("🗑 Delete", "dq:" + key)])
     else:
@@ -9922,36 +9945,25 @@ def user_screen(scr, proto, name, note=""):
 
 
 # -------------------------------- wizard ------------------------------------
-STEPS = {"name": "Send the <b>username</b> (3-32: letters, numbers, _ -).",
-         "password": "Send a <b>password</b> (4-64 characters, no spaces), or tap Random.",
-         "days": "Duration in <b>days</b>? Tap or type a number.",
-         "devices": "<b>Device limit</b>? Tap or type a number (0 = unlimited).",
-         "gb": "<b>Data cap in GB</b>? Tap or type a number (0 = unlimited)."}
+STEPS = {"name": "Username:", "password": "Password:", "days": "Days:", "devices": "Limit:"}
 CHOICES = {"password": [("🎲 Random", "rnd")],
-           "days": [("1", "1"), ("7", "7"), ("30", "30"), ("60", "60"), ("90", "90")],
-           "devices": [("1", "1"), ("2", "2"), ("3", "3"), ("∞", "0")],
-           "gb": [("∞", "0"), ("10", "10"), ("50", "50"), ("100", "100")]}
-RANGE = {"days": (1, 3650), "devices": (0, 100000), "gb": (0, 1000000)}
+           "days": [("7", "7"), ("15", "15"), ("30", "30"), ("60", "60")],
+           "devices": [("1", "1"), ("2", "2"), ("3", "3"), ("Unlimited", "0")]}
+RANGE = {"days": (1, 3650), "devices": (0, 100000)}
 
 
 def wizard(scr, error=""):
     s = STATE
-    summary = "".join("\n%s: <code>%s</code>" % (k.title(), esc("••••" if k == "password" else s[k]))
-                      for k in ("name", "password", "days", "devices", "gb") if k in s)
-    head = "➕ <b>Create %s account</b>%s\n\n%s" % (LABEL[s["proto"]], summary,
-                                                  "⚠️ %s\n" % esc(error) if error else "")
-    cancel = [("⬅️ Back", "p:%s" % s["proto"])] + HOME
-    if s["step"] == "confirm":
-        return scr.show(head + "Create this account?", [[("✅ Create", "w:confirm:ok")], cancel])
     row = [(t, "w:%s:%s" % (s["step"], v)) for t, v in CHOICES.get(s["step"], [])]
-    scr.show(head + STEPS[s["step"]], ([row] if row else []) + [cancel])
+    scr.show(("⚠️ %s\n" % esc(error) if error else "") + STEPS[s["step"]],
+             ([row] if row else []) + [[("❌ Cancel", "p:%s" % s["proto"])]])
+    s["mid"] = scr.mid                    # the edit may have fallen back to a new message
 
 
 def start_wizard(scr, proto):
     STATE.clear()
-    STATE.update(kind="create", proto=proto, step="name", mid=scr.mid)
+    STATE.update(kind="create", proto=proto, step="name")
     wizard(scr)
-    STATE["mid"] = scr.mid
 
 
 def wizard_input(scr, value):
@@ -9959,36 +9971,35 @@ def wizard_input(scr, value):
     step, proto = s["step"], s["proto"]
     if step == "name":
         if not core.NAME_RE.fullmatch(value) or value.startswith("-"):
-            return wizard(scr, "Invalid username.")
-        taken = find(proto, value) is not None
-        if proto == "ssh":
-            taken = taken or core.ssh_exists(value)
-        if taken:
-            return wizard(scr, "That username already exists. Renew or delete it, or choose another.")
+            return wizard(scr, "3-32 letters, numbers, _ -")
+        if find(proto, value) is not None or (proto == "ssh" and core.ssh_exists(value)):
+            return wizard(scr, "Username taken.")
         s["name"], s["step"] = value, "password" if proto == "ssh" else "days"
     elif step == "password":
         if value == "rnd":
             value = secrets.token_hex(5)
         if not re.fullmatch(r"[A-Za-z0-9._@!#%+=:-]{4,64}", value):
-            return wizard(scr, "Use 4-64 letters, numbers or . _ @ ! # % + = : -")
+            return wizard(scr, "4-64 characters, no spaces.")
         s["password"], s["step"] = value, "days"
-    elif step in RANGE:
+    else:
+        if step == "devices" and value.lower() == "unlimited":
+            value = "0"
         lo, hi = RANGE[step]
         if not value.isdecimal() or not lo <= int(value) <= hi:
-            return wizard(scr, "Enter a number from %d to %d." % (lo, hi))
+            return wizard(scr, "Number from %d to %d." % (lo, hi))
         s[step] = int(value)
-        s["step"] = {"days": "devices", "devices": "gb", "gb": "confirm"}[step]
-    else:
-        return wizard(scr)
+        if step == "devices":
+            return create(scr)
+        s["step"] = "devices"
     wizard(scr)
 
 
 def create(scr):
     s = dict(STATE)
-    STATE.clear()                         # a second tap on "Create" does nothing
+    STATE.clear()                         # a second tap does nothing
     proto, name = s["proto"], s["name"]
     scr.show("⏳ Creating <code>%s</code>…" % esc(name), [HOME])
-    ok, out = menu("create", proto, name, str(s["days"]), str(s["devices"]), str(s["gb"]),
+    ok, out = menu("create", proto, name, str(s["days"]), str(s["devices"]), "0",
                    stdin=s.get("password", "") + "\n")
     if not ok:
         return scr.show("❌ <b>Not created</b>\n<code>%s</code>" % esc(out), [[("⬅️ Back", "p:%s" % proto)] + HOME])
@@ -10143,7 +10154,7 @@ def route(scr, data):
     if a == "w" and len(rest) == 2:
         if STATE.get("kind") != "create" or STATE.get("step") != rest[0] or STATE.get("mid") != scr.mid:
             return scr.show("This step is no longer active.", [HOME])
-        return create(scr) if rest[0] == "confirm" else wizard_input(scr, rest[1])
+        return wizard_input(scr, rest[1])
 
     # everything below is about one protocol
     if not rest or rest[0] not in PROTOS:
@@ -10157,7 +10168,7 @@ def route(scr, data):
         return user_list(scr, proto, rest[1], int(rest[2]))
 
     # ... or about one account
-    if len(rest) < 2 or not core.NAME_RE.fullmatch(rest[1]):
+    if a not in ("u", "sl", "rn", "rd", "sp", "rs", "qr", "dq", "dx") or len(rest) < 2 or not core.NAME_RE.fullmatch(rest[1]):
         return main_menu(scr)
     name = rest[1]
     key = "%s:%s" % (proto, name)
@@ -10169,16 +10180,14 @@ def route(scr, data):
         return send_card(proto, name, "🔗 <b>%s account</b>" % LABEL[proto])
     if a == "rn":
         STATE.update(kind="renew", proto=proto, name=name, mid=scr.mid)
-        return scr.show("♻️ <b>Renew %s</b> (%s)\nExpires: %s\nTap a duration or type the number of days.\n"
-                        "Same credentials; a suspended account is reactivated." % (
-                            esc(name), LABEL[proto], expiry_text(proto, name)),
-                        [[("+%d d" % d, "rd:%s:%d" % (key, d)) for d in (7, 30, 60, 90)],
-                         [("⬅️ Back", "u:" + key)] + HOME])
+        return scr.show("♻️ <b>%s</b>\nDays:" % esc(name),
+                        [[(str(d), "rd:%s:%d" % (key, d)) for d in (7, 15, 30, 60)],
+                         [("❌ Cancel", "u:" + key)]])
     if a == "rd" and len(rest) == 3 and rest[2].isdecimal() and 1 <= int(rest[2]) <= 3650:
         return do_renew(scr, proto, name, int(rest[2]))
     if a == "sp":
         core.suspend(proto, name, "suspended")
-        return user_screen(scr, proto, name, "⏸ Suspended.\n\n")
+        return user_screen(scr, proto, name, "⏸ Paused.\n\n")
     if a == "rs":
         core.restore(proto, name)
         return user_screen(scr, proto, name, "▶️ Resumed.\n\n")
@@ -10236,8 +10245,6 @@ def on_message(msg):
     try:
         if STATE["kind"] == "create":
             wizard_input(scr, text)
-            if STATE:
-                STATE["mid"] = scr.mid
         elif text.isdecimal() and 1 <= int(text) <= 3650:
             proto, name = STATE["proto"], STATE["name"]
             STATE.clear()
@@ -10290,7 +10297,10 @@ def main():
                 except Exception as e:
                     print("update failed: %s" % type(e).__name__, flush=True)
         except Exception as e:
-            print("bot: %s %s" % (type(e).__name__, getattr(e, "code", "")), flush=True)
+            code = getattr(e, "code", "")
+            print("bot: %s %s" % (type(e).__name__, code), flush=True)
+            if code == 409:
+                print("bot: another server or process (or a webhook) is using this bot token: stop it", flush=True)
             time.sleep(10)
 
 
