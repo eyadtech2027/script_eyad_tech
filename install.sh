@@ -21,13 +21,14 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 # One palette for every screen. To re-theme, change the C_* values only.
 C_FRAME='\e[0;38;5;39m'                      # cyan: borders and header lines
 C_BRAND='\e[1;97m'                            # bold bright white: brand name and titles
-C_ACCENT='\e[0;38;5;220m'                     # warm gold: header dots
-C_NUM='\e[1;38;5;220m'                        # bold gold: menu and list numbers
-C_PROMPT='\e[1;38;5;220m'                     # bold gold: the prompt
-C_LABEL='\e[0;38;5;220m'                      # warm gold: info labels
+C_ACCENT='\e[0;38;5;141m'                     # soft violet: header dots
+C_NUM='\e[1;38;5;141m'                        # bold violet: menu and list numbers
+C_PROMPT='\e[1;38;5;141m'                     # bold violet: the prompt
+C_LABEL='\e[0;38;5;141m'                      # soft violet: info labels
 C_VAL='\e[0;38;5;159m'                        # light cyan: values, counters and notes
 C_ITEM='\e[0;38;5;117m'                       # sky blue: menu item names
 C_OK='\e[0;38;5;82m'                          # bright green: active / OK status only
+C_EMPTY='\e[0;38;5;238m'                     # dark gray: empty part of the RAM / CPU bars
 N='\e[0m'; D="$C_VAL"
 M="  "                                        # left margin of every UI line
 R="$C_BRAND"                                 # errors: bold white with a cross, no red
@@ -1515,6 +1516,20 @@ dash_kv() {   # <label> <value> : long values continue on the next line, never c
         label=""; sep=" "
     done
 }
+dash_meter() {   # <label> <percent> <detail> : 10-cell bar; detail drops a line on narrow screens
+    local label="$1" pct="$2" detail="$3" i f on="" off="" row
+    (( pct < 0 )) && pct=0
+    (( pct > 100 )) && pct=100
+    f=$(( (pct + 5) / 10 ))     # nearest cell, 0-10
+    for (( i = 0; i < 10; i++ )); do if (( i < f )); then on+="━"; else off+="─"; fi; done
+    printf -v row '%b%-7s: %b%s%b%s %b%2d%%' "$C_LABEL" "$label" "$C_FRAME" "$on" "$C_EMPTY" "$off" "$C_VAL" "$pct"
+    if (( 24 + ${#detail} <= ${UI_W:-48} - 3 )); then      # 24 = label, bar and percent
+        _ui_emit "$row $detail"
+    else
+        _ui_emit "$row"
+        _ui_emit "$(printf '         %b%s' "$C_VAL" "$detail")"
+    fi
+}
 dash_domain() {   # domain plus its TLS state
     local dom="$1" state col
     printf -v state '%b' "$(tls_badge)"; _ui_strip "$state"
@@ -1549,8 +1564,8 @@ draw_header() {
     _ui_line_h "┌" "┐"; UI_OPEN=1
     dash_kv "OS" "$OS_NAME"
     dash_kv "UPTIME" "$UP_TEXT"
-    dash_kv "RAM" "${RAM_USED}M / ${RAM_TOTAL}M (${ram}%)"
-    _ui_emit "$(printf '%bCPU    : %b%s%%  %b|  %bLOAD: %b%s' "$C_LABEL" "$C_VAL" "$CPU_PCT" "$C_FRAME" "$C_LABEL" "$C_VAL" "$LA1")"
+    dash_meter "RAM" "$ram" "(${RAM_USED}M/${RAM_TOTAL}M)"
+    dash_meter "CPU" "$CPU_PCT" "· LOAD $LA1"
     dash_kv "IP" "$SERVER_IP"
     dash_domain "$dom"
     dash_kv "ISP" "$SERVER_ISP · $SERVER_CITY"
@@ -3837,7 +3852,7 @@ setup_v2_components() {
 #    ui_opts "1:Label" ...   framed option list (2 columns / 1 on narrow terminals)
 #    ui_select VAR / ui_in "Label" VAR   styled prompts
 #    ui_top / ui_sep / ui_bot / ui_row   frame pieces
-#    ok / err / warn / info              SUCCESS green, ERROR red, WARNING yellow, INFO blue
+#    ok / err / warn / info              SUCCESS green, ERROR red, WARNING bold white, INFO blue
 #    confirm "Question?" / pause
 # ============================================================================
 _ui_size() { UI_W=""; UI_W="$(ui_cols)"; }
