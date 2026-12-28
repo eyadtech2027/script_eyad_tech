@@ -18,30 +18,14 @@ OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"   # cron has a short PATH
 
 # ---------------------------- Colors ----------------------------------------
-# EYAD TECH palette: crimson + royal blue + gold.  16 colours as fallback.
-_ncol="$(tput colors 2>/dev/null)"; [[ "$_ncol" =~ ^[0-9]+$ ]] || _ncol=8
-if (( _ncol >= 256 )); then
-    HC=1
-    R='\033[1;38;5;197m'; G='\033[1;38;5;39m';  Y='\033[1;38;5;220m';  B='\033[1;38;5;39m'
-    M='\033[38;5;220m';   C='\033[1;38;5;161m'; W='\033[1;38;5;231m';  N='\033[0m'
-    D='\033[38;5;250m';   BD='\033[38;5;61m';   BGC='\033[48;5;161m\033[1;38;5;231m'
-    BG_BLUE='\033[48;5;26m\033[1;38;5;231m';    BG_GOLD='\033[48;5;220m\033[1;38;5;16m'
-    BG_OK="$BG_BLUE";     BG_BAD='\033[48;5;161m\033[1;38;5;231m'
-    BG_WARN="$BG_GOLD";   BG_OFF='\033[48;5;237m\033[38;5;250m'
-else
-    HC=0
-    R='\033[1;31m'; G='\033[1;34m'; Y='\033[1;33m'; B='\033[1;34m'
-    M='\033[0;33m'; C='\033[1;31m'; W='\033[1;37m'; N='\033[0m'
-    D='\033[0;37m'; BD='\033[0;34m'; BGC='\033[41m\033[1;37m'
-    BG_BLUE='\033[44m\033[1;37m';  BG_GOLD='\033[43m\033[0;30m'
-    BG_OK="$BG_BLUE"; BG_BAD='\033[41m\033[1;37m'
-    BG_WARN="$BG_GOLD"; BG_OFF='\033[47m\033[0;30m'
-fi
-UI_OPEN=0
-unset _ncol
-BG_AMBER='\033[43m\033[30m'; [[ "$HC" == 1 ]] && BG_AMBER='\033[48;5;214m\033[1;38;5;16m'
-MUTED_R='\033[38;5;167m'; [[ "$HC" == 1 ]] || MUTED_R="$R"
-ACC="$C"   # one crimson accent, 256 or 16 colours
+# One palette for every screen. To re-theme, change ACCENT only.
+ACCENT="\e[1;36m"                          # bright cyan
+W='\e[1;97m'; N='\e[0m'; D='\e[0;90m'; BD='\e[0;37m'; G='\e[1;32m'
+R='\e[0;31m'                               # real errors only, never decoration
+C="$ACCENT"; B="$ACCENT"; Y="$ACCENT"; M="$D"; ACC="$ACCENT"; MUTED_R="$ACCENT"; HC=0
+BGC="$ACCENT"; BG_BLUE="$ACCENT"; BG_GOLD="$ACCENT"; BG_WARN="$ACCENT"; BG_AMBER="$ACCENT"
+BG_OK="$G"; BG_BAD="$R"; BG_OFF="$D"       # plain text, no background pills
+UI_OPEN=0; UI_HOLD=0; UI_MENU=0
 UI_W=""; UI_TN=0; UI_FOOT=""; CARD_HOST=""
 _UI_RE=$'\033\\[[0-9;]*m'                 # matches one colour sequence
 
@@ -1522,8 +1506,8 @@ sys_metrics() {   # -> CPU_PCT RAM_USED RAM_TOTAL LA1 LA2 LA3 UP_TEXT   (one awk
 }
 
 # ---------------------------- Main dashboard --------------------------------
-# Red, white, gray, green. Frame is 64 wide; it shrinks on narrower (phone) screens.
-_D_R='\e[1;31m'; _D_W='\e[1;97m'; _D_B='\e[0;37m'; _D_M='\e[0;90m'; _D_G='\e[1;32m'; _D_N='\e[0m'
+# Accent, white, gray, green. Frame is 64 wide; it shrinks on narrower (phone) screens.
+_D_R="$ACCENT"; _D_W='\e[1;97m'; _D_B='\e[0;37m'; _D_M='\e[0;90m'; _D_G='\e[1;32m'; _D_N='\e[0m'
 
 dash_row() {   # <text with colour codes> : 2-space padding, right border stays aligned
     local s pad
@@ -1618,7 +1602,7 @@ dash_select() {   # VAR : prompt; accepts both "3" and "03"
 }
 
 draw_header() {
-    UI_OPEN=0; _ui_size; clear
+    UI_OPEN=0; UI_HOLD=0; _ui_size; clear
     local DW="$UI_W" dom i spec label units n_vm n_vl n_tr n_ss ram os
     local -a states=() cells=()
     local -A SVC_STATE=()
@@ -1912,7 +1896,7 @@ quick_create_server() {   # one step: a ready-to-sell account on one protocol, o
     local c name pw days lim p dev cap
     local -a list=()
     save_on_change_backup
-    ui_page "QUICK SERVER CREATOR"
+    ui_menu_page "QUICK SERVER CREATOR"
     UI_FOOT="0:Back" ui_opts "@CHOOSE PROTOCOL" "1:SSH" "2:VLESS" "3:VMess" "4:Trojan" "5:All protocols at once"
     ui_select c
     case "$c" in
@@ -2582,7 +2566,7 @@ ssh_bulk() {
         fi
     done
     echo; ui_title "CREATED"; ui_kv "Accounts" "$n"; ui_kv "Columns" "user | password | expires"; ui_bot
-    [[ -n "$out" ]] && { echo; ui_val "$G" "${out%$'\n'}"; }
+    [[ -n "$out" ]] && { echo; ui_val "$W" "${out%$'\n'}"; }
     echo
     if [[ -n "$out" ]] && confirm "Save to a root-only file?"; then
         f="$EXPORT_DIR/ssh-bulk-$(date +%F-%H%M).txt"
@@ -3037,7 +3021,7 @@ dm_expiry() {
         d="$(get_domain)"
         end="$(openssl x509 -enddate -noout -in "$c" | cut -d= -f2)"
         left=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
-        if (( left < 15 )); then ui_row "${R}▲ $d${N}"; else ui_row "${G}● $d${N}"; fi
+        if (( left < 15 )); then ui_row "${C}▲ $d${N}"; else ui_row "${G}● $d${N}"; fi
         ui_kv "Expires" "$(date -d "$end" +%F)"
         ui_kv "Days left" "$left"
         ui_kv "Names" "$(openssl x509 -noout -ext subjectAltName -in "$c" 2>/dev/null | tail -1 | sed 's/DNS://g; s/^ *//')"
@@ -3505,7 +3489,7 @@ backup_download() {
 
 backup_schedule() {
     local c k
-    ui_page "BACKUP › SCHEDULE"
+    ui_menu_page "BACKUP › SCHEDULE"
     ui_title "SCHEDULE"
     ui_kv "Cron" "$(awk '!/^#/ && NF{print $1,$2,$3,$4,$5}' /etc/cron.d/eyadtech-backup 2>/dev/null | grep . || echo off)"
     ui_kv "Keep" "$(backup_keep)"
@@ -3645,7 +3629,7 @@ logs_search() {
 
 logs_live() {
     local src l
-    ui_page "LOGS › LIVE (Ctrl+C to stop)"
+    ui_menu_page "LOGS › LIVE (Ctrl+C to stop)"
     ui_opts "1:System" "2:SSH" "3:Xray" "4:Nginx"
     ui_select src
     [[ "$src" == menu ]] && return
@@ -3671,7 +3655,7 @@ SVC_LIST="xray nginx haproxy ssh eyad-ws-ssh eyadtech-limiter fail2ban"
 
 tools_restart() {
     local c s
-    ui_page "Restart services"
+    ui_menu_page "Restart services"
     ui_opts "1:Xray" "2:Nginx" "3:SSH" "4:SSH-WS bridge" "5:All EYAD services"
     ui_select c
     case "$c" in
@@ -3905,7 +3889,7 @@ msg_test() {
 
 msg_proto_note() {
     local p c
-    ui_page "SERVER MESSAGE › PROTOCOL NOTES"
+    ui_menu_page "SERVER MESSAGE › PROTOCOL NOTES"
     ui_opts "1:VMess" "2:VLESS" "3:Trojan" "4:Shadowsocks"
     ui_select p
     case "$p" in 1) p=vmess ;; 2) p=vless ;; 3) p=trojan ;; 4) p=ss ;; menu) return ;; *) warn "Invalid option"; pause; return ;; esac
@@ -3949,17 +3933,17 @@ setup_v2_components() {
 _ui_size() { UI_W=""; UI_W="$(ui_cols)"; }
 _ui_emit() {   # box row; the right border is placed by column, so wide characters never break it
     if (( UI_OPEN )); then
-        printf ' %b│%b %s\033[0m\033[%dG%b│%b\n' "$BD" "$N" "$1" $(( ${UI_W:-$(ui_cols)} - 1 )) "$BD" "$N"
+        printf '%b│%b  %s\033[0m\033[%dG%b│%b\n' "$BD" "$N" "$1" "${UI_W:-$(ui_cols)}" "$BD" "$N"
     else printf '   %s\033[0m\n' "$1"; fi
 }
 _ui_line_h() {   # <left> <right>
-    printf ' %b%s%s%s%b\n' "$BD" "$1" "$(_ui_dash $(( ${UI_W:-$(ui_cols)} - 4 )))" "$2" "$N"
+    printf '%b%s%s%s%b\n' "$BD" "$1" "$(_ui_dash $(( ${UI_W:-$(ui_cols)} - 2 )))" "$2" "$N"
 }
-_ui_box() {   # <label> [tag colour] : top border with a coloured tab
-    ui_bot
-    local w=${UI_W:-$(ui_cols)} t="$1" col="${2:-$BGC}"
-    t="${t:0:w-10}"
-    printf ' %b╭─%b%b %s %b%b%s╮%b\n' "$BD" "$N" "$col" "$t" "$N" "$BD" "$(_ui_dash $(( w - 7 - ${#t} )))" "$N"
+_ui_box() {   # <title> : new frame, or a divider while a menu page holds the frame open
+    local w=${UI_W:-$(ui_cols)} t="$1" l="╭" r="╮"
+    t="${t:0:w-6}"
+    if (( UI_OPEN && UI_HOLD )); then _ui_emit ""; l="├"; r="┤"; else ui_bot; fi
+    printf '%b%s─ %b%s%b%b %s%s%b\n' "$BD" "$l" "$ACCENT" "$t" "$N" "$BD" "$(_ui_dash $(( w - 5 - ${#t} )))" "$r" "$N"
     UI_OPEN=1
 }
 ui_blank() { _ui_emit ""; }
@@ -3980,7 +3964,7 @@ ui_block() {   # <command> | ui_block "TITLE"
     ui_bot
 }
 COPY_L=(); COPY_V=()   # lines of the current card, for copy_menu
-ui_copyline() { echo; ui_head "$1"; ui_val "${3:-$G}" "$2"; [[ -n "$2" ]] && { COPY_L+=("$1"); COPY_V+=("$2"); }; }   # unbordered, copy-ready
+ui_copyline() { echo; ui_head "$1"; ui_val "${3:-$W}" "$2"; [[ -n "$2" ]] && { COPY_L+=("$1"); COPY_V+=("$2"); }; }   # unbordered, copy-ready
 copy_clip() { printf '\033]52;c;%s\a' "$(printf '%s' "$1" | base64 | tr -d '\n')"; }   # OSC 52: the terminal app sets the clipboard
 copy_menu() {   # type a number to copy that line; Enter leaves
     ui_bot >&2
@@ -4017,22 +4001,22 @@ ui_domain() {   # DOMAIN row with its TLS badge, never wrapped mid-badge
     local dom="$1" badge blen room=$(( ${UI_W:-$(ui_cols)} - 6 ))
     printf -v badge '%b' "$(tls_badge)"; _ui_strip "$badge"; blen=${#_UI_PLAIN}
     if (( 14 + ${#dom} + blen <= room )); then
-        _ui_line "${D}$(_ui_pad "◈ DOMAIN" "${UI_KV_W:-10}")${N} ${BD}›${N} ${W}${dom}${N} ${badge}"
+        _ui_line "${D}$(_ui_pad "DOMAIN" "${UI_KV_W:-10}")${N} ${BD}›${N} ${W}${dom}${N} ${badge}"
     else
-        ui_kv "◈ DOMAIN" "$dom"; _ui_emit "             ${badge}"
+        ui_kv "DOMAIN" "$dom"; _ui_emit "             ${badge}"
     fi
 }
 ui_check() {   # ui_check ok|fail|warn|skip "text"
     case "$1" in
         ok)   ui_row "${G}●${N} $2" ;;
         fail) ui_row "${R}✖ $2${N}" ;;
-        warn) ui_row "${R}▲${N} $2" ;;
+        warn) ui_row "${C}▲${N} $2" ;;
         *)    ui_row "${D}○ $2${N}" ;;
     esac
 }
 ui_secret() {  # ui_secret "Label" VAR
     ui_bot >&2
-    read -rsp "$(printf '%b' "  ${C}›${N} $1 ${BD}❯${N} ")" "$2"; echo
+    read -rsp "$(printf '%b' "  ${C}›${N} $1 ${ACCENT}❯${N} ")" "$2"; echo
 }
 account_summary() {   # <user> <Password|Secret> <value> <expires> <devices> <data cap>
     ui_title "ACCOUNT SUMMARY"
@@ -4059,9 +4043,9 @@ log_box() {   # log_box "TITLE" <command...>
     log_lines || return 0
     "$@" 2>/dev/null | tail -n "$LINES_N" | cut -c1-150 | ui_block "$title"
 }
-ok()   { (( UI_OPEN )) && { ui_row "${G}✔ SUCCESS${N} $*"; return; }; _ui_wrap "  ${G}✔${N} " "    " $(( $(ui_cols) - 4 )) "${G}SUCCESS${N} $*"; }
+ok()   { (( UI_OPEN )) && { ui_row "${C}✔ SUCCESS${N} $*"; return; }; _ui_wrap "  ${C}✔${N} " "    " $(( $(ui_cols) - 4 )) "${C}SUCCESS${N} $*"; }
 err()  { (( UI_OPEN )) && { ui_row "${R}✖ ERROR${N} $*"; return; }; _ui_wrap "  ${R}✖${N} " "    " $(( $(ui_cols) - 4 )) "${R}ERROR${N} $*"; }
-warn() { (( UI_OPEN )) && { ui_row "${Y}▲ WARNING${N} $*"; return; }; _ui_wrap "  ${R}▲${N} " "    " $(( $(ui_cols) - 4 )) "${R}WARNING${N} $*"; }
+warn() { (( UI_OPEN )) && { ui_row "${Y}▲ WARNING${N} $*"; return; }; _ui_wrap "  ${C}▲${N} " "    " $(( $(ui_cols) - 4 )) "${R}WARNING${N} $*"; }
 info() { (( UI_OPEN )) && { ui_row "${B}●${N} ${D}$*${N}"; return; }; _ui_wrap "  ${C}●${N} " "    " $(( $(ui_cols) - 4 )) "${D}$*${N}"; }
 
 _ui_strip() {   # -> _UI_PLAIN  (text without colour sequences)
@@ -4093,7 +4077,7 @@ _ui_wrap() {   # <first prefix> <next prefix> <width> <text>   word wrap; words 
     printf '%b%s%s\033[0m\n' "$first" "$start" "$line"
 }
 ui_note()  { (( UI_OPEN )) && { ui_row "${D}$*${N}"; return; }; _ui_wrap "  " "  " $(( $(ui_cols) - 2 )) "${D}$*${N}"; }
-ui_title() { echo; _ui_box "$*" "$BG_BLUE"; }
+ui_title() { (( UI_HOLD )) || echo; _ui_box "$*"; }
 ui_sec()   { ui_sep; ui_row "${C}$*${N}"; }
 ui_head()  { ui_bot; printf ' %b▌%b %b%s%b\n' "$C" "$N" "$Y" "$1" "$N"; }
 ui_pill() {   # ui_pill <state>
@@ -4103,7 +4087,8 @@ ui_pill() {   # ui_pill <state>
         expired|stopped)         col="$BG_BAD" ;;
         locked|suspended|over-limit|limit|quota) col="$BG_WARN" ;;
     esac
-    printf '%b %s %b' "$col" "${s^^}" "$N"
+    if [[ "$col" == "$BG_OK" ]]; then printf '%b●%b %s' "$G" "$N" "${s^^}"
+    else printf '%b %s %b' "$col" "${s^^}" "$N"; fi
 }
 ui_thead() {   # <#> <name heading> <right heading>   close with ui_tend
     UI_PICK=()   # list number -> username
@@ -4189,7 +4174,7 @@ ui_cols() {
     [[ "$c" =~ ^[0-9]+$ ]] && (( c > 0 )) || c="${COLUMNS:-}"
     [[ "$c" =~ ^[0-9]+$ ]] && (( c > 0 )) || c="$(tput cols 2>/dev/null)"
     [[ "$c" =~ ^[0-9]+$ ]] || c=60
-    (( c > 84 )) && c=84
+    (( c > 64 )) && c=64
     (( c < 36 )) && c=36
     echo "$c"
 }
@@ -4198,7 +4183,7 @@ ui_hr()   { _ui_dash $(( $(ui_cols) - 4 )); }
 ui_rule() { printf " %b%s%b\n" "$BD" " $(ui_hr)" "$N"; }
 ui_top()  { ui_bot; echo; _ui_line_h "╭" "╮"; UI_OPEN=1; }
 ui_sep()  { if (( UI_OPEN )); then _ui_line_h "├" "┤"; fi; }
-ui_bot()  { if (( UI_OPEN )); then _ui_line_h "╰" "╯"; UI_OPEN=0; fi; }
+ui_bot()  { if (( UI_OPEN && ! UI_HOLD )); then _ui_line_h "╰" "╯"; UI_OPEN=0; fi; }
 visible_len() {   # visible_len <text with colour codes>  -> printed width with ANSI sequences removed
     _ui_strip "$1"; echo "${#_UI_PLAIN}"
 }
@@ -4255,74 +4240,29 @@ _ui_boxline() {   # _ui_boxline "<plain text>" "<coloured text>"   centred line 
     printf " %b│%b%*s%b%*s%b│%b\n" "$BD" "$N" "$lp" "" "$colored" "$rp" "" "$BD" "$N"
 }
 
-_ui_logo() {   # 5-row block logo, every row is exactly 49 characters (E Y A D · T E C H)
-    local -a le=("█████" "█    " "████ " "█    " "█████") \
-             ly=("█   █" " █ █ " "  █  " "  █  " "  █  ") \
-             la=(" ███ " "█   █" "█████" "█   █" "█   █") \
-             ld=("████ " "█   █" "█   █" "█   █" "████ ") \
-             lt=("█████" "  █  " "  █  " "  █  " "  █  ") \
-             lc=(" ████" "█    " "█    " "█    " " ████") \
-             lh=("█   █" "█   █" "█████" "█   █" "█   █")
-    local r
-    for r in 0 1 2 3 4; do
-        printf '%s %s %s %s   %s %s %s %s\n' "${le[r]}" "${ly[r]}" "${la[r]}" "${ld[r]}" "${lt[r]}" "${le[r]}" "${lc[r]}" "${lh[r]}"
-    done
-}
-
-_ui_hero() {   # framed two-colour logo; degrades to a compact tag on narrow terminals
-    local w=${UI_W:-$(ui_cols)} i r a b row out pad
-    local -a rows=(); local cr bl; printf -v cr '%b' "$C"; printf -v bl '%b' "$B"
-    _ui_line_h "╭" "╮"; UI_OPEN=1
-    if (( w >= 56 )); then
-        mapfile -t rows < <(_ui_logo)
-        rows+=("$(printf '%49s' '')")
-        pad=$(( (w - 6 - 49) / 2 ))
-        for r in 0 2 4; do
-            out="$(printf '%*s' "$pad" '')"
-            for (( i = 0; i < 49; i++ )); do
-                a="${rows[r]:i:1}"; b="${rows[r+1]:i:1}"
-                if (( i == 0 )); then out+="$cr"           # EYAD: crimson
-                elif (( i == 25 )); then out+="$bl"; fi    # TECH: blue
-                if [[ "$a" != " " && "$b" != " " ]]; then out+="█"
-                elif [[ "$a" != " " ]]; then out+="▀"
-                elif [[ "$b" != " " ]]; then out+="▄"
-                else out+=" "; fi
-            done
-            _ui_emit "$out"
-        done
-        row="$(printf '%*s' $(( (w - 6) / 8 * 8 )) '')"; out="$bl${row// /▀}"   # blue line
-        _ui_emit "$out"
-    else
-        ui_row "${B}EYAD ${C}TECH${N}"
-    fi
-}
-
 ui_banner() {
-    local iw item line=""
-    _ui_size; iw=$(( UI_W - 6 ))
-    ui_bot; echo
-    _ui_hero
-    for item in "SSH" "VLESS REALITY" "XHTTP" "HYSTERIA" "OPENVPN XOR" "SLOWDNS" "UDP"; do
-        if [[ -n "$line" ]] && (( ${#line} + 3 + ${#item} > iw )); then ui_row "${D}${line}${N}"; line=""; fi
-        line+="${line:+ · }$item"
-    done
-    ui_row "${D}${line}${N}"
-    ui_bot
+    local DW
+    _ui_size; DW="$UI_W"
+    UI_HOLD=0; ui_bot; echo
+    dash_header
 }
 
-ui_page() {   # ui_page "SECTION › PAGE"
+ui_page() {   # ui_page "SECTION › PAGE" : breadcrumb header inside the frame
     local dom title="$1" crumb
-    UI_OPEN=0; _ui_size; clear
+    UI_OPEN=0; UI_HOLD=0; _ui_size; clear
     dom="$(get_domain)"; [[ -z "$dom" ]] && dom="not set"
     echo
     crumb="EYAD TECH"
     title="${title//  ›  / › }"
     [[ "$title" != "EYAD TECH" ]] && crumb+=" › ${title^^}"
+    _ui_line_h "╭" "╮"; UI_OPEN=1; UI_HOLD=1
     _ui_box "$crumb"
     ui_kv "IP" "$(get_ip)"
     ui_domain "$dom"
-    ui_bot
+    if (( ! UI_MENU )); then UI_HOLD=0; ui_bot; fi
+    UI_MENU=0
 }
+ui_menu_page() { UI_MENU=1; ui_page "$1"; }   # leaves the frame open for status + options
 
 _ui_band() { _ui_box "$1" "${2:-$BGC}"; }
 _ui_edge() {   # <left> <joint> <right> <columns> <cell width>
@@ -4339,51 +4279,56 @@ _ui_cells() {   # <cell width> <text colour> <text>... : one bordered row, centr
     done
     echo
 }
-_ui_menu() {   # "key:Label"... : two columns when every label fits
+_ui_menu() {   # "key:Label"... : two columns; a label too long for half takes its own row
     (( $# )) || return 0
-    local room=$(( ${UI_W:-$(ui_cols)} - 6 )) n=2 cw it k l i=0 line="" cell
+    local room=$(( ${UI_W:-$(ui_cols)} - 6 )) cw it k l cell line="" half=0
     cw=$(( room / 2 ))
-    for it in "$@"; do l="${it#*:}"; (( ${#l} + 7 > cw )) && n=1; done
-    (( n == 1 )) && cw=$room
     for it in "$@"; do
-        k="${it%%:*}"; l="${it#*:}"; l="${l:0:cw-6}"
-        printf -v cell '%b%3s%b %b▸%b %b%s%b%*s' "$Y" "$k" "$N" "$C" "$N" "$W" "$l" "$N" $(( cw - 6 - ${#l} )) ''
-        line+="$cell"; i=$(( i + 1 ))
-        if (( i % n == 0 )); then _ui_emit "$line"; line=""; fi
+        k="${it%%:*}"; l="${it#*:}"
+        [[ "$k" =~ ^[0-9]+$ ]] && printf -v k '%02d' "$k"
+        printf -v cell '%b[%s]%b %b%s%b' "$ACCENT" "$k" "$N" "$W" "${l:0:room-5}" "$N"
+        if (( ${#l} + 5 < cw )); then
+            if (( half )); then _ui_emit "${line}${cell}"; line=""; half=0
+            else line="$cell$(printf '%*s' $(( cw - 5 - ${#l} )) '')"; half=1; fi
+        else
+            (( half )) && { _ui_emit "$line"; line=""; half=0; }
+            _ui_emit "$cell"
+        fi
     done
-    [[ -n "$line" ]] && _ui_emit "$line"
+    (( half )) && _ui_emit "$line"
     return 0
 }
 ui_opts() {   # ui_opts "@SECTION" "1:Label" ...
-    local item foot="${UI_FOOT:-0:Back}" t=0
-    local -a group=() tags=("$BG_BLUE" "$BGC" "$BG_GOLD")
-    ui_bot
+    local item foot="${UI_FOOT:-0:Back}" k
+    local -a group=()
+    [[ "$1" == @* ]] || { _ui_box "OPTIONS"; UI_HOLD=1; }
     for item in "$@"; do
         if [[ "$item" == @* ]]; then
             _ui_menu "${group[@]}"; group=()
-            ui_bot; echo; _ui_box "${item#@}" "${tags[t % 3]}"; t=$(( t + 1 ))
+            _ui_box "${item#@}"; UI_HOLD=1
         else
-            (( UI_OPEN )) || _ui_box "MENU" "$BG_BLUE"
             group+=("$item")
         fi
     done
     _ui_menu "${group[@]}"
-    ui_sep
-    ui_row "${C}  ${foot%%:*} ▸${N} ${D}${foot#*:}${N}"
-    ui_bot
+    _ui_emit ""
+    k="${foot%%:*}"; [[ "$k" == 0 ]] && k="00"
+    ui_row "${ACCENT}[${k}]${N} ${W}${foot#*:}${N}"
+    UI_HOLD=0; ui_bot
 }
 
 ui_select() {   # "menu"/"0" = back, "exit"/"x" = shell (main menu only)
-    ui_bot >&2
-    read -rp "$(printf '%b' "\n  ${C}❯❯${N} ")" "$1" || { echo; exit 0; }   # input closed
+    UI_HOLD=0; ui_bot >&2
+    read -rp "$(printf '%b' "\n  ${ACCENT}❯${N} ")" "$1" || { echo; exit 0; }   # input closed
     local _v="${!1}"
     _v="${_v//[[:space:]]/}"
+    [[ "$_v" =~ ^0[0-9]$ ]] && _v="${_v#0}"
     case "${_v,,}" in 0) [[ "${UI_KEEP_ZERO:-0}" == 1 ]] || _v="menu" ;; menu|exit|x) _v="${_v,,}" ;; esac
     printf -v "$1" '%s' "$_v"
 }
 ui_in() {     # ui_in "Label" VAR     (locals are prefixed so they never shadow VAR)
     ui_bot >&2
-    local __ui_p="  ${C}›${N} $1 ${BD}❯${N} "
+    local __ui_p="  ${C}›${N} $1 ${ACCENT}❯${N} "
     _ui_strip "$(printf '%b' "$__ui_p")"
     if (( ${#_UI_PLAIN} + 12 > $(ui_cols) )); then
         _ui_wrap "  ${C}›${N} " "    " $(( $(ui_cols) - 4 )) "$1" >&2
@@ -4396,7 +4341,7 @@ confirm() {
     ui_bot >&2
     local a
     _ui_wrap "  ${Y}?${N} " "    " $(( $(ui_cols) - 4 )) "$1" >&2
-    read -rp "$(printf '%b' "    ${D}[y/N]${N} ${BD}❯${N} ")" a
+    read -rp "$(printf '%b' "    ${D}[y/N]${N} ${ACCENT}❯${N} ")" a
     [[ "${a,,}" == "y" || "${a,,}" == "yes" ]]
 }
 pause() { ui_bot; echo; read -rp "$(printf '%b' "  ${D}↵ Press ENTER to continue${N} ")" _; }
@@ -4961,7 +4906,7 @@ ssh_conn_info() {
 udp_menu() {
     local c
     while true; do
-        ui_page "SSH › UDP"
+        ui_menu_page "SSH › UDP"
         ui_title "STATUS"
         if udp_available; then ui_check ok "UDP Custom · ${UDP_SVC}"; else ui_check skip "UDP Custom · not installed"; fi
         if systemctl is-active --quiet eyad-udpgw 2>/dev/null; then ui_check ok "UDPGW · 7300 / 7200 / 7100"; else ui_check skip "UDPGW · stopped"; fi
@@ -5113,7 +5058,7 @@ msg_review() {   # SAVE / CHANGE COLORS / EDIT / CANCEL
 
 msg_edit_entry() {
     local c
-    ui_page "SERVER MESSAGE  ›  EDIT MESSAGE"
+    ui_menu_page "SERVER MESSAGE  ›  EDIT MESSAGE"
     ui_opts "1:Global message (all SSH accounts)" "2:A single account" "3:Notes for VMess / VLESS / Trojan / SS"
     ui_select c
     case "$c" in
@@ -5161,7 +5106,7 @@ msg_menu() {
     local c
     mkdir -p "$MSG_DIR"
     while true; do
-        ui_page "SERVER MESSAGE"
+        ui_menu_page "SERVER MESSAGE"
         ui_title "STATUS"
         ui_kv "Saved" "$([[ -s "$MSG_DIR/ssh_raw.txt" ]] && echo "yes ($(msg_saved_color))" || echo no)"
         ui_kv "State" "$([[ -f "$MSG_DIR/global_on" && -s "$MSG_DIR/ssh_raw.txt" ]] && echo enabled || echo disabled)"
@@ -5190,7 +5135,7 @@ msg_menu() {
 ssh_menu() {
     local c
     while true; do
-        ui_page "SSH"
+        ui_menu_page "SSH"
         ui_opts "1:Create user" "2:Bulk create" "3:Delete user" "4:Edit user" "5:Renew user" "6:List all" "7:Active" "8:Expired" "9:Online now" "10:Search" "11:Connection info" "12:Account details" "13:UDP / UDPGW"
         ui_select c
         case "$c" in
@@ -5217,7 +5162,7 @@ xray_menu() {   # proto label
     local proto="$1" label="$2" c T
     T="${label^^}"
     while true; do
-        ui_page "$T MANAGER"
+        ui_menu_page "$T MANAGER"
         local -a extra=()
         [[ "$proto" == vless ]] && extra=("12:Reality SNI / keys")
         ui_opts "1:Create user" "2:Delete user" "3:List users" "4:Active / Expired" "5:Edit (renew / secret)" "6:Suspend / Resume" "7:Show link" "8:Export account" "9:Export all" "10:Connection settings" "11:Traffic usage" "${extra[@]}"
@@ -5245,7 +5190,7 @@ xray_menu() {   # proto label
 domain_menu() {
     local c
     while true; do
-        ui_page "DOMAIN & SSL"
+        ui_menu_page "DOMAIN & SSL"
         ui_opts "1:Set main domain + SSL" "2:Add extra domain" "3:Remove extra domain" "4:List domains" "5:Check DNS records" "6:Verify domain → server" "7:Install / re-issue SSL" "8:Renew SSL now" "9:Auto-renew" "10:Certificate expiry" "11:Check HTTPS"
         ui_select c
         case "$c" in
@@ -5261,7 +5206,7 @@ domain_menu() {
 monitor_menu() {
     local c
     while true; do
-        ui_page "SYSTEM MONITOR"
+        ui_menu_page "SYSTEM MONITOR"
         ui_opts "1:Overview" "2:Network traffic" "3:Running services" "4:Active connections" "5:Speed test" "6:Live monitor"
         ui_select c
         case "$c" in
@@ -5276,7 +5221,7 @@ monitor_menu() {
 security_menu() {
     local c
     while true; do
-        ui_page "SECURITY & FAIL2BAN"
+        ui_menu_page "SECURITY & FAIL2BAN"
         ui_opts "1:Protection status" "2:Failed login attempts" "3:SSH login history" "4:Suspicious attempts" "5:Fail2Ban" "6:Security updates" "7:Open ports" "8:Users & permissions" "9:Update Ubuntu packages"
         ui_select c
         case "$c" in
@@ -5291,7 +5236,7 @@ security_menu() {
 sec_f2b() {
     local c ip mr bt
     while true; do
-        ui_page "SECURITY › FAIL2BAN"
+        ui_menu_page "SECURITY › FAIL2BAN"
         ui_title "STATUS"; ui_kv "Fail2Ban" "$(systemctl is-active fail2ban 2>/dev/null || echo 'not installed')"; ui_bot
         ui_opts "1:Install / enable" "2:Status + banned IPs" "3:Unban IP" "4:Ban IP" "5:Retry limit / ban time" "6:Disable"
         ui_select c
@@ -5315,7 +5260,7 @@ sec_f2b() {
 backup_menu() {
     local c
     while true; do
-        ui_page "BACKUP & RESTORE"
+        ui_menu_page "BACKUP & RESTORE"
         ui_opts "1:Backup everything" "2:Backup database only" "3:Restore" "4:List backups" "5:Download" "6:Schedule / retention" "7:Manage old backups"
         ui_select c
         case "$c" in
@@ -5331,7 +5276,7 @@ backup_menu() {
 firewall_menu() {
     local c
     while true; do
-        ui_page "FIREWALL"
+        ui_menu_page "FIREWALL"
         ui_opts "1:Status" "2:Rules (numbered)" "3:Open port" "4:Close port" "5:Allow IP" "6:Block IP" "7:Delete rule" "8:Enable / Disable" "9:Listening ports"
         ui_select c
         case "$c" in
@@ -5348,7 +5293,7 @@ firewall_menu() {
 logs_menu() {
     local c
     while true; do
-        ui_page "LOGS"
+        ui_menu_page "LOGS"
         ui_opts "1:System logs" "2:SSH logs" "3:Authentication logs" "4:Service errors" "5:Search in logs" "6:Recent events" "7:Live logs" "8:Xray logs" "9:Nginx error log" "10:Installer log"
         ui_select c
         case "$c" in
@@ -5460,7 +5405,7 @@ live_online_menu() {
 
 server_restart_menu() {
     local c
-    ui_page "SERVER & SECURITY  ›  RESTART SERVICES"
+    ui_menu_page "SERVER & SECURITY  ›  RESTART SERVICES"
     ui_opts "1:Restart panel services" "2:Manage system services"
     ui_select c
     case "$c" in 1) tools_restart ;; 2) tools_services ;; esac
@@ -5469,7 +5414,7 @@ server_restart_menu() {
 server_health_menu() {
     local c
     while true; do
-        ui_page "SERVER & SECURITY  ›  HEALTH & SELF-TEST"
+        ui_menu_page "SERVER & SECURITY  ›  HEALTH & SELF-TEST"
         ui_opts "1:Server health" "2:End-to-end self-test" "3:Check ports" "4:Check DNS" "5:Check SSL"
         ui_select c
         case "$c" in
@@ -5482,7 +5427,7 @@ server_health_menu() {
 
 server_report_menu() {
     local c
-    ui_page "SERVER & SECURITY  ›  REPORT & CLEAN"
+    ui_menu_page "SERVER & SECURITY  ›  REPORT & CLEAN"
     ui_opts "1:Generate server report" "2:Clean temp files"
     ui_select c
     case "$c" in 1) tools_report ;; 2) tools_clean ;; esac
@@ -5491,7 +5436,7 @@ server_report_menu() {
 server_menu() {
     local c
     while true; do
-        ui_page "SERVER & SECURITY"
+        ui_menu_page "SERVER & SECURITY"
         ui_opts "1:System Monitor" "2:Security & Fail2Ban" "3:Firewall (UFW)" "4:Logs" "5:Server Message" "6:Powered-By Banner" \
             "7:Live Online & Kick" "8:Restart Services" "9:Health & Self-Test" "10:Server Report & Clean" "11:Auto-Open on Login" "12:Update Script"
         ui_select c
@@ -5516,7 +5461,7 @@ server_menu() {
 
 brand_menu() {
     local c cur txt
-    ui_page "SERVER › POWERED-BY BANNER"
+    ui_menu_page "SERVER › POWERED-BY BANNER"
     cur="$(get_brand)"
     ui_title "BANNER"
     ui_kv "Source" "$([[ -n "$cur" ]] && echo custom || echo default)"
@@ -5899,7 +5844,7 @@ udpc_do_url() {
 udpc_menu() {
     local c
     while true; do
-        ui_page "UDP CUSTOM"
+        ui_menu_page "UDP CUSTOM"
         ui_title "STATUS"
         if udpc_installed; then
             if udpc_running; then ui_check ok "running · $(udpc_port)/udp"; else ui_check fail "stopped"; fi
@@ -6193,7 +6138,7 @@ sdns_do_uninstall() {
 sdns_menu() {
     local c u
     while true; do
-        ui_page "SLOWDNS"
+        ui_menu_page "SLOWDNS"
         ui_title "STATUS"
         if sdns_installed; then
             if sdns_running; then ui_check ok "running → SSH :$(ssh_port_now)"; else ui_check fail "stopped"; fi
@@ -6851,7 +6796,7 @@ ovpn_do_download() {
 ovpn_menu() {
     local c p
     while true; do
-        ui_page "OPENVPN"
+        ui_menu_page "OPENVPN"
         ui_title "STATUS"
         if ovpn_installed; then
             for p in udp tcp; do
@@ -7106,7 +7051,7 @@ pro_schedule_write() {  # the 48-hour cron job: written when the bot settings ar
 pro_backup_menu() {
     local c st
     while true; do
-        ui_page "PRO TOOLS › ENCRYPTED BACKUP"
+        ui_menu_page "PRO TOOLS › ENCRYPTED BACKUP"
         st="off"; [[ -f "$AB_CRON" ]] && st="every 48h · only when something changed"
         ui_title "SCHEDULE"; ui_kv "Auto-backup" "$st"; ui_bot
         ui_opts "1:Backup + send now" "2:Enable 48-hour schedule" "3:Turn schedule off"
@@ -7344,7 +7289,7 @@ pro_selfsigned() {
 pro_ssl_menu() {
     local c
     while true; do
-        ui_page "PRO TOOLS › LONG-TERM SSL"
+        ui_menu_page "PRO TOOLS › LONG-TERM SSL"
         ui_title "STATUS"
         ui_kv "Auto-renew" "$([[ -f "$SSL_CRON" ]] && echo "on (03:00)" || echo off)"
         ui_kv "Stunnel" "$([[ -f "$STUNNEL_PEM" ]] && openssl x509 -enddate -noout -in "$STUNNEL_PEM" 2>/dev/null | cut -d= -f2 || echo none)"
@@ -8076,7 +8021,7 @@ tg_migrate_menu() {
 # -------------------------------- PRO MENU ----------------------------------
 pro_migrate_menu() {
     local c
-    ui_page "PRO TOOLS  ›  BACKUP & RESTORE"
+    ui_menu_page "PRO TOOLS  ›  BACKUP & RESTORE"
     ui_opts "1:Local .enc file" "2:Migrate directly from Telegram" "3:Restore via eyad-migrate:// token"
     ui_select c
     case "$c" in
@@ -8091,7 +8036,7 @@ pro_migrate_menu() {
 pro_menu() {
     local c
     while true; do
-        ui_page "PRO TOOLS"
+        ui_menu_page "PRO TOOLS"
         ui_opts "1:Telegram Bot & Encryption" "2:Send test message" "3:Encrypted backup / schedule" "4:Backup & Restore (.enc / token)" "5:Long-term SSL" "6:24/7 Port Watchdog" "7:Device limits" "8:Local Backup & Restore"
         ui_select c
         case "$c" in
@@ -10072,7 +10017,7 @@ hy_show() {
 hy_menu() {
     local c p o
     while true; do
-        ui_page "HYSTERIA v1.3.5"
+        ui_menu_page "HYSTERIA v1.3.5"
         ui_title "STATUS"
         if systemctl is-active --quiet eyad-hysteria 2>/dev/null; then ui_check ok "running · UDP $(hy_port)"
         elif hy_installed; then ui_check fail "installed, not running"
