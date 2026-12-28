@@ -18,12 +18,18 @@ OWNER_NAME="EYAD TECH"      # يظهر فـ خانة OWNER (بدّلو بـ t.me
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"   # cron has a short PATH
 
 # ---------------------------- Colors ----------------------------------------
-# One palette for every screen. To re-theme, change ACCENT only.
-ACCENT="\e[1;36m"                          # bright cyan
-W='\e[1;97m'; N='\e[0m'; D='\e[0;90m'; BD='\e[0;37m'; G='\e[1;32m'
-R='\e[0;31m'                               # real errors only, never decoration
-C="$ACCENT"; B="$ACCENT"; Y="$ACCENT"; M="$D"; ACC="$ACCENT"; MUTED_R="$ACCENT"; HC=0
-BGC="$ACCENT"; BG_BLUE="$ACCENT"; BG_GOLD="$ACCENT"; BG_WARN="$ACCENT"; BG_AMBER="$ACCENT"
+# One palette for every screen. To re-theme, change the C_* values only.
+C_FRAME='\e[38;5;39m'                       # frames and header lines
+C_BRAND='\e[1;97m'                          # brand name and menu numbers
+C_LABEL='\e[38;5;203m'                      # header dots, labels, warnings
+C_VAL='\e[38;5;86m'                         # values and counters
+C_ITEM='\e[38;5;117m'                       # menu item names
+C_OK='\e[1;32m'                             # active / OK status
+N='\e[0m'; D='\e[0;90m'
+R='\e[0;31m'                                # real errors only
+W="$C_BRAND"; BD="$C_FRAME"; G="$C_OK"; ACCENT="$C_FRAME"
+C="$C_VAL"; B="$C_FRAME"; Y="$C_LABEL"; M="$D"; ACC="$ACCENT"; MUTED_R="$ACCENT"; HC=0
+BGC="$C_FRAME"; BG_BLUE="$C_FRAME"; BG_GOLD="$C_LABEL"; BG_WARN="$C_LABEL"; BG_AMBER="$C_LABEL"
 BG_OK="$G"; BG_BAD="$R"; BG_OFF="$D"       # plain text, no background pills
 UI_OPEN=0; UI_HOLD=0; UI_MENU=0
 UI_W=""; UI_TN=0; UI_FOOT=""; CARD_HOST=""
@@ -1461,29 +1467,6 @@ count_xray() {
 }
 
 
-mem_bar() {   # mem_bar <used> <total> <width>
-    local used="${1:-0}" total="${2:-1}" w="${3:-14}" pct f i on="" off="" col="$C"
-    [[ "$used" =~ ^[0-9]+$ ]] || used=0
-    [[ "$total" =~ ^[0-9]+$ ]] && (( total > 0 )) || total=1
-    pct=$(( used * 100 / total )); (( pct > 100 )) && pct=100
-    f=$(( pct * w / 100 ))
-    for (( i = 0; i < w; i++ )); do if (( i < f )); then on+="▰"; else off+="▱"; fi; done
-    (( pct >= 70 )) && col="$W"
-    (( pct >= 90 )) && col="$R"
-    printf '%b%s%b%s%b %s%%' "$col" "$on" "$BD" "$off" "$N" "$pct"
-}
-
-DASH_UNITS=(ssh sshd eyad-ws-ssh nginx xray haproxy udp-custom udp_custom udpcustom eyad-slowdns
-            eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp eyad-udpgw eyad-hysteria)
-
-svc_chip() {   # svc_chip <label> <optional 0|1> <unit> [unit...]   reads SVC_STATE (filled by one batch call)
-    local label="$1" u; shift 2
-    for u in "$@"; do
-        if [[ "${SVC_STATE[$u]}" == active ]]; then printf '%b●%b %s' "$G" "$N" "$label"; return; fi
-    done
-    printf '%b○%b %s' "$R" "$N" "$label"
-}
-
 sys_metrics() {   # -> CPU_PCT RAM_USED RAM_TOTAL LA1 LA2 LA3 UP_TEXT   (one awk pass over /proc)
     local a b c d e f g h secs w
     if [[ -z "$CPU_PREV_T" ]]; then
@@ -1506,95 +1489,43 @@ sys_metrics() {   # -> CPU_PCT RAM_USED RAM_TOTAL LA1 LA2 LA3 UP_TEXT   (one awk
 }
 
 # ---------------------------- Main dashboard --------------------------------
-# Accent, white, gray, green. Frame is 64 wide; it shrinks on narrower (phone) screens.
-_D_R="$ACCENT"; _D_W='\e[1;97m'; _D_B='\e[0;37m'; _D_M='\e[0;90m'; _D_G='\e[1;32m'; _D_N='\e[0m'
-
-dash_row() {   # <text with colour codes> : 2-space padding, right border stays aligned
-    local s pad
-    printf -v s '%b' "$1"; _ui_strip "$s"
-    pad=$(( DW - 6 - ${#_UI_PLAIN} )); (( pad < 0 )) && pad=0
-    printf '%b│%b  %s%b%*s  %b│%b\n' "$_D_B" "$_D_N" "$s" "$_D_N" "$pad" '' "$_D_B" "$_D_N"
-}
-dash_edge() {   # <left> <right> [section title]
-    local t="${3:-}" used=2
-    printf '%b%s' "$_D_B" "$1"
-    if [[ -n "$t" ]]; then printf '─ %b%s%b%b ' "$_D_R" "$t" "$_D_N" "$_D_B"; used=$(( ${#t} + 5 )); fi
-    printf '%s%s%b\n' "$(_ui_dash $(( DW - used )))" "$2" "$_D_N"
-}
-dash_section() { dash_row ""; dash_edge "├" "┤" "$1"; }
+# 48 columns, open-right frames. Shrinks on narrower screens.
 dash_center() {   # <plain length> <text with colour codes>
-    local pad=$(( (DW - $1) / 2 )); (( pad < 0 )) && pad=0
-    printf '%*s%b%b\n' "$pad" '' "$2" "$_D_N"
+    local pad=$(( (${UI_W:-48} - $1) / 2 )); (( pad < 0 )) && pad=0
+    printf '%*s%b%b\n' "$pad" '' "$2" "$N"
 }
-dash_header() {
-    local item line="" hr; hr="$(_ui_dash "$DW")"; hr="${hr//─/═}"
-    printf '%b%s%b\n\n' "$_D_R" "$hr" "$_D_N"
-    dash_center 27 "${_D_R}.:::::. ${_D_W}EYAD TECH ${_D_R}.:::::."
-    printf '\n%b%s%b\n' "$_D_R" "$hr" "$_D_N"
-    for item in "SSH" "VLESS REALITY" "XHTTP" "HYSTERIA" "OPENVPN" "SLOWDNS" "UDP"; do
-        if [[ -n "$line" ]] && (( ${#line} + 3 + ${#item} > DW )); then dash_center "${#line}" "${_D_M}${line}"; line=""; fi
-        line+="${line:+ · }$item"
-    done
-    dash_center "${#line}" "${_D_M}${line}"
-    echo
+dash_header() {   # 3 lines: rule, brand, rule
+    local hr; hr="$(_ui_dash "${UI_W:-48}")"
+    printf '%b%s%b\n' "$C_FRAME" "$hr" "$N"
+    dash_center 27 "${C_LABEL}.:::::. ${C_BRAND}EYAD TECH ${C_LABEL}.:::::."
+    printf '%b%s%b\n' "$C_FRAME" "$hr" "$N"
 }
 dash_kv() {   # <label> <value> : long values continue on the next line, never cut
-    local label="$1" v="$2" room=$(( DW - 14 )) l
+    local label="$1" v="$2" room=$(( ${UI_W:-48} - 13 )) l sep=":"
     while :; do
         l="${v:0:room}"
         if (( ${#v} > room )) && [[ "$l" == *" "* ]]; then l="${l% *}"; fi   # break between words
         v="${v:${#l}}"; v="${v# }"
-        dash_row "${_D_M}$(_ui_pad "$label" 8)${_D_W}${l//\\/\\\\}"
+        _ui_emit "$(printf '%b%-7s%s %b%s' "$C_LABEL" "$label" "$sep" "$C_VAL" "$l")"
         [[ -n "$v" ]] || break
-        label=""
+        label=""; sep=" "
     done
 }
 dash_domain() {   # domain plus its TLS state
-    local dom="$1" state col badge
-    state="$(tls_badge)"; printf -v state '%b' "$state"; _ui_strip "$state"
+    local dom="$1" state col
+    printf -v state '%b' "$(tls_badge)"; _ui_strip "$state"
     read -r state <<< "$_UI_PLAIN"
-    col="$_D_R"; [[ "$state" == "TLS OK" || "$state" == "ORIGIN TLS" ]] && col="$_D_G"
-    badge="${col}${state}"
-    if (( 8 + ${#dom} + 2 + ${#state} <= DW - 6 )); then
-        dash_row "${_D_M}DOMAIN  ${_D_W}${dom}  ${badge}"
+    col="$C_LABEL"; [[ "$state" == "TLS OK" || "$state" == "ORIGIN TLS" ]] && col="$C_OK"
+    if (( 9 + ${#dom} + ${#state} + 3 <= ${UI_W:-48} - 4 )); then
+        _ui_emit "$(printf '%bDOMAIN : %b%s %b(%s)' "$C_LABEL" "$C_VAL" "$dom" "$col" "$state")"
     else
-        dash_kv "DOMAIN" "$dom"; dash_row "        ${badge}"
+        dash_kv "DOMAIN" "$dom"
+        _ui_emit "$(printf '         %b(%s)' "$col" "$state")"
     fi
-}
-dash_meter() {   # <label> <percent> [detail]
-    local p="$2" w=$(( DW - 30 )) i f on="" off="" line
-    (( w > 20 )) && w=20; (( w < 8 )) && w=8
-    (( p > 100 )) && p=100
-    f=$(( p * w / 100 )); (( p > 0 && f == 0 )) && f=1
-    for (( i = 0; i < w; i++ )); do if (( i < f )); then on+="━"; else off+="─"; fi; done
-    line="${_D_M}$(_ui_pad "$1" 8)${_D_R}${on}${_D_N}${_D_M}${off} ${_D_W}$(printf '%3s%%' "$p")"
-    if [[ -z "$3" ]]; then dash_row "$line"
-    elif (( 8 + w + 5 + 2 + ${#3} <= DW - 6 )); then dash_row "${line}  ${_D_M}$3"
-    else dash_row "$line"; dash_row "        ${_D_M}$3"; fi
-}
-dash_grid() {   # <columns> <cell>... : equal-width columns
-    local n="$1" cw cell s line="" i=0 pad; shift
-    cw=$(( (DW - 6) / n ))
-    for cell in "$@"; do
-        printf -v s '%b' "$cell"; _ui_strip "$s"
-        pad=$(( cw - ${#_UI_PLAIN} )); (( pad < 0 )) && pad=0
-        line+="$s$(printf '%*s' "$pad" '')"; i=$(( i + 1 ))
-        if (( i % n == 0 )); then dash_row "$line"; line=""; fi
-    done
-    if [[ -n "$line" ]]; then dash_row "$line"; fi
-}
-dash_menu() {   # "number:Label"...
-    local it k n=2; local -a cells=()
-    (( DW >= 52 )) || n=1
-    for it in "$@"; do
-        printf -v k '%02d' "${it%%:*}"
-        cells+=("${_D_R}[${k}] ${_D_W}${it#*:}")
-    done
-    dash_grid "$n" "${cells[@]}"
 }
 dash_select() {   # VAR : prompt; accepts both "3" and "03"
     local _v
-    read -rp "$(printf '%b' "\n  \001${_D_R}\002❯\001${_D_N}\002 ")" _v || { echo; exit 0; }
+    read -rp "$(printf '%b' "\n${C_BRAND}Select From Options ${C_FRAME}[ ${C_BRAND}0 - 12 / x ${C_FRAME}]${C_BRAND} : ${N}")" _v || { echo; exit 0; }
     _v="${_v//[[:space:]]/}"
     case "${_v,,}" in menu|exit|x) _v="${_v,,}" ;; esac
     [[ "$_v" =~ ^0[0-9]$ ]] && _v="${_v#0}"
@@ -1603,10 +1534,7 @@ dash_select() {   # VAR : prompt; accepts both "3" and "03"
 
 draw_header() {
     UI_OPEN=0; UI_HOLD=0; _ui_size; clear
-    local DW="$UI_W" dom i spec label units n_vm n_vl n_tr n_ss ram os
-    local -a states=() cells=()
-    local -A SVC_STATE=()
-    (( DW > 64 )) && DW=64
+    local dom ram n_vm n_vl n_tr n_ss tag line
     load_server_info
     [[ -n "$OS_NAME" ]] || OS_NAME="$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")"
     dom="$(get_domain)"; [[ -z "$dom" ]] && dom="not set"
@@ -1614,52 +1542,34 @@ draw_header() {
     ram=$(( RAM_TOTAL > 0 ? RAM_USED * 100 / RAM_TOTAL : 0 ))
 
     dash_header
-    dash_edge "╭" "╮" "SYSTEM & HOST"
-    os="${OS_NAME} · up ${UP_TEXT} · ${SCRIPT_VERSION}"
-    if (( ${#os} <= DW - 6 )); then dash_row "${_D_W}${os}"
-    else dash_row "${_D_W}${OS_NAME:0:DW-6}"; dash_row "${_D_W}up ${UP_TEXT} · ${SCRIPT_VERSION}"; fi
-    dash_row ""
-    dash_meter "CPU" "$CPU_PCT" ""
-    dash_meter "RAM" "$ram" "${RAM_USED}/${RAM_TOTAL}M"
-    dash_row "${_D_M}LOAD    ${_D_W}${LA1}  ${LA2}  ${LA3}"
+    _ui_line_h "┌" "┐"; UI_OPEN=1
+    dash_kv "OS" "$OS_NAME"
+    dash_kv "UPTIME" "$UP_TEXT"
+    dash_kv "RAM" "${RAM_USED}M / ${RAM_TOTAL}M (${ram}%)"
+    _ui_emit "$(printf '%bCPU    : %b%s%%  %b|  %bLOAD: %b%s' "$C_LABEL" "$C_VAL" "$CPU_PCT" "$C_FRAME" "$C_LABEL" "$C_VAL" "$LA1")"
     dash_kv "IP" "$SERVER_IP"
     dash_domain "$dom"
     dash_kv "ISP" "$SERVER_ISP · $SERVER_CITY"
     dash_kv "OWNER" "$OWNER_NAME"
+    _ui_line_h "└" "┘"; UI_OPEN=0
 
-    dash_section "ACTIVE ENGINES"
-    mapfile -t states < <(systemctl is-active "${DASH_UNITS[@]}" 2>/dev/null)
-    for i in "${!DASH_UNITS[@]}"; do SVC_STATE["${DASH_UNITS[i]}"]="${states[i]}"; done
-    for spec in "SSH|ssh sshd" "SSH-WS|eyad-ws-ssh" "NGINX|nginx" "XRAY|xray" "HAPROXY|haproxy" \
-                "UDP|udp-custom udp_custom udpcustom" "SLOWDNS|eyad-slowdns" \
-                "OPENVPN|eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp" \
-                "UDPGW|eyad-udpgw" "HYSTERIA|eyad-hysteria"; do
-        IFS='|' read -r label units <<< "$spec"
-        os="${_D_M}○ ${label}"
-        for i in $units; do
-            [[ "${SVC_STATE[$i]}" == active ]] && { os="${_D_G}● ${_D_W}${label}"; break; }
-        done
-        cells+=("$os")
-    done
-    dash_grid $(( DW >= 64 ? 5 : (DW >= 40 ? 3 : 2) )) "${cells[@]}"
-
-    dash_section "PROTOCOLS & ACCOUNTS"
     read -r n_vm n_vl n_tr n_ss < <(jq -r '[("vmess-ws","vless-ws","trojan-ws","ss-ws") as $t
         | ([.inbounds[] | select(.tag==$t) | .settings.clients | length] | add // 0)] | join(" ")' "$XRAY_CONF" 2>/dev/null)
-    dash_grid 3 "${_D_M}ONLINE ${_D_W}$(count_online)" "${_D_M}SSH    ${_D_W}$(count_ssh)" "${_D_M}VMESS  ${_D_W}${n_vm:-0}" \
-                "${_D_M}VLESS  ${_D_W}${n_vl:-0}" "${_D_M}TROJAN ${_D_W}${n_tr:-0}" "${_D_M}SS     ${_D_W}${n_ss:-0}"
-    dash_row ""
-    dash_menu "0:Quick Create" "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks"
+    for line in "ONLINE: $(count_online)   SSH: $(count_ssh)   VMESS: ${n_vm:-0}" \
+                "VLESS: ${n_vl:-0}   TROJAN: ${n_tr:-0}   SS: ${n_ss:-0}"; do
+        dash_center "${#line}" "${C_VAL}${line}"
+    done
 
-    dash_section "TUNNEL & UDP ENGINES"
-    dash_menu "6:UDP Custom" "7:SlowDNS" "8:OpenVPN XOR" "9:Hysteria v1.3.5"
+    _ui_line_h "┌" "┐"; UI_OPEN=1
+    _ui_menu "0:Quick Create" "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" \
+             "4:Trojan Manager" "5:Shadowsocks" "6:UDP Custom" "7:SlowDNS" \
+             "8:OpenVPN XOR" "9:Hysteria v1.3" "10:Domain & SSL" "11:Server & Sec" \
+             "12:PRO Tools" "x:Exit"
+    _ui_line_h "└" "┘"; UI_OPEN=0
 
-    dash_section "SYSTEM & PRO TOOLS"
-    dash_menu "10:Domain & SSL" "11:Server & Security" "12:PRO TOOLS"
-    dash_row ""
-    dash_row "${_D_R}[x]  ${_D_W}Exit"
-    dash_row ""
-    dash_edge "╰" "╯"
+    tag="EYAD TECH ${SCRIPT_VERSION}"
+    dash_center "${#tag}" "${C_BRAND}${tag}"
+    dash_center "${#tag}" "${C_FRAME}$(_ui_dash "${#tag}")"
 }
 _ui_meter() {   # <percent> <width>
     local i f=$(( $1 * $2 / 100 )) on="" off=""
@@ -2282,9 +2192,9 @@ legacy_start() {    # menu option 3, before full_install
         return 0
     fi
     warn "This REMOVES the old VPN script or panel, its Nginx sites and its services."
-    echo "  Websites served by Nginx on this server stop working."
-    echo "  A full safety backup is saved first: /root/legacy-script-backup-<timestamp>.tar.gz"
-    echo "  Old links keep working only for WebSocket accounts, with the SAME domain."
+    ui_note "Websites served by Nginx on this server stop working."
+    ui_note "A full safety backup is saved first: /root/legacy-script-backup-<timestamp>.tar.gz"
+    ui_note "Old links keep working only for WebSocket accounts, with the SAME domain."
     echo
     confirm "Start the migration?" || return 1
     command -v python3 >/dev/null 2>&1 || { err "python3 is required."; return 1; }
@@ -3931,19 +3841,19 @@ setup_v2_components() {
 #    confirm "Question?" / pause
 # ============================================================================
 _ui_size() { UI_W=""; UI_W="$(ui_cols)"; }
-_ui_emit() {   # box row; the right border is placed by column, so wide characters never break it
+_ui_emit() {   # frame row: left rail only, so nothing can misalign on the right
     if (( UI_OPEN )); then
-        printf '%b│%b  %s\033[0m\033[%dG%b│%b\n' "$BD" "$N" "$1" "${UI_W:-$(ui_cols)}" "$BD" "$N"
+        printf '%b│%b  %s\033[0m\n' "$BD" "$N" "$1"
     else printf '   %s\033[0m\n' "$1"; fi
 }
 _ui_line_h() {   # <left> <right>
     printf '%b%s%s%s%b\n' "$BD" "$1" "$(_ui_dash $(( ${UI_W:-$(ui_cols)} - 2 )))" "$2" "$N"
 }
 _ui_box() {   # <title> : new frame, or a divider while a menu page holds the frame open
-    local w=${UI_W:-$(ui_cols)} t="$1" l="╭" r="╮"
+    local w=${UI_W:-$(ui_cols)} t="$1" l="┌" r="┐"
     t="${t:0:w-6}"
-    if (( UI_OPEN && UI_HOLD )); then _ui_emit ""; l="├"; r="┤"; else ui_bot; fi
-    printf '%b%s─ %b%s%b%b %s%s%b\n' "$BD" "$l" "$ACCENT" "$t" "$N" "$BD" "$(_ui_dash $(( w - 5 - ${#t} )))" "$r" "$N"
+    if (( UI_OPEN && UI_HOLD )); then l="├"; r="┤"; else ui_bot; fi
+    printf '%b%s─ %b%s%b%b %s%s%b\n' "$BD" "$l" "$C_BRAND" "$t" "$N" "$BD" "$(_ui_dash $(( w - 5 - ${#t} )))" "$r" "$N"
     UI_OPEN=1
 }
 ui_blank() { _ui_emit ""; }
@@ -3971,8 +3881,8 @@ copy_menu() {   # type a number to copy that line; Enter leaves
     local n i all
     [[ -t 0 && -t 1 ]] && (( ${#COPY_V[@]} )) || return 0
     echo
-    for i in "${!COPY_L[@]}"; do printf '  [%d] Copy %s\n' "$(( i + 1 ))" "${COPY_L[i]}"; done
-    printf '  [a] Copy all\n'
+    for i in "${!COPY_L[@]}"; do printf '  %b%2d.%b %bCopy %s%b\n' "$C_BRAND" "$(( i + 1 ))" "$N" "$C_ITEM" "${COPY_L[i]}" "$N"; done
+    printf '  %b a.%b %bCopy all%b\n' "$C_BRAND" "$N" "$C_ITEM" "$N"
     while read -rp "  Copy number (Enter = done): " n; do
         case "$n" in
             "") break ;;
@@ -3998,19 +3908,21 @@ _ui_grid() {   # _ui_grid <columns> <cell>...   equal-width cells inside the box
     return 0
 }
 ui_domain() {   # DOMAIN row with its TLS badge, never wrapped mid-badge
-    local dom="$1" badge blen room=$(( ${UI_W:-$(ui_cols)} - 6 ))
-    printf -v badge '%b' "$(tls_badge)"; _ui_strip "$badge"; blen=${#_UI_PLAIN}
-    if (( 14 + ${#dom} + blen <= room )); then
-        _ui_line "${D}$(_ui_pad "DOMAIN" "${UI_KV_W:-10}")${N} ${BD}›${N} ${W}${dom}${N} ${badge}"
+    local dom="$1" state col room=$(( ${UI_W:-$(ui_cols)} - 6 ))
+    printf -v state '%b' "$(tls_badge)"; _ui_strip "$state"
+    read -r state <<< "$_UI_PLAIN"
+    col="$C_LABEL"; [[ "$state" == "TLS OK" || "$state" == "ORIGIN TLS" ]] && col="$C_OK"
+    if (( 16 + ${#dom} + ${#state} <= room )); then
+        _ui_line "${C_LABEL}$(_ui_pad "DOMAIN" "${UI_KV_W:-10}")${N} ${BD}:${N} ${C_VAL}${dom}${N} ${col}(${state})${N}"
     else
-        ui_kv "DOMAIN" "$dom"; _ui_emit "             ${badge}"
+        ui_kv "DOMAIN" "$dom"; _ui_emit "$(printf '             %b(%s)%b' "$col" "$state" "$N")"
     fi
 }
 ui_check() {   # ui_check ok|fail|warn|skip "text"
     case "$1" in
         ok)   ui_row "${G}●${N} $2" ;;
         fail) ui_row "${R}✖ $2${N}" ;;
-        warn) ui_row "${C}▲${N} $2" ;;
+        warn) ui_row "${Y}▲${N} $2" ;;
         *)    ui_row "${D}○ $2${N}" ;;
     esac
 }
@@ -4043,9 +3955,9 @@ log_box() {   # log_box "TITLE" <command...>
     log_lines || return 0
     "$@" 2>/dev/null | tail -n "$LINES_N" | cut -c1-150 | ui_block "$title"
 }
-ok()   { (( UI_OPEN )) && { ui_row "${C}✔ SUCCESS${N} $*"; return; }; _ui_wrap "  ${C}✔${N} " "    " $(( $(ui_cols) - 4 )) "${C}SUCCESS${N} $*"; }
+ok()   { (( UI_OPEN )) && { ui_row "${G}✔ SUCCESS${N} $*"; return; }; _ui_wrap "  ${G}✔${N} " "    " $(( $(ui_cols) - 4 )) "${G}SUCCESS${N} $*"; }
 err()  { (( UI_OPEN )) && { ui_row "${R}✖ ERROR${N} $*"; return; }; _ui_wrap "  ${R}✖${N} " "    " $(( $(ui_cols) - 4 )) "${R}ERROR${N} $*"; }
-warn() { (( UI_OPEN )) && { ui_row "${Y}▲ WARNING${N} $*"; return; }; _ui_wrap "  ${C}▲${N} " "    " $(( $(ui_cols) - 4 )) "${R}WARNING${N} $*"; }
+warn() { (( UI_OPEN )) && { ui_row "${Y}▲ WARNING${N} $*"; return; }; _ui_wrap "  ${Y}▲${N} " "    " $(( $(ui_cols) - 4 )) "${Y}WARNING${N} $*"; }
 info() { (( UI_OPEN )) && { ui_row "${B}●${N} ${D}$*${N}"; return; }; _ui_wrap "  ${C}●${N} " "    " $(( $(ui_cols) - 4 )) "${D}$*${N}"; }
 
 _ui_strip() {   # -> _UI_PLAIN  (text without colour sequences)
@@ -4103,13 +4015,13 @@ ui_trow() {    # <number> <name> <state or empty> <detail>
     (( UI_TN > 0 )) && ui_blank
     UI_TN=$(( UI_TN + 1 ))
     left="$(_ui_pad "$1" 4)$2"
-    if [[ -z "$3" ]]; then ui_row "${C}$(_ui_pad "$1" 4)${N}${W}${2//\\/\\\\}${N}"
+    if [[ -z "$3" ]]; then ui_row "${W}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}"
     else
         pad=$(( room - ${#left} - ${#3} - 2 ))
         if (( pad >= 1 )); then
-            _ui_line "${C}$(_ui_pad "$1" 4)${N}${W}${2//\\/\\\\}${N}$(printf '%*s' "$pad" '')$(ui_pill "$3")"
+            _ui_line "${W}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}$(printf '%*s' "$pad" '')$(ui_pill "$3")"
         else
-            ui_row "${C}$(_ui_pad "$1" 4)${N}${W}${2//\\/\\\\}${N}"; ui_row "    $(ui_pill "$3")"
+            ui_row "${W}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}"; ui_row "    $(ui_pill "$3")"
         fi
     fi
     [[ -n "$4" ]] || return 0
@@ -4174,16 +4086,16 @@ ui_cols() {
     [[ "$c" =~ ^[0-9]+$ ]] && (( c > 0 )) || c="${COLUMNS:-}"
     [[ "$c" =~ ^[0-9]+$ ]] && (( c > 0 )) || c="$(tput cols 2>/dev/null)"
     [[ "$c" =~ ^[0-9]+$ ]] || c=60
-    (( c > 64 )) && c=64
+    (( c > 48 )) && c=48
     (( c < 36 )) && c=36
     echo "$c"
 }
 _ui_dash() { local n="$1" s; (( n < 1 )) && return; printf -v s '%*s' "$n" ''; printf '%s' "${s// /─}"; }
 ui_hr()   { _ui_dash $(( $(ui_cols) - 4 )); }
 ui_rule() { printf " %b%s%b\n" "$BD" " $(ui_hr)" "$N"; }
-ui_top()  { ui_bot; echo; _ui_line_h "╭" "╮"; UI_OPEN=1; }
+ui_top()  { ui_bot; echo; _ui_line_h "┌" "┐"; UI_OPEN=1; }
 ui_sep()  { if (( UI_OPEN )); then _ui_line_h "├" "┤"; fi; }
-ui_bot()  { if (( UI_OPEN && ! UI_HOLD )); then _ui_line_h "╰" "╯"; UI_OPEN=0; fi; }
+ui_bot()  { if (( UI_OPEN && ! UI_HOLD )); then _ui_line_h "└" "┘"; UI_OPEN=0; fi; }
 visible_len() {   # visible_len <text with colour codes>  -> printed width with ANSI sequences removed
     _ui_strip "$1"; echo "${#_UI_PLAIN}"
 }
@@ -4233,16 +4145,8 @@ ui_gradient() {   # ui_gradient "plain text"  -> solid brand white
     printf '%b%s%b' "$W" "$1" "$N"
 }
 
-_ui_boxline() {   # _ui_boxline "<plain text>" "<coloured text>"   centred line inside the banner box
-    local plain="$1" colored="$2" iw lp rp
-    iw=$(( $(ui_cols) - 4 )); lp=$(( (iw - ${#plain}) / 2 )); (( lp < 0 )) && lp=0
-    rp=$(( iw - ${#plain} - lp )); (( rp < 0 )) && rp=0
-    printf " %b│%b%*s%b%*s%b│%b\n" "$BD" "$N" "$lp" "" "$colored" "$rp" "" "$BD" "$N"
-}
-
 ui_banner() {
-    local DW
-    _ui_size; DW="$UI_W"
+    _ui_size
     UI_HOLD=0; ui_bot; echo
     dash_header
 }
@@ -4255,8 +4159,7 @@ ui_page() {   # ui_page "SECTION › PAGE" : breadcrumb header inside the frame
     crumb="EYAD TECH"
     title="${title//  ›  / › }"
     [[ "$title" != "EYAD TECH" ]] && crumb+=" › ${title^^}"
-    _ui_line_h "╭" "╮"; UI_OPEN=1; UI_HOLD=1
-    _ui_box "$crumb"
+    _ui_box "$crumb"; UI_HOLD=1
     ui_kv "IP" "$(get_ip)"
     ui_domain "$dom"
     if (( ! UI_MENU )); then UI_HOLD=0; ui_bot; fi
@@ -4265,31 +4168,18 @@ ui_page() {   # ui_page "SECTION › PAGE" : breadcrumb header inside the frame
 ui_menu_page() { UI_MENU=1; ui_page "$1"; }   # leaves the frame open for status + options
 
 _ui_band() { _ui_box "$1" "${2:-$BGC}"; }
-_ui_edge() {   # <left> <joint> <right> <columns> <cell width>
-    local i out="$1" seg; seg="$(_ui_dash "$5")"
-    for (( i = 1; i <= $4; i++ )); do out+="$seg"; (( i < $4 )) && out+="$2"; done
-    printf ' %b%s%s%b\n' "$BD" "$out" "$3" "$N"
-}
-_ui_cells() {   # <cell width> <text colour> <text>... : one bordered row, centred
-    local cw="$1" col="$2" t l; shift 2
-    printf ' %b│%b' "$BD" "$N"
-    for t in "$@"; do
-        t="${t:0:cw}"; l=$(( (cw - ${#t}) / 2 ))
-        printf '%*s%b%s%b%*s%b│%b' "$l" '' "$col" "$t" "$N" $(( cw - l - ${#t} )) '' "$BD" "$N"
-    done
-    echo
-}
 _ui_menu() {   # "key:Label"... : two columns; a label too long for half takes its own row
     (( $# )) || return 0
-    local room=$(( ${UI_W:-$(ui_cols)} - 6 )) cw it k l cell line="" half=0
-    cw=$(( room / 2 ))
+    local room=$(( ${UI_W:-$(ui_cols)} - 4 )) cw it k l cell line="" half=0
+    cw=$(( ${UI_W:-$(ui_cols)} / 2 - 2 ))
+    (( ${UI_W:-$(ui_cols)} < 44 )) && cw=$(( cw + 1 ))
+    (( ${UI_W:-$(ui_cols)} < 40 )) && cw=0    # very narrow screens: one column
     for it in "$@"; do
         k="${it%%:*}"; l="${it#*:}"
-        [[ "$k" =~ ^[0-9]+$ ]] && printf -v k '%02d' "$k"
-        printf -v cell '%b[%s]%b %b%s%b' "$ACCENT" "$k" "$N" "$W" "${l:0:room-5}" "$N"
-        if (( ${#l} + 5 < cw )); then
+        printf -v cell '%b%2s.%b %b%s%b' "$C_BRAND" "$k" "$N" "$C_ITEM" "${l:0:room-4}" "$N"
+        if (( ${#l} + 4 < cw )); then
             if (( half )); then _ui_emit "${line}${cell}"; line=""; half=0
-            else line="$cell$(printf '%*s' $(( cw - 5 - ${#l} )) '')"; half=1; fi
+            else line="$cell$(printf '%*s' $(( cw - 4 - ${#l} )) '')"; half=1; fi
         else
             (( half )) && { _ui_emit "$line"; line=""; half=0; }
             _ui_emit "$cell"
@@ -4312,8 +4202,8 @@ ui_opts() {   # ui_opts "@SECTION" "1:Label" ...
     done
     _ui_menu "${group[@]}"
     _ui_emit ""
-    k="${foot%%:*}"; [[ "$k" == 0 ]] && k="00"
-    ui_row "${ACCENT}[${k}]${N} ${W}${foot#*:}${N}"
+    printf -v k '%2s.' "${foot%%:*}"
+    _ui_emit "$(printf '%b%s %b%s' "$C_BRAND" "$k" "$C_ITEM" "${foot#*:}")"
     UI_HOLD=0; ui_bot
 }
 
@@ -4351,10 +4241,10 @@ ui_kv() {      # ui_kv <label> <value>
     local room=$(( ${UI_W:-$(ui_cols)} - 6 )) lw="${UI_KV_W:-10}"
     (( ${#1} > lw )) && lw=${#1}
     if (( lw + 3 + ${#2} <= room )); then
-        _ui_line "${D}$(_ui_pad "$1" "$lw")${N} ${BD}›${N} ${W}${2//\\/\\\\}${N}"
+        _ui_line "${C_LABEL}$(_ui_pad "$1" "$lw")${N} ${BD}:${N} ${C_VAL}${2//\\/\\\\}${N}"
     else
-        _ui_line "${D}$1${N} ${BD}›${N}"
-        if [[ "$2" == *" "* ]]; then _ui_line "${W}${2//\\/\\\\}${N}"; else ui_raw "$2"; fi
+        _ui_line "${C_LABEL}$1${N} ${BD}:${N}"
+        if [[ "$2" == *" "* ]]; then _ui_line "${C_VAL}${2//\\/\\\\}${N}"; else ui_raw "$2" "$C_VAL"; fi
     fi
 }
 ui_val()  { printf '%b%s%b\n' "$1" "$2" "$N"; }   # copy-ready: no border, no indent
