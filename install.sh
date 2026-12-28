@@ -19,17 +19,20 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ---------------------------- Colors ----------------------------------------
 # One palette for every screen. To re-theme, change the C_* values only.
-C_FRAME='\e[0;38;5;240m'                     # slate: frames and header lines
-C_BRAND='\e[1;97m'                           # bright white: brand name and menu numbers
-C_ACCENT='\e[0;38;5;75m'                     # ice blue: header dots and prompt
-C_LABEL='\e[0;38;5;246m'                     # cool gray: info labels and notes
-C_VAL='\e[0;38;5;252m'                       # soft white: values and counters
-C_ITEM='\e[0;38;5;252m'                      # soft white: menu item names
-C_OK='\e[0;38;5;78m'                         # green: active / OK status only
-N='\e[0m'; D="$C_LABEL"
+C_FRAME='\e[0;38;5;39m'                      # cyan: borders and header lines
+C_BRAND='\e[1;97m'                            # bold bright white: brand name and titles
+C_ACCENT='\e[0;38;5;220m'                     # warm gold: header dots
+C_NUM='\e[1;38;5;220m'                        # bold gold: menu and list numbers
+C_PROMPT='\e[1;38;5;220m'                     # bold gold: the prompt
+C_LABEL='\e[0;38;5;220m'                      # warm gold: info labels
+C_VAL='\e[0;38;5;159m'                        # light cyan: values, counters and notes
+C_ITEM='\e[0;38;5;117m'                       # sky blue: menu item names
+C_OK='\e[0;38;5;82m'                          # bright green: active / OK status only
+N='\e[0m'; D="$C_VAL"
+M="  "                                        # left margin of every UI line
 R="$C_BRAND"                                 # errors: bold white with a cross, no red
-W="$C_BRAND"; BD="$C_FRAME"; G="$C_OK"; ACCENT="$C_ACCENT"
-C="$C_VAL"; B="$C_ACCENT"; Y="$C_BRAND"; M="$D"; ACC="$ACCENT"; MUTED_R="$ACCENT"; HC=0
+W="$C_BRAND"; BD="$C_FRAME"; G="$C_OK"; ACCENT="$C_PROMPT"
+C="$C_VAL"; B="$C_ACCENT"; Y="$C_BRAND"; ACC="$ACCENT"; MUTED_R="$ACCENT"; HC=0
 BGC="$C_BRAND"; BG_BLUE="$C_FRAME"; BG_GOLD="$C_BRAND"; BG_WARN="$C_BRAND"; BG_AMBER="$C_BRAND"
 BG_OK="$G"; BG_BAD="$R"; BG_OFF="$D"       # plain text, no background pills
 UI_OPEN=0; UI_HOLD=0; UI_MENU=0
@@ -97,18 +100,18 @@ verify_pin() {   # <file> <component> : fails closed
     want="$(pinned_sha "$2")"
     if [[ ! "$want" =~ ^[0-9a-f]{64}$ ]]; then
         case "$2" in   # no pin yet: these still install, as before, with a warning
-            hysteria|udp-custom|sdns) echo "WARNING: $2 is not SHA256-verified (menu --pin $2 <sha256>)"; return 0 ;;
+            hysteria|udp-custom|sdns) echo "${M}WARNING: $2 is not SHA256-verified (menu --pin $2 <sha256>)"; return 0 ;;
         esac
         echo "$2: no trusted SHA256 pinned, not installed"; return 1
     fi
     got="$(sha256sum "$1" 2>/dev/null | awk '{print $1}')"
-    [[ "$got" == "$want" ]] || { echo "$2: SHA256 mismatch, file rejected"; return 1; }
+    [[ "$got" == "$want" ]] || { echo "${M}$2: SHA256 mismatch, file rejected"; return 1; }
 }
 
 pin_set() {   # <component> <sha256>
     [[ "$1" =~ ^(go-amd64|go-arm64|hysteria|udp-custom|sdns|tlsp)$ && "$2" =~ ^[0-9a-fA-F]{64}$ ]] \
-        || { echo "usage: menu --pin <go-amd64|go-arm64|hysteria|udp-custom|sdns|tlsp> <sha256>"; return 1; }
-    mkdir -p "$APP_DIR" && ( umask 077; printf '%s %s\n' "${2,,}" "$1" >> "$APP_DIR/checksums" ) && echo "Pinned $1."
+        || { echo "${M}usage: menu --pin <go-amd64|go-arm64|hysteria|udp-custom|sdns|tlsp> <sha256>"; return 1; }
+    mkdir -p "$APP_DIR" && ( umask 077; printf '%s %s\n' "${2,,}" "$1" >> "$APP_DIR/checksums" ) && echo "${M}Pinned $1."
 }
 
 ssh_ports() {   # every port SSH really uses: effective config, this session, live listeners
@@ -183,9 +186,9 @@ run_step() {
     if [[ -t 1 ]]; then
         live=1
         while kill -0 "$pid" 2>/dev/null; do
-            printf '\r\033[K  %b%s%b %b%s%b%s' "$C" "${fr[i % 10]}" "$N" "$D" "$tag" "$N" "$short"
+            printf '\r\033[K%s%b%s%b %b%s%b%s' "$M" "$C" "${fr[i % 10]}" "$N" "$D" "$tag" "$N" "$short"
             if (( STEP_T > 0 )); then
-                printf '\n\033[K  %s\r\033[1A' "$(ui_progress $(( STEP_N - 1 )) "$STEP_T")"
+                printf '\n\033[K%s%s\r\033[1A' "$M" "$(ui_progress $(( STEP_N - 1 )) "$STEP_T")"
             fi
             i=$(( i + 1 )); sleep 0.1
         done
@@ -194,9 +197,9 @@ run_step() {
     trap - INT
     (( live )) && printf '\r\033[J'
     if (( rc == 0 )); then
-        printf '  %b✔%b %b%s%b%s %b%s%b\n' "$G" "$N" "$D" "$tag" "$N" "$(_ui_pad "$short" "$room")" "$G" "DONE" "$N"
+        printf '%s%b✔%b %b%s%b%s %b%s%b\n' "$M" "$G" "$N" "$D" "$tag" "$N" "$(_ui_pad "$short" "$room")" "$G" "DONE" "$N"
     else
-        printf '  %b✖%b %b%s%b%s %b%s%b\n' "$R" "$N" "$D" "$tag" "$N" "$(_ui_pad "$short" "$room")" "$R" "FAIL" "$N"
+        printf '%s%b✖%b %b%s%b%s %b%s%b\n' "$M" "$R" "$N" "$D" "$tag" "$N" "$(_ui_pad "$short" "$room")" "$R" "FAIL" "$N"
         ui_note "see $LOG_FILE"
         return 1
     fi
@@ -789,7 +792,7 @@ upgrade_ssh_ws() {
     run_step "Xray log permissions"            xray_log_perms || warn "Xray log permissions not set."
     run_step "VLESS Reality + XHTTP"           xray_upgrade_inbounds || warn "VLESS inbounds not added (see $LOG_FILE)."
     run_step "Unified SSL + auto-renewal"      ssl_upgrade || warn "SSL auto-renewal not set up (see $LOG_FILE)."
-    run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE"; sleep 4; return 1; }
+    run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE" | sed "s/^/$M/"; sleep 4; return 1; }
     run_step "Installing extra tools (limiter/stats/msg)" setup_v2_components || true
     run_step "BadVPN UDPGW (first build takes a few min)" udpgw_setup || true
     run_step "Hysteria v1.3.5"                 hy_auto || warn "Hysteria skipped (menu → 9)."
@@ -822,7 +825,7 @@ setup_antitorrent_fw() {   # block well-known BitTorrent ports (keeps the VPS IP
 setup_firewall() {
     local sp p
     sp="$(ssh_port_now)"
-    ufw_allow_ssh || { echo "Cannot add the SSH rule: firewall NOT enabled"; return 1; }
+    ufw_allow_ssh || { echo "${M}Cannot add the SSH rule: firewall NOT enabled"; return 1; }
     for p in 22 80 443 8080 10000 $NGINX_EXTRA_PORTS $TLS_EXTRA_PORTS; do ufw allow "${p}/tcp"; done
     ufw allow "$(hy_port)/udp"
     setup_antitorrent_fw
@@ -939,8 +942,8 @@ tlsp_set_token() {   # replaces the token line atomically; the value never appea
 tlsp_mask() { local t; t="$(tlsp_get TLSP_TOKEN '')"; [[ -n "$t" ]] && echo "****${t: -4}" || echo "-"; }
 
 tlsp_rotate() {
-    [[ -f "$TLSP_CONF" ]] || { echo "tlsp: not installed"; return 1; }
-    tlsp_set_token && systemctl restart tlsp-server && echo "New token set. Show it with: menu --tlsp-token"
+    [[ -f "$TLSP_CONF" ]] || { echo "${M}tlsp: not installed"; return 1; }
+    tlsp_set_token && systemctl restart tlsp-server && echo "${M}New token set. Show it with: menu --tlsp-token"
 }
 
 tlsp_get() {    # KEY default
@@ -983,11 +986,11 @@ tlsp_download() {   # TLSP_RELEASE_URL (https) + optional TLSP_SHA256; never rep
     [[ "${TLSP_RELEASE_URL:-}" == https://* ]] || return 1
     tmp="$(mktemp)" || return 1
     if ! curl -fsSL --proto '=https' --proto-redir '=https' --max-time 120 -o "$tmp" "$TLSP_RELEASE_URL" || [[ ! -s "$tmp" ]]; then
-        rm -f "$tmp"; echo "tlsp: download failed"; return 1
+        rm -f "$tmp"; echo "${M}tlsp: download failed"; return 1
     fi
     local want="${TLSP_SHA256:-$(pinned_sha tlsp)}"
     sum="$(sha256sum "$tmp" | awk '{print $1}')"
-    [[ "${want,,}" =~ ^[0-9a-f]{64}$ && "$sum" == "${want,,}" ]] || { rm -f "$tmp"; echo "tlsp: SHA256 missing or mismatched, download rejected"; return 1; }
+    [[ "${want,,}" =~ ^[0-9a-f]{64}$ && "$sum" == "${want,,}" ]] || { rm -f "$tmp"; echo "${M}tlsp: SHA256 missing or mismatched, download rejected"; return 1; }
     install -m 755 "$tmp" "$TLSP_BIN"; local rc=$?
     rm -f "$tmp"; return $rc
 }
@@ -1336,7 +1339,7 @@ setup_tlsp_server() {
     # ?token= in the URL: off on new installs, kept on for servers that already had TLSP (old clients)
     if grep -q '^TLSP_TOKEN=' "$TLSP_CONF"; then tlsp_ensure TLSP_ALLOW_QUERY_TOKEN 1; else tlsp_ensure TLSP_ALLOW_QUERY_TOKEN 0; fi
     case "$(tlsp_get TLSP_TOKEN '')" in
-        ""|eyad-test-001) tlsp_set_token || { echo "tlsp: cannot generate a token"; return 1; } ;;
+        ""|eyad-test-001) tlsp_set_token || { echo "${M}tlsp: cannot generate a token"; return 1; } ;;
     esac
     tlsp_ensure TLSP_SSH_TARGET 127.0.0.1:22
     read -r xport xpath <<< "$(tlsp_detect_xray)"
@@ -1344,7 +1347,7 @@ setup_tlsp_server() {
     tlsp_ensure TLSP_XRAY_PATH "$xpath"
     tlsp_ensure TLSP_DEFAULT_ROUTE ssh
     port="$(tlsp_get TLSP_PORT 8885)"
-    [[ "$port" =~ ^[0-9]+$ ]] || { echo "tlsp: bad TLSP_PORT in $TLSP_CONF"; return 1; }
+    [[ "$port" =~ ^[0-9]+$ ]] || { echo "${M}tlsp: bad TLSP_PORT in $TLSP_CONF"; return 1; }
     # a release binary that is not ours is kept; our relay and the old test responder are replaced
     if [[ ! -x "$TLSP_BIN" ]] || grep -qE "$TLSP_MARK|$TLSP_OLD_MARK" "$TLSP_BIN" 2>/dev/null; then
         tlsp_download || { command -v python3 >/dev/null 2>&1 && tlsp_write_relay; } || return 1
@@ -1429,15 +1432,15 @@ full_install() {
     run_step "Installing extra tools (limiter/stats/msg)" setup_v2_components || true
     ui_phase "PHASE 3 · SSL, SECURITY & AUTOMATION"
     if ! run_step "Nginx + SSL certificate" issue_ssl "$INSTALL_DOMAIN" "$INSTALL_EMAIL"; then
-        if ! ssl_fail_hint; then warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE"; fi
+        if ! ssl_fail_hint; then warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE" | sed "s/^/$M/"; fi
     fi
     fallback_active && warn "No trusted certificate yet: the emergency certificate is active, retried hourly."
     if ! udp_available || ! udpc_installed; then
-        run_step "UDP Custom (HTTP Custom)" udpc_auto_install || { warn "UDP Custom skipped - retry from menu → 6."; tail -n 5 "$LOG_FILE" | cut -c1-110 | sed 's/^/      /'; }
+        run_step "UDP Custom (HTTP Custom)" udpc_auto_install || { warn "UDP Custom skipped - retry from menu → 6."; tail -n 5 "$LOG_FILE" | cut -c1-110 | sed "s/^/$M      /"; }
     fi
     if [[ -n "$INSTALL_DOMAIN" ]] && ! sdns_installed; then
         run_step "SlowDNS (dnstt, takes 1-3 min)" sdns_auto_install "$INSTALL_DOMAIN"
-        sdns_installed || { warn "SlowDNS skipped - retry from menu → 7."; tail -n 6 "$LOG_FILE" | cut -c1-110 | sed 's/^/      /'; }
+        sdns_installed || { warn "SlowDNS skipped - retry from menu → 7."; tail -n 6 "$LOG_FILE" | cut -c1-110 | sed "s/^/$M      /"; }
     fi
     if [[ -c /dev/net/tun ]] && ! ovpn_installed; then
         run_step "OpenVPN XOR 1194 (UDP+TCP, auto)" ovpn_auto_xor_setup \
@@ -1493,13 +1496,13 @@ sys_metrics() {   # -> CPU_PCT RAM_USED RAM_TOTAL LA1 LA2 LA3 UP_TEXT   (one awk
 # 48 columns, open-right frames. Shrinks on narrower screens.
 dash_center() {   # <plain length> <text with colour codes>
     local pad=$(( (${UI_W:-48} - $1) / 2 )); (( pad < 0 )) && pad=0
-    printf '%*s%b%b\n' "$pad" '' "$2" "$N"
+    printf '%s%*s%b%b\n' "$M" "$pad" '' "$2" "$N"
 }
 dash_header() {   # 3 lines: rule, brand, rule
     local hr; hr="$(_ui_dash "${UI_W:-48}")"
-    printf '%b%s%b\n' "$C_FRAME" "$hr" "$N"
+    printf '%s%b%s%b\n' "$M" "$C_FRAME" "$hr" "$N"
     dash_center 27 "${C_ACCENT}.:::::. ${C_BRAND}EYAD TECH ${C_ACCENT}.:::::."
-    printf '%b%s%b\n' "$C_FRAME" "$hr" "$N"
+    printf '%s%b%s%b\n' "$M" "$C_FRAME" "$hr" "$N"
 }
 dash_kv() {   # <label> <value> : long values continue on the next line, never cut
     local label="$1" v="$2" room=$(( ${UI_W:-48} - 13 )) l sep=":"
@@ -1526,7 +1529,7 @@ dash_domain() {   # domain plus its TLS state
 }
 dash_select() {   # VAR : prompt; accepts both "3" and "03"
     local _v
-    read -rp "$(printf '%b' "\n  ${ACCENT}❯${N} ")" _v || { echo; exit 0; }
+    read -rp "$(printf '%b' "\n${M}${ACCENT}❯${N} ")" _v || { echo; exit 0; }
     _v="${_v//[[:space:]]/}"
     case "${_v,,}" in menu|exit|x) _v="${_v,,}" ;; esac
     [[ "$_v" =~ ^0[0-9]$ ]] && _v="${_v#0}"
@@ -2313,7 +2316,7 @@ main() {
             (( PIPESTATUS[0] == 0 )) || warn "TLSP server setup skipped/failed (non-fatal)"
             tlsp_status; exit 0 ;;
         --tlsp-rotate)     tlsp_rotate; exit $? ;;
-        --tlsp-token)      [[ -t 1 ]] || { echo "Run this in a terminal." >&2; exit 1; }; tlsp_get TLSP_TOKEN '-'; exit 0 ;;
+        --tlsp-token)      [[ -t 1 ]] || { echo "${M}Run this in a terminal." >&2; exit 1; }; printf '%s' "$M"; tlsp_get TLSP_TOKEN '-'; exit 0 ;;
         --pin)             pin_set "$2" "$3"; exit $? ;;
         --account-card)    valid_name "$3" && account_card "$2" "$3" "$4"; exit $? ;;
         --ovpn-export)     ovpn_installed && ovpn_export >&2 && { ovpn_client_file udp; ovpn_client_file tcp; }; exit $? ;;
@@ -2321,9 +2324,9 @@ main() {
     esac
     if [[ "$1" == "--autostart" ]]; then
         case "$2" in
-            off) touch "$APP_DIR/.no_autostart"; echo "auto-open OFF"; exit 0 ;;
-            on)  rm -f "$APP_DIR/.no_autostart"; install_autostart; echo "auto-open ON"; exit 0 ;;
-            *)   echo "usage: menu --autostart on|off"; exit 1 ;;
+            off) touch "$APP_DIR/.no_autostart"; echo "${M}auto-open OFF"; exit 0 ;;
+            on)  rm -f "$APP_DIR/.no_autostart"; install_autostart; echo "${M}auto-open ON"; exit 0 ;;
+            *)   echo "${M}usage: menu --autostart on|off"; exit 1 ;;
         esac
     fi
     if [[ "$1" == "--selftest" ]]; then selftest_run; exit $?; fi
@@ -2753,7 +2756,7 @@ xray_export_account() {   # proto label
     if confirm "Show QR code?"; then
         if tls_up; then link="$(make_link "$proto" "$id" "$name" tls)"; else link="$(make_link "$proto" "$id" "$name" none)"; fi
         [[ "$proto" == vless ]] && reality_up && link="$(link_reality "$id" "$name")"
-        if ensure_pkg qrencode; then qrencode -t ansiutf8 "$link"; else warn "qrencode not available."; fi
+        if ensure_pkg qrencode; then qrencode -t ansiutf8 "$link" | sed "s/^/$M/"; else warn "qrencode not available."; fi
     fi
     pause
 }
@@ -3840,17 +3843,17 @@ setup_v2_components() {
 _ui_size() { UI_W=""; UI_W="$(ui_cols)"; }
 _ui_emit() {   # frame row: left rail only, so nothing can misalign on the right
     if (( UI_OPEN )); then
-        printf '%b│%b  %s\033[0m\n' "$BD" "$N" "$1"
-    else printf '   %s\033[0m\n' "$1"; fi
+        printf '%s%b│%b  %s\033[0m\n' "$M" "$BD" "$N" "$1"
+    else printf '%s   %s\033[0m\n' "$M" "$1"; fi
 }
 _ui_line_h() {   # <left> <right>
-    printf '%b%s%s%s%b\n' "$BD" "$1" "$(_ui_dash $(( ${UI_W:-$(ui_cols)} - 2 )))" "$2" "$N"
+    printf '%s%b%s%s%s%b\n' "$M" "$BD" "$1" "$(_ui_dash $(( ${UI_W:-$(ui_cols)} - 2 )))" "$2" "$N"
 }
 _ui_box() {   # <title> : new frame, or a divider while a menu page holds the frame open
     local w=${UI_W:-$(ui_cols)} t="$1" l="┌" r="┐"
     t="${t:0:w-6}"
     if (( UI_OPEN && UI_HOLD )); then l="├"; r="┤"; else ui_bot; fi
-    printf '%b%s─ %b%s%b%b %s%s%b\n' "$BD" "$l" "$C_BRAND" "$t" "$N" "$BD" "$(_ui_dash $(( w - 5 - ${#t} )))" "$r" "$N"
+    printf '%s%b%s─ %b%s%b%b %s%s%b\n' "$M" "$BD" "$l" "$C_BRAND" "$t" "$N" "$BD" "$(_ui_dash $(( w - 5 - ${#t} )))" "$r" "$N"
     UI_OPEN=1
 }
 ui_blank() { _ui_emit ""; }
@@ -3878,9 +3881,9 @@ copy_menu() {   # type a number to copy that line; Enter leaves
     local n i all
     [[ -t 0 && -t 1 ]] && (( ${#COPY_V[@]} )) || return 0
     echo
-    for i in "${!COPY_L[@]}"; do printf '  %b%2d.%b %bCopy %s%b\n' "$C_BRAND" "$(( i + 1 ))" "$N" "$C_ITEM" "${COPY_L[i]}" "$N"; done
-    printf '  %b a.%b %bCopy all%b\n' "$C_BRAND" "$N" "$C_ITEM" "$N"
-    while read -rp "$(printf '%b' "  ${ACCENT}❯${N} ")" n; do
+    for i in "${!COPY_L[@]}"; do printf '%s%b%2d.%b %bCopy %s%b\n' "$M" "$C_NUM" "$(( i + 1 ))" "$N" "$C_ITEM" "${COPY_L[i]}" "$N"; done
+    printf '%s%b a.%b %bCopy all%b\n' "$M" "$C_NUM" "$N" "$C_ITEM" "$N"
+    while read -rp "$(printf '%b' "${M}${ACCENT}❯${N} ")" n; do
         case "$n" in
             "") break ;;
             a|A) all="$(for i in "${!COPY_L[@]}"; do printf '%s\n%s\n\n' "${COPY_L[i]}" "${COPY_V[i]}"; done)"
@@ -3925,7 +3928,7 @@ ui_check() {   # ui_check ok|fail|warn|skip "text"
 }
 ui_secret() {  # ui_secret "Label" VAR
     ui_bot >&2
-    read -rsp "$(printf '%b' "  ${C}›${N} $1 ${ACCENT}❯${N} ")" "$2"; echo
+    read -rsp "$(printf '%b' "${M}${C}›${N} $1 ${ACCENT}❯${N} ")" "$2"; echo
 }
 account_summary() {   # <user> <Password|Secret> <value> <expires> <devices> <data cap>
     ui_title "ACCOUNT SUMMARY"
@@ -3952,10 +3955,10 @@ log_box() {   # log_box "TITLE" <command...>
     log_lines || return 0
     "$@" 2>/dev/null | tail -n "$LINES_N" | cut -c1-150 | ui_block "$title"
 }
-ok()   { (( UI_OPEN )) && { ui_row "${G}✔ SUCCESS${N} $*"; return; }; _ui_wrap "  ${G}✔${N} " "    " $(( $(ui_cols) - 4 )) "${G}SUCCESS${N} $*"; }
-err()  { (( UI_OPEN )) && { ui_row "${R}✖ ERROR${N} $*"; return; }; _ui_wrap "  ${R}✖${N} " "    " $(( $(ui_cols) - 4 )) "${R}ERROR${N} $*"; }
-warn() { (( UI_OPEN )) && { ui_row "${Y}▲ WARNING${N} $*"; return; }; _ui_wrap "  ${Y}▲${N} " "    " $(( $(ui_cols) - 4 )) "${Y}WARNING${N} $*"; }
-info() { (( UI_OPEN )) && { ui_row "${B}●${N} ${D}$*${N}"; return; }; _ui_wrap "  ${C}●${N} " "    " $(( $(ui_cols) - 4 )) "${D}$*${N}"; }
+ok()   { (( UI_OPEN )) && { ui_row "${G}✔ SUCCESS${N} $*"; return; }; _ui_wrap "${G}✔${N} " "  " $(( $(ui_cols) - 4 )) "${G}SUCCESS${N} $*"; }
+err()  { (( UI_OPEN )) && { ui_row "${R}✖ ERROR${N} $*"; return; }; _ui_wrap "${R}✖${N} " "  " $(( $(ui_cols) - 4 )) "${R}ERROR${N} $*"; }
+warn() { (( UI_OPEN )) && { ui_row "${Y}▲ WARNING${N} $*"; return; }; _ui_wrap "${Y}▲${N} " "  " $(( $(ui_cols) - 4 )) "${Y}WARNING${N} $*"; }
+info() { (( UI_OPEN )) && { ui_row "${B}●${N} ${D}$*${N}"; return; }; _ui_wrap "${C}●${N} " "  " $(( $(ui_cols) - 4 )) "${D}$*${N}"; }
 
 _ui_strip() {   # -> _UI_PLAIN  (text without colour sequences)
     local s="$1"
@@ -3967,13 +3970,13 @@ _ui_wrap() {   # <first prefix> <next prefix> <width> <text>   word wrap; words 
     local first="$1" next="$2" room="$3" s word rest line="" len=0 wl carry="" start=""
     printf -v s '%b' "$4"
     _ui_strip "$s"
-    if (( ${#_UI_PLAIN} <= room )); then printf '%b%s\033[0m\n' "$first" "$s"; return; fi
+    if (( ${#_UI_PLAIN} <= room )); then printf '%s%b%s\033[0m\n' "$M" "$first" "$s"; return; fi
     local -a words=()
     read -ra words <<< "$s"
     for word in "${words[@]}"; do
         _ui_strip "$word"; wl=${#_UI_PLAIN}
         if (( len > 0 && len + 1 + wl > room )); then
-            printf '%b%s%s\033[0m\n' "$first" "$start" "$line"
+            printf '%s%b%s%s\033[0m\n' "$M" "$first" "$start" "$line"
             first="$next"; start="$carry"; line=""; len=0
         fi
         if (( len > 0 )); then line+=" $word"; len=$(( len + 1 + wl )); else line="$word"; len=$wl; fi
@@ -3983,12 +3986,12 @@ _ui_wrap() {   # <first prefix> <next prefix> <width> <text>   word wrap; words 
             rest="${rest#*"${BASH_REMATCH[0]}"}"
         done
     done
-    printf '%b%s%s\033[0m\n' "$first" "$start" "$line"
+    printf '%s%b%s%s\033[0m\n' "$M" "$first" "$start" "$line"
 }
-ui_note()  { (( UI_OPEN )) && { ui_row "${D}$*${N}"; return; }; _ui_wrap "  " "  " $(( $(ui_cols) - 2 )) "${D}$*${N}"; }
+ui_note()  { (( UI_OPEN )) && { ui_row "${D}$*${N}"; return; }; _ui_wrap "" "" $(( $(ui_cols) - 2 )) "${D}$*${N}"; }
 ui_title() { (( UI_HOLD )) || echo; _ui_box "$*"; }
 ui_sec()   { ui_sep; ui_row "${C}$*${N}"; }
-ui_head()  { ui_bot; printf ' %b▌%b %b%s%b\n' "$C" "$N" "$C_LABEL" "$1" "$N"; }
+ui_head()  { ui_bot; printf '%s%b▌%b %b%s%b\n' "$M" "$C" "$N" "$C_LABEL" "$1" "$N"; }
 ui_pill() {   # ui_pill <state>
     local s="${1,,}" col="$BG_OFF"
     case "$s" in
@@ -4012,13 +4015,13 @@ ui_trow() {    # <number> <name> <state or empty> <detail>
     (( UI_TN > 0 )) && ui_blank
     UI_TN=$(( UI_TN + 1 ))
     left="$(_ui_pad "$1" 4)$2"
-    if [[ -z "$3" ]]; then ui_row "${W}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}"
+    if [[ -z "$3" ]]; then ui_row "${C_NUM}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}"
     else
         pad=$(( room - ${#left} - ${#3} - 2 ))
         if (( pad >= 1 )); then
-            _ui_line "${W}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}$(printf '%*s' "$pad" '')$(ui_pill "$3")"
+            _ui_line "${C_NUM}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}$(printf '%*s' "$pad" '')$(ui_pill "$3")"
         else
-            ui_row "${W}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}"; ui_row "    $(ui_pill "$3")"
+            ui_row "${C_NUM}$(_ui_pad "$1" 4)${N}${C_ITEM}${2//\\/\\\\}${N}"; ui_row "    $(ui_pill "$3")"
         fi
     fi
     [[ -n "$4" ]] || return 0
@@ -4034,7 +4037,7 @@ ui_progress() {   # <done> <total>
     for (( i = 0; i < w; i++ )); do if (( i < f )); then on+="█"; else off+="░"; fi; done
     printf '%b[%b%s%b%s%b]%b %3d%%' "$BD" "$C" "$on" "$BD" "$off" "$BD" "$N" "$pct"
 }
-ui_phase() { ui_bot; echo; printf '  %b %s %b\n' "$BGC" "$1" "$N"; }
+ui_phase() { ui_bot; echo; printf '%s%b %s %b\n' "$M" "$BGC" "$1" "$N"; }
 tls_badge() {
     if [[ -z "$(get_domain)" ]] || ! has_tls; then printf '%b NO TLS %b' "$BG_BAD" "$N"
     elif fallback_active; then printf '%b TLS FALLBACK %b' "$BG_AMBER" "$N"
@@ -4083,13 +4086,14 @@ ui_cols() {
     [[ "$c" =~ ^[0-9]+$ ]] && (( c > 0 )) || c="${COLUMNS:-}"
     [[ "$c" =~ ^[0-9]+$ ]] && (( c > 0 )) || c="$(tput cols 2>/dev/null)"
     [[ "$c" =~ ^[0-9]+$ ]] || c=60
+    c=$(( c - ${#M} ))
     (( c > 48 )) && c=48
     (( c < 36 )) && c=36
     echo "$c"
 }
 _ui_dash() { local n="$1" s; (( n < 1 )) && return; printf -v s '%*s' "$n" ''; printf '%s' "${s// /─}"; }
 ui_hr()   { _ui_dash $(( $(ui_cols) - 4 )); }
-ui_rule() { printf " %b%s%b\n" "$BD" " $(ui_hr)" "$N"; }
+ui_rule() { printf "%s%b%s%b\n" "$M" "$BD" "$(ui_hr)" "$N"; }
 ui_top()  { ui_bot; echo; _ui_line_h "┌" "┐"; UI_OPEN=1; }
 ui_sep()  { if (( UI_OPEN )); then _ui_line_h "├" "┤"; fi; }
 ui_bot()  { if (( UI_OPEN && ! UI_HOLD )); then _ui_line_h "└" "┘"; UI_OPEN=0; fi; }
@@ -4101,7 +4105,7 @@ ui_pill_rgb() {   # one brand colour for every section (r;g;b)
 }
 ui_pill_top() { _ui_band "$1"; }
 ui_accent() {   # short red bar that closes a card
-    local s; printf -v s '%*s' 10 ''; printf '  %b%s%b\n' "$C" "${s// /━}" "$N"
+    local s; printf -v s '%*s' 10 ''; printf '%s%b%s%b\n' "$M" "$C" "${s// /━}" "$N"
 }
 _ui_line() {   # _ui_line <text with colour escapes>   wraps when too long
     local s l room=$(( ${UI_W:-$(ui_cols)} - 6 ))
@@ -4173,7 +4177,7 @@ _ui_menu() {   # "key:Label"... : two columns; a label too long for half takes i
     (( ${UI_W:-$(ui_cols)} < 40 )) && cw=0    # very narrow screens: one column
     for it in "$@"; do
         k="${it%%:*}"; l="${it#*:}"
-        printf -v cell '%b%2s.%b %b%s%b' "$C_BRAND" "$k" "$N" "$C_ITEM" "${l:0:room-4}" "$N"
+        printf -v cell '%b%2s.%b %b%s%b' "$C_NUM" "$k" "$N" "$C_ITEM" "${l:0:room-4}" "$N"
         if (( ${#l} + 4 < cw )); then
             if (( half )); then _ui_emit "${line}${cell}"; line=""; half=0
             else line="$cell$(printf '%*s' $(( cw - 4 - ${#l} )) '')"; half=1; fi
@@ -4200,13 +4204,13 @@ ui_opts() {   # ui_opts "@SECTION" "1:Label" ...
     _ui_menu "${group[@]}"
     _ui_emit ""
     printf -v k '%2s.' "${foot%%:*}"
-    _ui_emit "$(printf '%b%s %b%s' "$C_BRAND" "$k" "$C_ITEM" "${foot#*:}")"
+    _ui_emit "$(printf '%b%s %b%s' "$C_NUM" "$k" "$C_ITEM" "${foot#*:}")"
     UI_HOLD=0; ui_bot
 }
 
 ui_select() {   # "menu"/"0" = back, "exit"/"x" = shell (main menu only)
     UI_HOLD=0; ui_bot >&2
-    read -rp "$(printf '%b' "\n  ${ACCENT}❯${N} ")" "$1" || { echo; exit 0; }   # input closed
+    read -rp "$(printf '%b' "\n${M}${ACCENT}❯${N} ")" "$1" || { echo; exit 0; }   # input closed
     local _v="${!1}"
     _v="${_v//[[:space:]]/}"
     [[ "$_v" =~ ^0[0-9]$ ]] && _v="${_v#0}"
@@ -4215,11 +4219,11 @@ ui_select() {   # "menu"/"0" = back, "exit"/"x" = shell (main menu only)
 }
 ui_in() {     # ui_in "Label" VAR     (locals are prefixed so they never shadow VAR)
     ui_bot >&2
-    local __ui_p="  ${C}›${N} $1 ${ACCENT}❯${N} "
+    local __ui_p="${M}${C}›${N} $1 ${ACCENT}❯${N} "
     _ui_strip "$(printf '%b' "$__ui_p")"
     if (( ${#_UI_PLAIN} + 12 > $(ui_cols) )); then
-        _ui_wrap "  ${C}›${N} " "    " $(( $(ui_cols) - 4 )) "$1" >&2
-        __ui_p="  ${ACCENT}❯${N} "
+        _ui_wrap "${C}›${N} " "  " $(( $(ui_cols) - 4 )) "$1" >&2
+        __ui_p="${M}${ACCENT}❯${N} "
     fi
     read -rp "$(printf '%b' "$__ui_p")" "$2"
 }
@@ -4227,11 +4231,11 @@ ui_in() {     # ui_in "Label" VAR     (locals are prefixed so they never shadow 
 confirm() {
     ui_bot >&2
     local a
-    _ui_wrap "  ${Y}?${N} " "    " $(( $(ui_cols) - 4 )) "$1" >&2
-    read -rp "$(printf '%b' "    ${D}[y/N]${N} ${ACCENT}❯${N} ")" a
+    _ui_wrap "${Y}?${N} " "  " $(( $(ui_cols) - 4 )) "$1" >&2
+    read -rp "$(printf '%b' "${M}  ${D}[y/N]${N} ${ACCENT}❯${N} ")" a
     [[ "${a,,}" == "y" || "${a,,}" == "yes" ]]
 }
-pause() { ui_bot; echo; read -rp "$(printf '%b' "  ${D}↵ Press ENTER to continue${N} ")" _; }
+pause() { ui_bot; echo; read -rp "$(printf '%b' "${M}${D}↵ Press ENTER to continue${N} ")" _; }
 
 ui_rowr() { ui_raw "$*"; }
 ui_kv() {      # ui_kv <label> <value>
@@ -4244,7 +4248,10 @@ ui_kv() {      # ui_kv <label> <value>
         if [[ "$2" == *" "* ]]; then _ui_line "${C_VAL}${2//\\/\\\\}${N}"; else ui_raw "$2" "$C_VAL"; fi
     fi
 }
-ui_val()  { printf '%b%s%b\n' "$1" "$2" "$N"; }   # copy-ready: no border, no indent
+ui_val()  {   # copy-ready: no border, margin only
+    local l
+    while IFS= read -r l || [[ -n "$l" ]]; do printf '%s%b%s%b\n' "$M" "$1" "$l" "$N"; done <<< "$2"
+}
 
 # ============================================================================
 #  HAProxy front on 443 / 8443
@@ -4880,7 +4887,7 @@ msg_colors_pick() {
     ui_page "SERVER MESSAGE › COLORS"
     ui_title "COLORS"
     for i in "${!MSG_COLOR_NAMES[@]}"; do
-        _ui_line "${W}$(printf '%3s' "$((i+1))")${N} ${BD}▸${N} \033[${MSG_COLOR_ANSI[$i]}m${MSG_COLOR_NAMES[$i]}\033[0m"
+        _ui_line "${C_NUM}$(printf '%3s' "$((i+1))")${N} ${BD}▸${N} \033[${MSG_COLOR_ANSI[$i]}m${MSG_COLOR_NAMES[$i]}\033[0m"
     done
     ui_sep; ui_row "${D}  0 ▸ Back${N}"; ui_bot
     ui_select n
@@ -4912,10 +4919,10 @@ msg_edit_text() {   # line editor for the draft
             2) ui_in "Line number" n
                old="$(sed -n "${n}p" "$MSG_DIR/draft.txt" 2>/dev/null)"
                if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= $(wc -l < "$MSG_DIR/draft.txt") )); then
-                   read -e -i "$old" -rp $'  \001\e[0;38;5;75m\002❯\001\e[0m\002 ' new
+                   read -e -i "$old" -rp "${M}"$'\001'"$(printf '%b' "$C_PROMPT")"$'\002❯\001\e[0m\002 ' new
                    NEWL="$new" awk -v n="$n" 'NR==n{print ENVIRON["NEWL"]; next}1' "$MSG_DIR/draft.txt" > "$MSG_DIR/draft.tmp" && mv "$MSG_DIR/draft.tmp" "$MSG_DIR/draft.txt"
                else warn "No such line."; sleep 1; fi ;;
-            3) read -rp "$(printf '%b' "  ${ACCENT}❯${N} ")" new; printf '%s\n' "$new" >> "$MSG_DIR/draft.txt" ;;
+            3) read -rp "$(printf '%b' "${M}${ACCENT}❯${N} ")" new; printf '%s\n' "$new" >> "$MSG_DIR/draft.txt" ;;
             4) ui_in "Line number to delete" n
                if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= $(wc -l < "$MSG_DIR/draft.txt") )); then sed -i "${n}d" "$MSG_DIR/draft.txt"; else warn "No such line."; sleep 1; fi ;;
             menu) return ;;
@@ -5259,14 +5266,14 @@ live_online_menu() {
         for i in "${!ssh_rows[@]}"; do
             IFS='|' read -r pid user ip <<< "${ssh_rows[$i]}"
             n=$(( n + 1 ))
-            ui_row "${W}${n}.${N} ${BD}▸${N} ${C_ITEM}${user}${N}  ${D}pid ${pid} · ${ip}${N}"
+            ui_row "${C_NUM}${n}.${N} ${BD}▸${N} ${C_ITEM}${user}${N}  ${D}pid ${pid} · ${ip}${N}"
         done
         (( ${#ssh_rows[@]} )) || ui_row "${D}none${N}"
         ui_sec "XRAY USERS, last 2 min (${#x_rows[@]})"
         for i in "${!x_rows[@]}"; do
             IFS='|' read -r email ip <<< "${x_rows[$i]}"
             n=$(( n + 1 ))
-            ui_row "${W}${n}.${N} ${BD}▸${N} ${C_ITEM}${email}${N}  ${D}${ip}${N}"
+            ui_row "${C_NUM}${n}.${N} ${BD}▸${N} ${C_ITEM}${email}${N}  ${D}${ip}${N}"
         done
         (( ${#x_rows[@]} )) || ui_row "${D}none${N}"
         ui_sep; ui_row "${D}  0 ▸ Back${N}"; ui_bot
@@ -5403,7 +5410,7 @@ read_multiline() {   # -> REPLY_TEXT   (ENTER on an empty line, or END, finishes
     REPLY_TEXT=""
     ui_title "MESSAGE"; ui_kv "Finish" "empty line"; ui_bot
     while true; do
-        read -rp "$(printf '%b' "  ${ACCENT}❯${N} ")" line || break
+        read -rp "$(printf '%b' "${M}${ACCENT}❯${N} ")" line || break
         if [[ -z "$line" || "$line" == "END" ]]; then
             (( n == 0 )) && continue
             break
@@ -6532,7 +6539,7 @@ ovpn_apply() {   # ovpn_apply <mode> <key> : build first, switch over, roll back
            run_step "Routing (NAT)"                  ovpn_write_nat &&
            run_step "Opening firewall port"          ovpn_firewall open "$OVPN_PORT" "$OVPN_PORT" &&
            run_step "Starting UDP + TCP"             ovpn_start; }; then
-        journalctl -u eyad-openvpn@udp -u eyad-openvpn@tcp --no-pager -n 12 -o cat 2>/dev/null | cut -c1-110 | sed 's/^/      /'
+        journalctl -u eyad-openvpn@udp -u eyad-openvpn@tcp --no-pager -n 12 -o cat 2>/dev/null | cut -c1-110 | sed "s/^/$M      /"
         ovpn_rollback "$snap"; rm -rf "$snap"
         if ! ovpn_installed; then   # first install failed: leave no rules behind
             systemctl disable --now eyad-openvpn-nat >/dev/null 2>&1
@@ -9464,7 +9471,7 @@ eg_setup() {
     mkdir -p "$APP_DIR" /var/lib/eyadtech
     eg_write_core || return 1
     xray_log_perms
-    if [[ -f "$XRAY_CONF" ]]; then eg ensure-log || echo "Xray access log not enabled: Xray device limits will not work"; fi
+    if [[ -f "$XRAY_CONF" ]]; then eg ensure-log || echo "${M}Xray access log not enabled: Xray device limits will not work"; fi
     xray_logrotate_setup || echo "Xray log rotation not installed"
     # the old bash SSH limiter is replaced
     systemctl disable --now eyad-limiter >/dev/null 2>&1
@@ -9719,7 +9726,7 @@ reality_save() {   # sni private public shortid
 
 reality_ensure() {
     [[ -n "$(reality_get REALITY_PRIVATE_KEY)" && -n "$(reality_get REALITY_SHORT_ID)" ]] && return 0
-    reality_keys || { echo "xray x25519 failed"; return 1; }
+    reality_keys || { echo "${M}xray x25519 failed"; return 1; }
     reality_save "$REALITY_DEFAULT_SNI" "$R_PRIV" "$R_PUB" "$(openssl rand -hex 8)"
 }
 
