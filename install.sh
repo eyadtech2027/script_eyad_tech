@@ -19,19 +19,19 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ---------------------------- Colors ----------------------------------------
 # One palette for every screen. To re-theme, change the C_* values only.
-C_FRAME='\e[0;38;5;39m'                      # cyan: borders and header lines
-C_BRAND='\e[1;97m'                            # bold bright white: brand name and titles
-C_ACCENT='\e[0;38;5;141m'                     # soft violet: header dots
-C_NUM='\e[1;38;5;141m'                        # bold violet: menu and list numbers
-C_PROMPT='\e[1;38;5;141m'                     # bold violet: the prompt
-C_LABEL='\e[0;38;5;141m'                      # soft violet: info labels
-C_VAL='\e[0;38;5;159m'                        # light cyan: values, counters and notes
-C_ITEM='\e[0;38;5;117m'                       # sky blue: menu item names
+C_FRAME='\033[0;38;5;180m'                    # warm tan: borders and divider lines
+C_BRAND='\033[1;38;5;75m'                     # bold bright blue: brand name and titles
+C_ACCENT='\033[1;38;5;160m'                   # bold crimson: header dots
+C_NUM='\033[1;38;5;160m'                      # bold crimson: menu and list numbers
+C_PROMPT='\033[1;38;5;160m'                   # bold crimson: the prompt
+C_LABEL='\033[1;38;5;160m'                    # bold crimson: info labels
+C_VAL='\033[0;38;5;75m'                       # bright blue: values, counters and notes
+C_ITEM='\033[0;38;5;75m'                      # bright blue: menu item names
 C_OK='\e[0;38;5;82m'                          # bright green: active / OK status only
 C_EMPTY='\e[0;38;5;238m'                     # dark gray: empty part of the RAM / CPU bars
-N='\e[0m'; D="$C_VAL"
+N='\033[0m'; D="$C_VAL"
 M="  "                                        # left margin of every UI line
-R="$C_BRAND"                                 # errors: bold white with a cross, no red
+R="$C_BRAND"                                 # errors: bold blue with a cross
 W="$C_BRAND"; BD="$C_FRAME"; G="$C_OK"; ACCENT="$C_PROMPT"
 C="$C_VAL"; B="$C_ACCENT"; Y="$C_BRAND"; ACC="$ACCENT"; MUTED_R="$ACCENT"; HC=0
 BGC="$C_BRAND"; BG_BLUE="$C_FRAME"; BG_GOLD="$C_BRAND"; BG_WARN="$C_BRAND"; BG_AMBER="$C_BRAND"
@@ -1522,7 +1522,7 @@ dash_meter() {   # <label> <percent> <detail> : 10-cell bar; detail drops a line
     (( pct > 100 )) && pct=100
     f=$(( (pct + 5) / 10 ))     # nearest cell, 0-10
     for (( i = 0; i < 10; i++ )); do if (( i < f )); then on+="━"; else off+="─"; fi; done
-    printf -v row '%b%-7s: %b%s%b%s %b%2d%%' "$C_LABEL" "$label" "$C_FRAME" "$on" "$C_EMPTY" "$off" "$C_VAL" "$pct"
+    printf -v row '%b%-7s: %b%s%b%s %b%2d%%' "$C_LABEL" "$label" "$C_VAL" "$on" "$C_EMPTY" "$off" "$C_VAL" "$pct"
     if (( 24 + ${#detail} <= ${UI_W:-48} - 3 )); then      # 24 = label, bar and percent
         _ui_emit "$row $detail"
     else
