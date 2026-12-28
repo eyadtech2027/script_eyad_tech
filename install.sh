@@ -19,17 +19,18 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ---------------------------- Colors ----------------------------------------
 # One palette for every screen. To re-theme, change the C_* values only.
-C_FRAME='\e[38;5;39m'                       # frames and header lines
-C_BRAND='\e[1;97m'                          # brand name and menu numbers
-C_LABEL='\e[38;5;203m'                      # header dots, labels, warnings
-C_VAL='\e[38;5;86m'                         # values and counters
-C_ITEM='\e[38;5;117m'                       # menu item names
-C_OK='\e[1;32m'                             # active / OK status
-N='\e[0m'; D='\e[0;90m'
-R='\e[0;31m'                                # real errors only
-W="$C_BRAND"; BD="$C_FRAME"; G="$C_OK"; ACCENT="$C_FRAME"
-C="$C_VAL"; B="$C_FRAME"; Y="$C_LABEL"; M="$D"; ACC="$ACCENT"; MUTED_R="$ACCENT"; HC=0
-BGC="$C_FRAME"; BG_BLUE="$C_FRAME"; BG_GOLD="$C_LABEL"; BG_WARN="$C_LABEL"; BG_AMBER="$C_LABEL"
+C_FRAME='\e[0;38;5;240m'                     # slate: frames and header lines
+C_BRAND='\e[1;97m'                           # bright white: brand name and menu numbers
+C_ACCENT='\e[0;38;5;75m'                     # ice blue: header dots and prompt
+C_LABEL='\e[0;38;5;246m'                     # cool gray: info labels and notes
+C_VAL='\e[0;38;5;252m'                       # soft white: values and counters
+C_ITEM='\e[0;38;5;252m'                      # soft white: menu item names
+C_OK='\e[0;38;5;78m'                         # green: active / OK status only
+N='\e[0m'; D="$C_LABEL"
+R="$C_BRAND"                                 # errors: bold white with a cross, no red
+W="$C_BRAND"; BD="$C_FRAME"; G="$C_OK"; ACCENT="$C_ACCENT"
+C="$C_VAL"; B="$C_ACCENT"; Y="$C_BRAND"; M="$D"; ACC="$ACCENT"; MUTED_R="$ACCENT"; HC=0
+BGC="$C_BRAND"; BG_BLUE="$C_FRAME"; BG_GOLD="$C_BRAND"; BG_WARN="$C_BRAND"; BG_AMBER="$C_BRAND"
 BG_OK="$G"; BG_BAD="$R"; BG_OFF="$D"       # plain text, no background pills
 UI_OPEN=0; UI_HOLD=0; UI_MENU=0
 UI_W=""; UI_TN=0; UI_FOOT=""; CARD_HOST=""
@@ -1497,7 +1498,7 @@ dash_center() {   # <plain length> <text with colour codes>
 dash_header() {   # 3 lines: rule, brand, rule
     local hr; hr="$(_ui_dash "${UI_W:-48}")"
     printf '%b%s%b\n' "$C_FRAME" "$hr" "$N"
-    dash_center 27 "${C_LABEL}.:::::. ${C_BRAND}EYAD TECH ${C_LABEL}.:::::."
+    dash_center 27 "${C_ACCENT}.:::::. ${C_BRAND}EYAD TECH ${C_ACCENT}.:::::."
     printf '%b%s%b\n' "$C_FRAME" "$hr" "$N"
 }
 dash_kv() {   # <label> <value> : long values continue on the next line, never cut
@@ -1515,7 +1516,7 @@ dash_domain() {   # domain plus its TLS state
     local dom="$1" state col
     printf -v state '%b' "$(tls_badge)"; _ui_strip "$state"
     read -r state <<< "$_UI_PLAIN"
-    col="$C_LABEL"; [[ "$state" == "TLS OK" || "$state" == "ORIGIN TLS" ]] && col="$C_OK"
+    col="$C_BRAND"; [[ "$state" == "TLS OK" || "$state" == "ORIGIN TLS" ]] && col="$C_OK"
     if (( 9 + ${#dom} + ${#state} + 3 <= ${UI_W:-48} - 4 )); then
         _ui_emit "$(printf '%bDOMAIN : %b%s %b(%s)' "$C_LABEL" "$C_VAL" "$dom" "$col" "$state")"
     else
@@ -1525,7 +1526,7 @@ dash_domain() {   # domain plus its TLS state
 }
 dash_select() {   # VAR : prompt; accepts both "3" and "03"
     local _v
-    read -rp "$(printf '%b' "\n${C_BRAND}Select From Options ${C_FRAME}[ ${C_BRAND}0 - 12 / x ${C_FRAME}]${C_BRAND} : ${N}")" _v || { echo; exit 0; }
+    read -rp "$(printf '%b' "\n  ${ACCENT}❯${N} ")" _v || { echo; exit 0; }
     _v="${_v//[[:space:]]/}"
     case "${_v,,}" in menu|exit|x) _v="${_v,,}" ;; esac
     [[ "$_v" =~ ^0[0-9]$ ]] && _v="${_v#0}"
@@ -1566,10 +1567,6 @@ draw_header() {
              "8:OpenVPN XOR" "9:Hysteria v1.3" "10:Domain & SSL" "11:Server & Sec" \
              "12:PRO Tools" "x:Exit"
     _ui_line_h "└" "┘"; UI_OPEN=0
-
-    tag="EYAD TECH ${SCRIPT_VERSION}"
-    dash_center "${#tag}" "${C_BRAND}${tag}"
-    dash_center "${#tag}" "${C_FRAME}$(_ui_dash "${#tag}")"
 }
 _ui_meter() {   # <percent> <width>
     local i f=$(( $1 * $2 / 100 )) on="" off=""
@@ -2476,7 +2473,7 @@ ssh_bulk() {
         fi
     done
     echo; ui_title "CREATED"; ui_kv "Accounts" "$n"; ui_kv "Columns" "user | password | expires"; ui_bot
-    [[ -n "$out" ]] && { echo; ui_val "$W" "${out%$'\n'}"; }
+    [[ -n "$out" ]] && { echo; ui_val "$C_VAL" "${out%$'\n'}"; }
     echo
     if [[ -n "$out" ]] && confirm "Save to a root-only file?"; then
         f="$EXPORT_DIR/ssh-bulk-$(date +%F-%H%M).txt"
@@ -2931,7 +2928,7 @@ dm_expiry() {
         d="$(get_domain)"
         end="$(openssl x509 -enddate -noout -in "$c" | cut -d= -f2)"
         left=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
-        if (( left < 15 )); then ui_row "${C}▲ $d${N}"; else ui_row "${G}● $d${N}"; fi
+        if (( left < 15 )); then ui_row "${Y}▲ $d${N}"; else ui_row "${G}● $d${N}"; fi
         ui_kv "Expires" "$(date -d "$end" +%F)"
         ui_kv "Days left" "$left"
         ui_kv "Names" "$(openssl x509 -noout -ext subjectAltName -in "$c" 2>/dev/null | tail -1 | sed 's/DNS://g; s/^ *//')"
@@ -3860,7 +3857,7 @@ ui_blank() { _ui_emit ""; }
 ui_raw() {   # ui_raw <literal text> [colour]   command output: never interpreted, hard wrapped
     local t="$1" c room=$(( ${UI_W:-$(ui_cols)} - 6 ))
     _ui_strip "$t"; t="${_UI_PLAIN//$'\t'/ }"; t="${t//[[:cntrl:]]/}"
-    printf -v c '%b' "${2:-$W}"
+    printf -v c '%b' "${2:-$C_VAL}"
     while :; do
         _ui_emit "${c}${t:0:room}"; t="${t:room}"
         [[ -n "$t" ]] || break
@@ -3874,7 +3871,7 @@ ui_block() {   # <command> | ui_block "TITLE"
     ui_bot
 }
 COPY_L=(); COPY_V=()   # lines of the current card, for copy_menu
-ui_copyline() { echo; ui_head "$1"; ui_val "${3:-$W}" "$2"; [[ -n "$2" ]] && { COPY_L+=("$1"); COPY_V+=("$2"); }; }   # unbordered, copy-ready
+ui_copyline() { echo; ui_head "$1"; ui_val "${3:-$C_VAL}" "$2"; [[ -n "$2" ]] && { COPY_L+=("$1"); COPY_V+=("$2"); }; }   # unbordered, copy-ready
 copy_clip() { printf '\033]52;c;%s\a' "$(printf '%s' "$1" | base64 | tr -d '\n')"; }   # OSC 52: the terminal app sets the clipboard
 copy_menu() {   # type a number to copy that line; Enter leaves
     ui_bot >&2
@@ -3883,7 +3880,7 @@ copy_menu() {   # type a number to copy that line; Enter leaves
     echo
     for i in "${!COPY_L[@]}"; do printf '  %b%2d.%b %bCopy %s%b\n' "$C_BRAND" "$(( i + 1 ))" "$N" "$C_ITEM" "${COPY_L[i]}" "$N"; done
     printf '  %b a.%b %bCopy all%b\n' "$C_BRAND" "$N" "$C_ITEM" "$N"
-    while read -rp "  Copy number (Enter = done): " n; do
+    while read -rp "$(printf '%b' "  ${ACCENT}❯${N} ")" n; do
         case "$n" in
             "") break ;;
             a|A) all="$(for i in "${!COPY_L[@]}"; do printf '%s\n%s\n\n' "${COPY_L[i]}" "${COPY_V[i]}"; done)"
@@ -3911,7 +3908,7 @@ ui_domain() {   # DOMAIN row with its TLS badge, never wrapped mid-badge
     local dom="$1" state col room=$(( ${UI_W:-$(ui_cols)} - 6 ))
     printf -v state '%b' "$(tls_badge)"; _ui_strip "$state"
     read -r state <<< "$_UI_PLAIN"
-    col="$C_LABEL"; [[ "$state" == "TLS OK" || "$state" == "ORIGIN TLS" ]] && col="$C_OK"
+    col="$C_BRAND"; [[ "$state" == "TLS OK" || "$state" == "ORIGIN TLS" ]] && col="$C_OK"
     if (( 16 + ${#dom} + ${#state} <= room )); then
         _ui_line "${C_LABEL}$(_ui_pad "DOMAIN" "${UI_KV_W:-10}")${N} ${BD}:${N} ${C_VAL}${dom}${N} ${col}(${state})${N}"
     else
@@ -3991,7 +3988,7 @@ _ui_wrap() {   # <first prefix> <next prefix> <width> <text>   word wrap; words 
 ui_note()  { (( UI_OPEN )) && { ui_row "${D}$*${N}"; return; }; _ui_wrap "  " "  " $(( $(ui_cols) - 2 )) "${D}$*${N}"; }
 ui_title() { (( UI_HOLD )) || echo; _ui_box "$*"; }
 ui_sec()   { ui_sep; ui_row "${C}$*${N}"; }
-ui_head()  { ui_bot; printf ' %b▌%b %b%s%b\n' "$C" "$N" "$Y" "$1" "$N"; }
+ui_head()  { ui_bot; printf ' %b▌%b %b%s%b\n' "$C" "$N" "$C_LABEL" "$1" "$N"; }
 ui_pill() {   # ui_pill <state>
     local s="${1,,}" col="$BG_OFF"
     case "$s" in
@@ -4052,7 +4049,7 @@ ui_welcome() {   # first-boot screen
     os="$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")"
     _ui_size; clear
     ui_banner
-    ui_title "SETUP · ${SCRIPT_VERSION}"
+    ui_title "SETUP"
     ui_kv "OS" "${os:-unknown}"
     ui_kv "Kernel" "$(uname -r)"
     ui_kv "Arch" "$(uname -m)"
@@ -4222,7 +4219,7 @@ ui_in() {     # ui_in "Label" VAR     (locals are prefixed so they never shadow 
     _ui_strip "$(printf '%b' "$__ui_p")"
     if (( ${#_UI_PLAIN} + 12 > $(ui_cols) )); then
         _ui_wrap "  ${C}›${N} " "    " $(( $(ui_cols) - 4 )) "$1" >&2
-        __ui_p="  ${C}❯${N} "
+        __ui_p="  ${ACCENT}❯${N} "
     fi
     read -rp "$(printf '%b' "$__ui_p")" "$2"
 }
@@ -4883,7 +4880,7 @@ msg_colors_pick() {
     ui_page "SERVER MESSAGE › COLORS"
     ui_title "COLORS"
     for i in "${!MSG_COLOR_NAMES[@]}"; do
-        _ui_line "${C}$(printf '%3s' "$((i+1))")${N} ${BD}▸${N} \033[${MSG_COLOR_ANSI[$i]}m${MSG_COLOR_NAMES[$i]}\033[0m"
+        _ui_line "${W}$(printf '%3s' "$((i+1))")${N} ${BD}▸${N} \033[${MSG_COLOR_ANSI[$i]}m${MSG_COLOR_NAMES[$i]}\033[0m"
     done
     ui_sep; ui_row "${D}  0 ▸ Back${N}"; ui_bot
     ui_select n
@@ -4915,10 +4912,10 @@ msg_edit_text() {   # line editor for the draft
             2) ui_in "Line number" n
                old="$(sed -n "${n}p" "$MSG_DIR/draft.txt" 2>/dev/null)"
                if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= $(wc -l < "$MSG_DIR/draft.txt") )); then
-                   read -e -i "$old" -rp "  › " new
+                   read -e -i "$old" -rp $'  \001\e[0;38;5;75m\002❯\001\e[0m\002 ' new
                    NEWL="$new" awk -v n="$n" 'NR==n{print ENVIRON["NEWL"]; next}1' "$MSG_DIR/draft.txt" > "$MSG_DIR/draft.tmp" && mv "$MSG_DIR/draft.tmp" "$MSG_DIR/draft.txt"
                else warn "No such line."; sleep 1; fi ;;
-            3) read -rp "  › " new; printf '%s\n' "$new" >> "$MSG_DIR/draft.txt" ;;
+            3) read -rp "$(printf '%b' "  ${ACCENT}❯${N} ")" new; printf '%s\n' "$new" >> "$MSG_DIR/draft.txt" ;;
             4) ui_in "Line number to delete" n
                if [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= $(wc -l < "$MSG_DIR/draft.txt") )); then sed -i "${n}d" "$MSG_DIR/draft.txt"; else warn "No such line."; sleep 1; fi ;;
             menu) return ;;
@@ -5262,14 +5259,14 @@ live_online_menu() {
         for i in "${!ssh_rows[@]}"; do
             IFS='|' read -r pid user ip <<< "${ssh_rows[$i]}"
             n=$(( n + 1 ))
-            ui_row "${C}${n}${N} ${BD}▸${N} ${W}${user}${N}  ${D}pid ${pid} · ${ip}${N}"
+            ui_row "${W}${n}.${N} ${BD}▸${N} ${C_ITEM}${user}${N}  ${D}pid ${pid} · ${ip}${N}"
         done
         (( ${#ssh_rows[@]} )) || ui_row "${D}none${N}"
         ui_sec "XRAY USERS, last 2 min (${#x_rows[@]})"
         for i in "${!x_rows[@]}"; do
             IFS='|' read -r email ip <<< "${x_rows[$i]}"
             n=$(( n + 1 ))
-            ui_row "${C}${n}${N} ${BD}▸${N} ${W}${email}${N}  ${D}${ip}${N}"
+            ui_row "${W}${n}.${N} ${BD}▸${N} ${C_ITEM}${email}${N}  ${D}${ip}${N}"
         done
         (( ${#x_rows[@]} )) || ui_row "${D}none${N}"
         ui_sep; ui_row "${D}  0 ▸ Back${N}"; ui_bot
@@ -5406,7 +5403,7 @@ read_multiline() {   # -> REPLY_TEXT   (ENTER on an empty line, or END, finishes
     REPLY_TEXT=""
     ui_title "MESSAGE"; ui_kv "Finish" "empty line"; ui_bot
     while true; do
-        read -rp "$(printf '%b' "  ${C}✎${N} ")" line || break
+        read -rp "$(printf '%b' "  ${ACCENT}❯${N} ")" line || break
         if [[ -z "$line" || "$line" == "END" ]]; then
             (( n == 0 )) && continue
             break
