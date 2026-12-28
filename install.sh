@@ -1522,41 +1522,45 @@ sys_metrics() {   # -> CPU_PCT RAM_USED RAM_TOTAL LA1 LA2 LA3 UP_TEXT   (one awk
 }
 
 # ---------------------------- Main dashboard --------------------------------
-# Four colours only. Frame is 64 wide; it shrinks on narrower (phone) screens.
-_D_R='\e[1;31m'; _D_W='\e[1;97m'; _D_T='\e[0;37m'; _D_M='\e[0;90m'; _D_G='\e[1;32m'; _D_N='\e[0m'
+# Red, white, gray, green. Frame is 64 wide; it shrinks on narrower (phone) screens.
+_D_R='\e[1;31m'; _D_W='\e[1;97m'; _D_B='\e[0;37m'; _D_M='\e[0;90m'; _D_G='\e[1;32m'; _D_N='\e[0m'
 
-dash_row() {   # <text with colour codes> : borders stay aligned (ANSI ignored when padding)
+dash_row() {   # <text with colour codes> : 2-space padding, right border stays aligned
     local s pad
     printf -v s '%b' "$1"; _ui_strip "$s"
-    pad=$(( DW - 4 - ${#_UI_PLAIN} )); (( pad < 0 )) && pad=0
-    printf '%b│%b %s%b%*s %b│%b\n' "$_D_M" "$_D_N" "$s" "$_D_N" "$pad" '' "$_D_M" "$_D_N"
+    pad=$(( DW - 6 - ${#_UI_PLAIN} )); (( pad < 0 )) && pad=0
+    printf '%b│%b  %s%b%*s  %b│%b\n' "$_D_B" "$_D_N" "$s" "$_D_N" "$pad" '' "$_D_B" "$_D_N"
 }
 dash_edge() {   # <left> <right> [section title]
     local t="${3:-}" used=2
-    printf '%b%s' "$_D_M" "$1"
-    if [[ -n "$t" ]]; then printf '─ %b%s%b ' "$_D_W" "$t" "$_D_M"; used=$(( ${#t} + 5 )); fi
+    printf '%b%s' "$_D_B" "$1"
+    if [[ -n "$t" ]]; then printf '─ %b%s%b%b ' "$_D_R" "$t" "$_D_N" "$_D_B"; used=$(( ${#t} + 5 )); fi
     printf '%s%s%b\n' "$(_ui_dash $(( DW - used )))" "$2" "$_D_N"
 }
+dash_section() { dash_row ""; dash_edge "├" "┤" "$1"; }
 dash_center() {   # <plain length> <text with colour codes>
     local pad=$(( (DW - $1) / 2 )); (( pad < 0 )) && pad=0
     printf '%*s%b%b\n' "$pad" '' "$2" "$_D_N"
 }
 dash_header() {
-    local item line="" hr; hr="$(_ui_dash "$DW")"
-    printf '%b%s%b\n' "$_D_M" "$hr" "$_D_N"
-    dash_center 27 "${_D_W}.:::::. ${_D_R}EYAD TECH ${_D_W}.:::::."
-    printf '%b%s%b\n' "$_D_M" "$hr" "$_D_N"
+    local item line="" hr; hr="$(_ui_dash "$DW")"; hr="${hr//─/═}"
+    printf '%b%s%b\n\n' "$_D_R" "$hr" "$_D_N"
+    dash_center 27 "${_D_R}.:::::. ${_D_W}EYAD TECH ${_D_R}.:::::."
+    printf '\n%b%s%b\n' "$_D_R" "$hr" "$_D_N"
     for item in "SSH" "VLESS REALITY" "XHTTP" "HYSTERIA" "OPENVPN" "SLOWDNS" "UDP"; do
         if [[ -n "$line" ]] && (( ${#line} + 3 + ${#item} > DW )); then dash_center "${#line}" "${_D_M}${line}"; line=""; fi
         line+="${line:+ · }$item"
     done
     dash_center "${#line}" "${_D_M}${line}"
+    echo
 }
 dash_kv() {   # <label> <value> : long values continue on the next line, never cut
-    local label="$1" v="$2" room=$(( DW - 11 )) l
+    local label="$1" v="$2" room=$(( DW - 14 )) l
     while :; do
-        l="${v:0:room}"; v="${v:room}"
-        dash_row "${_D_M}$(_ui_pad "$label" 7)${_D_W}${l//\\/\\\\}"
+        l="${v:0:room}"
+        if (( ${#v} > room )) && [[ "$l" == *" "* ]]; then l="${l% *}"; fi   # break between words
+        v="${v:${#l}}"; v="${v# }"
+        dash_row "${_D_M}$(_ui_pad "$label" 8)${_D_W}${l//\\/\\\\}"
         [[ -n "$v" ]] || break
         label=""
     done
@@ -1567,25 +1571,26 @@ dash_domain() {   # domain plus its TLS state
     read -r state <<< "$_UI_PLAIN"
     col="$_D_R"; [[ "$state" == "TLS OK" || "$state" == "ORIGIN TLS" ]] && col="$_D_G"
     badge="${col}${state}"
-    if (( 7 + ${#dom} + 2 + ${#state} <= DW - 4 )); then
-        dash_row "${_D_M}DOMAIN ${_D_W}${dom}  ${badge}"
+    if (( 8 + ${#dom} + 2 + ${#state} <= DW - 6 )); then
+        dash_row "${_D_M}DOMAIN  ${_D_W}${dom}  ${badge}"
     else
-        dash_kv "DOMAIN" "$dom"; dash_row "       ${badge}"
+        dash_kv "DOMAIN" "$dom"; dash_row "        ${badge}"
     fi
 }
-dash_meter() {   # <label> <percent> <suffix>
-    local p="$2" w=$(( DW - 30 )) f i on="" off=""
-    (( w > 30 )) && w=30; (( w < 8 )) && w=8
+dash_meter() {   # <label> <percent> [detail]
+    local p="$2" w=$(( DW - 30 )) i f on="" off="" line
+    (( w > 20 )) && w=20; (( w < 8 )) && w=8
     (( p > 100 )) && p=100
     f=$(( p * w / 100 )); (( p > 0 && f == 0 )) && f=1
-    for (( i = 0; i < w; i++ )); do
-        if (( i < f )); then on+="━"; elif (( i == f && f > 0 )); then off+="╺"; else off+="─"; fi
-    done
-    dash_row "${_D_M}$(_ui_pad "$1" 7)${_D_R}${on}${_D_M}${off} ${_D_W}$(printf '%3s%%' "$p")${3:+  ${_D_M}$3}"
+    for (( i = 0; i < w; i++ )); do if (( i < f )); then on+="━"; else off+="─"; fi; done
+    line="${_D_M}$(_ui_pad "$1" 8)${_D_R}${on}${_D_N}${_D_M}${off} ${_D_W}$(printf '%3s%%' "$p")"
+    if [[ -z "$3" ]]; then dash_row "$line"
+    elif (( 8 + w + 5 + 2 + ${#3} <= DW - 6 )); then dash_row "${line}  ${_D_M}$3"
+    else dash_row "$line"; dash_row "        ${_D_M}$3"; fi
 }
 dash_grid() {   # <columns> <cell>... : equal-width columns
     local n="$1" cw cell s line="" i=0 pad; shift
-    cw=$(( (DW - 4) / n ))
+    cw=$(( (DW - 6) / n ))
     for cell in "$@"; do
         printf -v s '%b' "$cell"; _ui_strip "$s"
         pad=$(( cw - ${#_UI_PLAIN} )); (( pad < 0 )) && pad=0
@@ -1596,10 +1601,10 @@ dash_grid() {   # <columns> <cell>... : equal-width columns
 }
 dash_menu() {   # "number:Label"...
     local it k n=2; local -a cells=()
-    (( DW >= 50 )) || n=1
+    (( DW >= 52 )) || n=1
     for it in "$@"; do
         printf -v k '%02d' "${it%%:*}"
-        cells+=("${_D_M}[${_D_R}${k}${_D_M}] ${_D_T}${it#*:}")
+        cells+=("${_D_R}[${k}] ${_D_W}${it#*:}")
     done
     dash_grid "$n" "${cells[@]}"
 }
@@ -1627,32 +1632,34 @@ draw_header() {
     dash_header
     dash_edge "╭" "╮" "SYSTEM & HOST"
     os="${OS_NAME} · up ${UP_TEXT} · ${SCRIPT_VERSION}"
-    dash_row "${_D_T}${os:0:DW-4}"
+    if (( ${#os} <= DW - 6 )); then dash_row "${_D_W}${os}"
+    else dash_row "${_D_W}${OS_NAME:0:DW-6}"; dash_row "${_D_W}up ${UP_TEXT} · ${SCRIPT_VERSION}"; fi
+    dash_row ""
     dash_meter "CPU" "$CPU_PCT" ""
     dash_meter "RAM" "$ram" "${RAM_USED}/${RAM_TOTAL}M"
-    dash_row "${_D_M}LOAD   ${_D_T}${LA1}  ${LA2}  ${LA3}"
+    dash_row "${_D_M}LOAD    ${_D_W}${LA1}  ${LA2}  ${LA3}"
     dash_kv "IP" "$SERVER_IP"
     dash_domain "$dom"
     dash_kv "ISP" "$SERVER_ISP · $SERVER_CITY"
     dash_kv "OWNER" "$OWNER_NAME"
 
-    dash_edge "├" "┤" "ACTIVE ENGINES"
+    dash_section "ACTIVE ENGINES"
     mapfile -t states < <(systemctl is-active "${DASH_UNITS[@]}" 2>/dev/null)
     for i in "${!DASH_UNITS[@]}"; do SVC_STATE["${DASH_UNITS[i]}"]="${states[i]}"; done
     for spec in "SSH|ssh sshd" "SSH-WS|eyad-ws-ssh" "NGINX|nginx" "XRAY|xray" "HAPROXY|haproxy" \
-                "UDP-CUST|udp-custom udp_custom udpcustom" "SLOWDNS|eyad-slowdns" \
+                "UDP|udp-custom udp_custom udpcustom" "SLOWDNS|eyad-slowdns" \
                 "OPENVPN|eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp" \
                 "UDPGW|eyad-udpgw" "HYSTERIA|eyad-hysteria"; do
         IFS='|' read -r label units <<< "$spec"
         os="${_D_M}○ ${label}"
         for i in $units; do
-            [[ "${SVC_STATE[$i]}" == active ]] && { os="${_D_G}● ${_D_T}${label}"; break; }
+            [[ "${SVC_STATE[$i]}" == active ]] && { os="${_D_G}● ${_D_W}${label}"; break; }
         done
         cells+=("$os")
     done
     dash_grid $(( DW >= 64 ? 5 : (DW >= 40 ? 3 : 2) )) "${cells[@]}"
 
-    dash_edge "├" "┤" "PROTOCOLS & ACCOUNTS"
+    dash_section "PROTOCOLS & ACCOUNTS"
     read -r n_vm n_vl n_tr n_ss < <(jq -r '[("vmess-ws","vless-ws","trojan-ws","ss-ws") as $t
         | ([.inbounds[] | select(.tag==$t) | .settings.clients | length] | add // 0)] | join(" ")' "$XRAY_CONF" 2>/dev/null)
     dash_grid 3 "${_D_M}ONLINE ${_D_W}$(count_online)" "${_D_M}SSH    ${_D_W}$(count_ssh)" "${_D_M}VMESS  ${_D_W}${n_vm:-0}" \
@@ -1660,13 +1667,14 @@ draw_header() {
     dash_row ""
     dash_menu "0:Quick Create" "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks"
 
-    dash_edge "├" "┤" "TUNNEL & UDP ENGINES"
+    dash_section "TUNNEL & UDP ENGINES"
     dash_menu "6:UDP Custom" "7:SlowDNS" "8:OpenVPN XOR" "9:Hysteria v1.3.5"
 
-    dash_edge "├" "┤" "SYSTEM & PRO TOOLS"
+    dash_section "SYSTEM & PRO TOOLS"
     dash_menu "10:Domain & SSL" "11:Server & Security" "12:PRO TOOLS"
     dash_row ""
-    dash_row "${_D_M}[${_D_R}x${_D_M}]  ${_D_T}Exit"
+    dash_row "${_D_R}[x]  ${_D_W}Exit"
+    dash_row ""
     dash_edge "╰" "╯"
 }
 _ui_meter() {   # <percent> <width>
