@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v23"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v24"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -2316,6 +2316,7 @@ main() {
     case "$1" in
         --auto-backup|--tg-backup) pro_auto_backup; exit $? ;;
         --backup-now)      pro_manual_backup; exit $? ;;
+        --bot)             shift; bot_cli "$@"; exit $? ;;
         --watchdog)  pro_watchdog_run; exit 0 ;;
         --renew-ssl) pro_renew_ssl; exit $? ;;
         --daily-vip-maintenance) pro_daily_maintenance; exit $? ;;
@@ -3585,7 +3586,7 @@ tools_restart() {
     ui_select c
     case "$c" in
         1) s="xray" ;; 2) s="nginx" ;; 3) s="ssh" ;; 4) s="eyad-ws-ssh" ;;
-        5) s="xray nginx haproxy eyad-ws-ssh eyad-udpgw eyad-hysteria eyadtech-limiter eyadtech-tgbot" ;;
+        5) s="xray nginx haproxy eyad-ws-ssh eyad-udpgw eyad-hysteria eyadtech-limiter eyad-tgbot" ;;
         menu) return ;;
         *) warn "Invalid option"; pause; return ;;
     esac
@@ -6819,6 +6820,7 @@ pro_telegram_setup() {
     ui_bot
     ui_secret "Bot token${BOT_TOKEN:+ [saved]}" v; v="${v:-$BOT_TOKEN}"
     [[ "$v" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { err "Invalid bot token."; pause; return; }
+    [[ "$v" == "$BOT_TOKEN" ]] || rm -f "$APP_DIR/tg_offset"
     BOT_TOKEN="$v"
     ui_in "Chat ID${CHAT_ID:+ [$CHAT_ID]}" v; v="${v:-$CHAT_ID}"
     [[ "$v" =~ ^(-?[0-9]+|@[A-Za-z0-9_]{4,})$ ]] || { err "Invalid chat ID."; pause; return; }
@@ -6838,6 +6840,7 @@ pro_telegram_setup() {
     ask_num "Limit grace seconds" "${LIMIT_GRACE:-150}" 0 3600 || { pause; return; }
     LIMIT_GRACE="$NUM"
     pro_save_env
+    [[ "$CHAT_ID" =~ ^[1-9][0-9]{3,}$ ]] || warn "Control panel needs your numeric user ID (not a group or @name)."
     ok "Saved. Keep the backup password: a new VPS needs it."
     pro_schedule_write && ok "Automatic backup every 48 hours, sent only when something changed."
     confirm "Send a test message now?" && pro_test_message
@@ -7156,7 +7159,7 @@ pro_dns_reminder() {
     [[ -n "$(sdns_nshost)" ]] && ui_kv "NS host" "$(sdns_nshost)"
     [[ -d "$APP_DIR/openvpn" ]] && ! ovpn_modern && ui_kv "OpenVPN" "reinstall: 8 → 1"
     ui_bot
-    ui_copyline "RUN ON THE OLD VPS" "systemctl disable --now eyadtech-tgbot"
+    ui_copyline "RUN ON THE OLD VPS" "systemctl disable --now eyad-tgbot eyadtech-tgbot"
 }
 
 # ---------------------------------- SSL -------------------------------------
@@ -7225,7 +7228,7 @@ pro_ssh_unit() { if systemctl cat ssh.service >/dev/null 2>&1; then echo ssh; el
 pro_services() {    # installed AND wanted (enabled or running); a disabled service is left alone
     local s
     pro_ssh_unit
-    for s in eyad-ws-ssh nginx haproxy xray udp-custom eyad-slowdns stunnel4 eyadtech-limiter eyadtech-tgbot \
+    for s in eyad-ws-ssh nginx haproxy xray udp-custom eyad-slowdns stunnel4 eyadtech-limiter eyad-tgbot \
              eyad-udpgw eyad-hysteria eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp; do
         pro_has_unit "$s" || continue
         [[ "$s" == stunnel4 ]] && ! compgen -G "/etc/stunnel/*.conf" >/dev/null && continue
@@ -7491,7 +7494,7 @@ pro_ram_guard() {   # under 7 % free twice in a row: restart the heaviest VPN se
     if (( free >= 7 )); then rm -f "$mark"; return 0; fi
     [[ -f "$mark" ]] || { mkdir -p "$EG_STATE"; touch "$mark"; return 0; }
     pro_due ram 30 || return 0
-    for u in xray nginx haproxy eyad-ws-ssh udp-custom eyad-hysteria eyad-slowdns eyad-udpgw eyadtech-tgbot; do
+    for u in xray nginx haproxy eyad-ws-ssh udp-custom eyad-hysteria eyad-slowdns eyad-udpgw eyad-tgbot; do
         m="$(systemctl show -p MemoryCurrent --value "$u" 2>/dev/null)"
         [[ "$m" =~ ^[0-9]{1,15}$ ]] && (( m > max )) && { max=$m; top=$u; }
     done
@@ -7874,7 +7877,7 @@ tg_wait_forward() {     # -> TG_ID TG_NAME TG_FROM  (10 minutes, Ctrl+C cancels)
         if ! pro_tg_api getUpdates "${q[@]}" --data-urlencode "offset=$offset" --data-urlencode timeout=20; then
             (( stop )) && break
             if [[ "$PRO_TG_ERR" == *Conflict* ]] && (( ! warned )); then
-                warn "Another server is using this bot. On the OLD VPS run: systemctl stop eyadtech-tgbot"
+                warn "Another server is using this bot. On the OLD VPS run: systemctl stop eyad-tgbot"
                 warned=1
             elif [[ "$PRO_TG_ERR" == *Unauthorized* ]]; then
                 err "Wrong bot token."; break
@@ -7905,9 +7908,9 @@ tg_wait_forward() {     # -> TG_ID TG_NAME TG_FROM  (10 minutes, Ctrl+C cancels)
 tg_restore_forward() {  # method B
     local bot_was=0 got=0
     tg_ask_creds || { pause; return 1; }
-    if systemctl is-active --quiet eyadtech-tgbot 2>/dev/null; then bot_was=1; systemctl stop eyadtech-tgbot; fi
+    if systemctl is-active --quiet eyad-tgbot 2>/dev/null; then bot_was=1; systemctl stop eyad-tgbot; fi
     tg_wait_forward && got=1
-    (( bot_was )) && systemctl start eyadtech-tgbot
+    (( bot_was )) && systemctl start eyad-tgbot
     (( got )) || { pause; return 1; }
     ok "Received $TG_NAME from $TG_FROM"
     tg_download "$TG_ID" || { pause; return 1; }
@@ -7946,7 +7949,7 @@ pro_menu() {
     local c
     while true; do
         ui_menu_page "PRO TOOLS"
-        ui_opts "1:Telegram Bot & Encryption" "2:Send test message" "3:Encrypted backup / schedule" "4:Backup & Restore (.enc / token)" "5:Long-term SSL" "6:24/7 Port Watchdog" "7:Device limits" "8:Local Backup & Restore"
+        ui_opts "1:Telegram Bot & Encryption" "2:Send test message" "3:Encrypted backup / schedule" "4:Backup & Restore (.enc / token)" "5:Long-term SSL" "6:24/7 Port Watchdog" "7:Device limits" "8:Local Backup & Restore" "9:Telegram Control Panel"
         ui_select c
         case "$c" in
             1) pro_telegram_setup ;;
@@ -7957,6 +7960,7 @@ pro_menu() {
             6) pro_watchdog_menu ;;
             7) pro_limits_menu ;;
             8) backup_menu ;;
+            9) tgbot_menu ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -9082,14 +9086,6 @@ def send_document(path, caption=""):
         r.read()
 
 
-def panel():
-    send("🛠 <b>EYAD TECH</b>  <code>%s</code>" % html.escape(server_ip()), [
-        [("⚡ تجربة 1h", "pick:1h"), ("📅 أسبوع 7d", "pick:7d"), ("📆 شهر 30d", "pick:30d")],
-        [("🔄 تجديد حساب", "renewlist:0")],
-        [("📊 حالة السيرفر", "status:0")],
-        [("🔐 نسخة احتياطية الآن", "backup:0")]])
-
-
 PLANS = {"1h": ("trial", 1), "7d": ("week", 7), "30d": ("month", 30)}
 
 
@@ -9289,14 +9285,6 @@ def admin_action(action, proto, arg):
     return True
 
 
-def handle_message(msg):
-    if not authorised({"message": msg}):
-        return
-    words = str(msg.get("text", "")).split()
-    if words and words[0].split("@")[0].lower() in ("/menu", "/start"):
-        panel()
-
-
 def authorised(cq):
     chat = cq.get("message", {}).get("chat", {})
     want = env().get("CHAT_ID", "")
@@ -9343,33 +9331,6 @@ def handle(cq):
     api("editMessageText", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
                             "parse_mode": "HTML",
                             "text": html.escape(msg.get("text", "")) + "\n\n<b>%s</b>" % done})
-
-
-def bot_daemon():
-    offfile = APP + "/tg_offset"
-    while True:
-        if not (env().get("BOT_TOKEN") and env().get("CHAT_ID")):
-            time.sleep(30)
-            continue
-        try:
-            off = (read_lines(offfile) or ["0"])[0]
-            updates = api("getUpdates", {"offset": off, "timeout": 50,
-                                         "allowed_updates": json.dumps(["message", "callback_query"])}, timeout=70)
-            for u in updates or []:
-                write_lines(offfile, [str(u["update_id"] + 1)])
-                if "message" in u:
-                    try:
-                        handle_message(u["message"])
-                    except Exception as e:
-                        print("message: %s" % type(e).__name__, flush=True)
-                if "callback_query" in u:
-                    try:
-                        handle(u["callback_query"])
-                    except Exception as e:
-                        print("callback: %s" % type(e).__name__, flush=True)
-        except Exception as e:
-            print("bot: %s %s" % (type(e).__name__, getattr(e, "code", "")), flush=True)
-            time.sleep(10)
 
 
 def main(a):
@@ -9424,8 +9385,6 @@ def main(a):
         print(online_xray())
     elif cmd == "limiter":
         limiter_daemon()
-    elif cmd == "bot":
-        bot_daemon()
     else:
         raise Fail("unknown command")
 
@@ -9482,6 +9441,866 @@ EOF
     chmod 644 /etc/cron.d/eyadtech-xraylog
 }
 
+# ============================================================================
+#  TELEGRAM ADMIN CONTROL PANEL  -  bridge to the menu's own functions
+# ============================================================================
+EG_TGBOT="/usr/local/bin/eyad-tgbot.py"
+TGBOT_OFF="$APP_DIR/.tgbot_off"             # set by "Stop": upgrades and restores respect it
+
+bot_create() {   # <proto> <name> <days> <devices> <GB>   (SSH password on stdin)
+    local proto="$1" name="$2" days="$3" lim="$4" gb="$5" pw=""
+    [[ "$proto" =~ ^(ssh|vless|vmess|trojan|ss)$ ]] || { echo "Unknown protocol."; return 1; }
+    valid_name "$name" && [[ "$name" != -* ]] || { echo "Invalid username."; return 1; }
+    [[ "$days" =~ ^[0-9]{1,4}$ && "$lim" =~ ^[0-9]{1,6}$ && "$gb" =~ ^[0-9]{1,7}$ ]] || { echo "Invalid number."; return 1; }
+    if [[ "$proto" == ssh ]]; then
+        IFS= read -r pw
+        [[ -n "$pw" ]] || pw="$(rand_pass)"
+        id "$name" &>/dev/null && { echo "User already exists."; return 1; }
+        ssh_add_user "$name" "$pw" "$days" "$lim" >/dev/null || { echo "Failed to create the account."; return 1; }
+        eg quota-set ssh "$name" "$gb" >/dev/null 2>&1 || echo "Warning: data cap not saved."
+    else
+        [[ -f "$XRAY_CONF" ]] || { echo "Xray is not installed."; return 1; }
+        xray_user_exists "${proto}-ws" "${name}@${proto}" && { echo "User already exists."; return 1; }
+        grep -q "^${proto}|${name}|" "$DB_FILE" 2>/dev/null && { echo "'$name' is expired or suspended: renew or delete it."; return 1; }
+        xray_provision "$proto" "$name" "$days" "$lim" "$gb" || return 1
+    fi
+}
+
+bot_card() {     # <proto> <name> : plain-text credentials, also for suspended / expired accounts
+    local proto="$1" name="$2" secret
+    valid_name "$name" || return 1
+    if [[ "$proto" == ssh ]]; then
+        ssh_is_managed "$name" || { echo "User not found."; return 1; }
+        secret="$(ssh_acc_pass "$name")"
+        [[ -n "$secret" ]] || secret="(not stored: change it from the menu)"
+    else
+        secret="$(xray_get_secret "${proto}-ws" "${name}@${proto}")"
+        [[ -n "$secret" ]] || secret="$(jq -r --arg k "${proto}:${name}" '.[$k] | .id // .password // empty' "$APP_DIR/suspended_xray.json" 2>/dev/null)"
+        [[ -n "$secret" ]] || { echo "User not found."; return 1; }
+    fi
+    account_card "$proto" "$name" "$secret"
+}
+
+bot_engine_units() {
+    case "$1" in
+        udpc) udpc_installed && echo "udp-custom" ;;
+        sdns) sdns_installed && echo "eyad-slowdns-nat eyad-slowdns" ;;
+        ovpn) ovpn_installed && echo "$(ovpn_unit udp) $(ovpn_unit tcp)" ;;
+        hy)   hy_installed && echo "eyad-hysteria" ;;
+    esac
+}
+
+bot_engines() {  # key|installed|running
+    local k u units up
+    for k in udpc sdns ovpn hy; do
+        units="$(bot_engine_units "$k")"
+        if [[ -z "$units" ]]; then echo "$k|0|0"; continue; fi
+        up=1
+        for u in $units; do systemctl is-active --quiet "$u" 2>/dev/null || up=0; done
+        echo "$k|1|$up"
+    done
+}
+
+bot_engine() {   # <key> <start|stop|restart>
+    local units u
+    units="$(bot_engine_units "$1")"
+    [[ -n "$units" ]] || { echo "Not installed."; return 1; }
+    case "$2" in
+        stop)    # disabled as well, so the watchdog leaves it off
+            for u in $units; do systemctl disable --now "$u" >/dev/null 2>&1 || return 1; done ;;
+        start|restart)
+            case "$1" in
+                udpc) udpc_start ;;
+                sdns) sdns_start ;;
+                ovpn) ovpn_start ;;
+                hy)   systemctl enable eyad-hysteria >/dev/null 2>&1; systemctl restart eyad-hysteria && sleep 2 && systemctl is-active --quiet eyad-hysteria ;;
+            esac ;;
+        *) return 1 ;;
+    esac
+}
+
+bot_engine_info() {
+    case "$1" in
+        udpc) echo "Port     : $(udpc_port)"; echo "Login    : any SSH account" ;;
+        sdns) echo "NS       : $(sdns_ns)"; echo "Key      : $(sdns_pub)" ;;
+        ovpn) echo "UDP port : $(ovpn_port udp)"; echo "TCP port : $(ovpn_port tcp)"
+              echo "Scramble : $(ovpn_scramble_line | sed 's/^scramble //' | grep . || echo off)" ;;
+        hy)   hy_uri ;;
+    esac
+}
+
+bot_restart() {  # <service> : never restarts into a config that fails its test
+    local u="$1"
+    case "$u" in
+        xray)    xray_config_ok >/dev/null 2>&1 || { echo "Xray config test failed: not restarted."; return 1; } ;;
+        nginx)   nginx -t >/dev/null 2>&1 || { echo "Nginx config test failed: not restarted."; return 1; } ;;
+        haproxy) haproxy -c -q -f "$HAP_CFG" >/dev/null 2>&1 || { echo "HAProxy config test failed: not restarted."; return 1; } ;;
+        ssh)     sshd -t >/dev/null 2>&1 || { echo "sshd config test failed: not restarted."; return 1; }; u="$(pro_ssh_unit)" ;;
+        ovpn)    ovpn_installed || { echo "OpenVPN is not installed."; return 1; }
+                 ovpn_start || { echo "OpenVPN did not start."; return 1; }; return 0 ;;
+        eyad-ws-ssh|udp-custom|eyad-slowdns|eyad-hysteria|eyad-udpgw|eyadtech-limiter) ;;
+        *) echo "Unknown service."; return 1 ;;
+    esac
+    pro_has_unit "$u" || { echo "$u is not installed."; return 1; }
+    systemctl restart "$u" 2>/dev/null && sleep 1 && systemctl is-active --quiet "$u" || { echo "$u failed to restart."; return 1; }
+}
+
+bot_cli() {      # CLI: menu --bot <command> ...   (used only by the Telegram panel)
+    local cmd="$1"; shift
+    case "$cmd" in
+        create)      xray_db_sync >/dev/null 2>&1; bot_create "$@" ;;
+        card)        bot_card "$@" ;;
+        engines)     bot_engines ;;
+        engine)      bot_engine "$@" ;;
+        engine-info) bot_engine_info "$@" ;;
+        restart)     bot_restart "$@" ;;
+        *)           echo "Unknown command."; return 1 ;;
+    esac
+}
+
+tgbot_setup() {   # install / refresh the service; replaces the older button-only bot
+    command -v python3 >/dev/null 2>&1 || ensure_pkg python3 python3 || return 1
+    tgbot_write || return 1
+    systemctl disable --now eyadtech-tgbot >/dev/null 2>&1
+    rm -rf /etc/systemd/system/eyadtech-tgbot.service /etc/systemd/system/eyadtech-tgbot.service.d
+    eg_unit eyad-tgbot "EYAD TECH Telegram Admin Control Panel" "/usr/bin/python3 $EG_TGBOT" $'Restart=on-failure\nRestartSec=3'
+    systemctl daemon-reload
+    [[ -f "$TGBOT_OFF" ]] && return 0
+    systemctl enable eyad-tgbot >/dev/null 2>&1
+    systemctl restart eyad-tgbot
+}
+
+tgbot_edit() {    # token + Admin ID only; every other setting is kept
+    local v
+    pro_load_env
+    ui_secret "Bot token${BOT_TOKEN:+ [saved]}" v; v="${v//[[:space:]]/}"; v="${v:-$BOT_TOKEN}"
+    [[ "$v" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { err "Invalid bot token."; return 1; }
+    local old="$BOT_TOKEN"; BOT_TOKEN="$v"
+    pro_tg_api getMe || { err "Telegram: $PRO_TG_ERR"; return 1; }
+    ui_in "Admin ID (your numeric user ID)${CHAT_ID:+ [$CHAT_ID]}" v; v="${v:-$CHAT_ID}"
+    [[ "$v" =~ ^[1-9][0-9]{3,}$ ]] || { err "The Admin ID must be a positive number (not a group or @name)."; return 1; }
+    CHAT_ID="$v"
+    pro_save_env
+    [[ "$old" == "$BOT_TOKEN" ]] || rm -f "$APP_DIR/tg_offset"
+    ok "Saved."
+    [[ -f "$TGBOT_OFF" ]] || systemctl restart eyad-tgbot
+}
+
+tgbot_menu() {
+    local c st
+    while true; do
+        pro_load_env
+        ui_menu_page "PRO TOOLS › TELEGRAM CONTROL PANEL"
+        st="stopped"; systemctl is-active --quiet eyad-tgbot 2>/dev/null && st="running"
+        ui_title "STATUS"
+        ui_kv "Service" "$st"
+        ui_kv "Bot token" "${BOT_TOKEN:+saved}"
+        ui_kv "Admin ID" "${CHAT_ID:-not set}"
+        [[ "$CHAT_ID" =~ ^[1-9][0-9]{3,}$ ]] || ui_row "Set a numeric Admin ID: the panel is locked until then."
+        ui_bot
+        ui_opts "1:Start" "2:Stop" "3:Restart" "4:Edit Token & Admin ID" "5:Show log"
+        ui_select c
+        case "$c" in
+            1) rm -f "$TGBOT_OFF"; if tgbot_setup; then ok "Started. Send /menu to the bot."; else err "Could not start."; fi; pause ;;
+            2) touch "$TGBOT_OFF"; systemctl disable --now eyad-tgbot >/dev/null 2>&1; ok "Stopped. Alerts are still sent; their buttons wait until you start it."; pause ;;
+            3) rm -f "$TGBOT_OFF"; if tgbot_setup; then ok "Restarted."; else err "Restart failed."; fi; pause ;;
+            4) tgbot_edit; pause ;;
+            5) journalctl -u eyad-tgbot -n 20 --no-pager -o cat; pause ;;
+            menu) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
+tgbot_write() {
+    cat > "$EG_TGBOT.tmp" <<'EYADBOT_EOF'
+#!/usr/bin/env python3
+# EYAD TECH Telegram Admin Control Panel (standard library only).
+# Accounts, databases and alerts go through eyadtech-core.py and "menu --bot", the same code the Bash menu uses.
+import html, importlib.machinery, importlib.util, json, os, re, secrets, shutil, socket, subprocess, sys, time
+
+sys.dont_write_bytecode = True
+CORE_PATH = os.environ.get("EG_CORE", "/usr/local/bin/eyadtech-core.py")
+_loader = importlib.machinery.SourceFileLoader("eyadcore", CORE_PATH)
+core = importlib.util.module_from_spec(importlib.util.spec_from_loader("eyadcore", _loader))
+_loader.exec_module(core)
+
+PROTOS = ("ssh", "vmess", "vless", "trojan", "ss")
+LABEL = core.LABEL
+ENGINES = {"udpc": "UDP Custom", "sdns": "SlowDNS", "ovpn": "OpenVPN XOR", "hy": "Hysteria v1.3"}
+SERVICES = {"xray": "Xray", "nginx": "Nginx", "haproxy": "HAProxy", "ssh": "SSH", "eyad-ws-ssh": "SSH-WS",
+            "ovpn": "OpenVPN", "udp-custom": "UDP Custom", "eyad-slowdns": "SlowDNS",
+            "eyad-hysteria": "Hysteria", "eyad-udpgw": "UDPGW", "eyadtech-limiter": "Limiter"}
+# buttons on alerts and on the older panel: still handled by the core
+LEGACY = ("pick", "mk", "renewlist", "status", "backup", "renew7", "renew30", "resetquota", "info",
+          "reactivate", "delete")
+PAGE = 8
+CONFIRM_TTL = 60
+STATE = {}          # the one admin's create / renew wizard
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\x1b\][^\x07]*\x07")
+HOME = [("🏠 Main Menu", "m")]
+
+
+def esc(s):
+    return html.escape(str(s), quote=False)
+
+
+# ------------------------------- security -----------------------------------
+def admin_id():
+    """the configured Chat ID, only when it is a private-chat (positive numeric) ID"""
+    v = core.env().get("CHAT_ID", "").strip()
+    return v if re.fullmatch(r"[1-9][0-9]{3,}", v) else ""
+
+
+def is_admin(user, chat):
+    a = admin_id()
+    return bool(a) and str(user.get("id")) == a and str(chat.get("id")) == a and chat.get("type") == "private"
+
+
+# ------------------------------- telegram -----------------------------------
+def keyboard(rows):
+    return core.markup(rows)
+
+
+def send(text, rows=None):
+    p = {"chat_id": admin_id(), "parse_mode": "HTML", "text": text, "disable_web_page_preview": "true"}
+    if rows:
+        p["reply_markup"] = keyboard(rows)
+    return core.api("sendMessage", p)
+
+
+class Screen:
+    """one menu message, edited in place"""
+
+    def __init__(self, mid=None):
+        self.mid = mid
+
+    def show(self, text, rows):
+        if len(text) > 4000:
+            text = text[:text.rfind("\n", 0, 3900)] + "\n…"
+        if self.mid:
+            try:
+                core.api("editMessageText", {"chat_id": admin_id(), "message_id": self.mid, "parse_mode": "HTML",
+                                             "text": text, "reply_markup": keyboard(rows),
+                                             "disable_web_page_preview": "true"})
+                return
+            except Exception as e:
+                if "not modified" in api_error(e):
+                    return
+        self.mid = (send(text, rows) or {}).get("message_id")
+
+
+def api_error(e):
+    try:
+        return str(json.loads(e.read().decode()).get("description", ""))
+    except Exception:
+        return ""
+
+
+def delete_message(mid):
+    try:
+        core.api("deleteMessage", {"chat_id": admin_id(), "message_id": mid})
+    except Exception:
+        pass
+
+
+# ------------------------------- backend ------------------------------------
+def menu(*args, stdin=None, timeout=300):
+    """run the Bash script's own functions; returns (ok, text)"""
+    try:
+        r = subprocess.run([core.MENU, "--bot", *args], input=stdin if stdin is not None else "",
+                           capture_output=True, text=True, errors="replace", timeout=timeout,
+                           env=dict(os.environ, HOME="/root", TERM="dumb", LC_ALL="C.UTF-8"))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, type(e).__name__
+    out = ANSI.sub("", r.stdout).strip()
+    if r.returncode != 0:
+        out = (out + "\n" + ANSI.sub("", r.stderr)).strip()[-800:]
+    return r.returncode == 0, out
+
+
+def accounts(proto=None):
+    """[(proto, name, devices, status)] ; status: active | expired | suspended | limit | quota"""
+    return sorted((r for r in core.all_accounts() if proto in (None, r[0])), key=lambda r: r[1].lower())
+
+
+def find(proto, name):
+    return next((r for r in accounts(proto) if r[1] == name), None)
+
+
+def expiry_text(proto, name):
+    if proto == "ssh":
+        d = core.shadow_day(name)
+        return "never" if d is None else time.strftime("%Y-%m-%d", time.gmtime(d * 86400))
+    return core.xusers().get((proto, name), ["-"])[0]
+
+
+def bucket(proto, name, status):
+    if status == "expired" or core.is_expired(proto, name):
+        return "e"
+    return "a" if status == "active" else "s"
+
+
+# ------------------------------- account card -------------------------------
+def card_chunks(text):
+    """every link / value becomes its own tap-to-copy block"""
+    chunks, cur = [], ""
+    for line in text.split("\n"):
+        kv = re.match(r"^([A-Za-z][A-Za-z ]{0,10}?)\s*:\s(.+)$", line)
+        if "://" in line or "@" in line:
+            out = "<code>%s</code>" % esc(line)
+        elif kv:
+            out = "%s: <code>%s</code>" % (esc(kv.group(1)), esc(kv.group(2)))
+        else:
+            out = esc(line)
+        if cur and len(cur) + len(out) > 3500:
+            chunks.append(cur)
+            cur = ""
+        cur += out + "\n"
+    return chunks + [cur]
+
+
+def send_card(proto, name, title):
+    ok, text = menu("card", proto, name)
+    nav = [[("👤 Account", "!u:%s:%s" % (proto, name)), ("🏠 Main Menu", "!m")]]
+    if not ok:
+        return send("❌ Could not build the card:\n<code>%s</code>" % esc(text), nav)
+    chunks = card_chunks(text)
+    chunks[0] = "%s\n\n%s" % (title, chunks[0])
+    for i, c in enumerate(chunks):
+        send(c, nav if i == len(chunks) - 1 else None)
+
+
+# -------------------------------- screens -----------------------------------
+def main_menu(scr):
+    STATE.clear()
+    scr.show("🛠 <b>EYAD TECH — Admin Control Panel</b>\n<code>%s</code>" % esc(core.server_ip()), [
+        [("📊 Dashboard & Live Status", "d")],
+        [("⚡ Quick Create", "cm")],
+        [("🔑 SSH", "p:ssh"), ("🟣 VMess", "p:vmess"), ("🔵 VLESS", "p:vless")],
+        [("🐎 Trojan", "p:trojan"), ("🕶 Shadowsocks", "p:ss")],
+        [("🌐 Tunnel & UDP Engines", "e")],
+        [("🛠 Server & System", "s")]])
+
+
+def active(unit):
+    return core.run("systemctl", "is-active", "--quiet", unit).returncode == 0
+
+
+def engine_status():
+    ok, out = menu("engines")
+    res = {}
+    for line in out.split("\n") if ok else []:
+        p = line.split("|")
+        if len(p) == 3:
+            res[p[0]] = (p[1] == "1", p[2] == "1")
+    return res
+
+
+def state_icon(installed, running):
+    return "🟢 running" if running else ("🔴 stopped" if installed else "⚪ not installed")
+
+
+def os_name():
+    for line in core.read_lines("/etc/os-release"):
+        if line.startswith("PRETTY_NAME="):
+            return line.split("=", 1)[1].strip('"')
+    return "Linux"
+
+
+def cert_info():
+    pem = "/etc/eyadtech/ssl/fullchain.pem"
+    if not os.path.exists(pem):
+        return "no certificate"
+    r = core.run("openssl", "x509", "-noout", "-enddate", "-in", pem)
+    mode = (core.read_lines("/var/lib/eyadtech/ssl_mode") or ["unknown"])[0]
+    bad = core.run("openssl", "x509", "-checkend", "0", "-noout", "-in", pem).returncode != 0
+    return "%s %s, expires %s" % ("❌ EXPIRED" if bad else ("⚠️" if mode == "fallback" else "✅"), mode,
+                                  r.stdout.strip().replace("notAfter=", "") or "?")
+
+
+def dashboard(scr):
+    mem = {x.split(":")[0]: int(x.split()[1]) for x in core.read_lines("/proc/meminfo")}
+    total, used = mem["MemTotal"] // 1024, (mem["MemTotal"] - mem.get("MemAvailable", 0)) // 1024
+    up = int(float(core.read_lines("/proc/uptime")[0].split()[0]))
+    disk = shutil.disk_usage("/")
+    try:
+        online = subprocess.run([core.MENU, "--online-count"], capture_output=True, text=True,
+                                timeout=60).stdout.strip() or "?"
+    except (OSError, subprocess.TimeoutExpired):
+        online = "?"
+    rows = accounts()
+    counts = []
+    for p in PROTOS:
+        mine = [r for r in rows if r[0] == p]
+        exp = sum(1 for r in mine if bucket(r[0], r[1], r[3]) == "e")
+        counts.append("%s: <b>%d</b>%s" % (LABEL[p], len(mine), " (%d expired)" % exp if exp else ""))
+    eng = engine_status()
+    live = [n for u, n in (("xray", "Xray"), ("nginx", "Nginx"), ("haproxy", "HAProxy"),
+                           ("eyad-ws-ssh", "SSH-WS")) if active(u)]
+    live += [ENGINES[k] for k in ENGINES if eng.get(k, (False, False))[1]]
+    scr.show(
+        "📊 <b>Dashboard</b>  <i>%s</i>\n\n<b>OS:</b> %s\n<b>Uptime:</b> %dd %dh %dm\n<b>CPU:</b> %.0f%%\n"
+        "<b>RAM:</b> %d / %d MB\n<b>Disk:</b> %.1f / %.1f GB\n<b>Load:</b> %.2f %.2f %.2f\n"
+        "<b>IP:</b> <code>%s</code>\n<b>Domain:</b> <code>%s</code>\n<b>TLS:</b> %s\n"
+        "<b>Active engines:</b> %s\n<b>Online users:</b> %s\n\n<b>Accounts</b>\n%s" % (
+            time.strftime("%H:%M:%S"), esc(os_name()), up // 86400, up % 86400 // 3600, up % 3600 // 60,
+            core.cpu_percent(), used, total, disk.used / core.GIB, disk.total / core.GIB, *os.getloadavg(),
+            esc(core.server_ip()), esc(core.server_domain() or "none"), esc(cert_info()),
+            esc(", ".join(live) or "none"), esc(online), "\n".join(counts)),
+        [[("🔄 Refresh", "d")], HOME])
+
+
+def create_menu(scr):
+    STATE.clear()
+    scr.show("⚡ <b>Quick Create</b>\nPick a protocol, or a ready-made random account.", [
+        [("SSH", "c:ssh"), ("VMess", "c:vmess"), ("VLESS", "c:vless")],
+        [("Trojan", "c:trojan"), ("Shadowsocks", "c:ss")],
+        [("🎲 Trial 1h", "pick:1h"), ("🎲 7 days", "pick:7d"), ("🎲 30 days", "pick:30d")],
+        HOME])
+
+
+def manager(scr, proto):
+    STATE.clear()
+    rows = accounts(proto)
+    n = {"a": 0, "e": 0, "s": 0}
+    for r in rows:
+        n[bucket(r[0], r[1], r[3])] += 1
+    scr.show("<b>%s Manager</b>\n🟢 Active: %d\n🔴 Expired: %d\n⏸ Suspended: %d\n\n"
+             "Tap a user in the list to renew, suspend, delete or export." % (LABEL[proto], n["a"], n["e"], n["s"]), [
+                 [("➕ Create Account", "c:%s" % proto)],
+                 [("📋 All Users", "l:%s:all:0" % proto)],
+                 [("🟢 Active", "l:%s:a:0" % proto), ("🔴 Expired", "l:%s:e:0" % proto),
+                  ("⏸ Suspended", "l:%s:s:0" % proto)],
+                 HOME])
+
+
+def user_list(scr, proto, flt, page):
+    items = [(bucket(r[0], r[1], r[3]), r) for r in accounts(proto)]
+    items = [x for x in items if flt == "all" or x[0] == flt]
+    items.sort(key=lambda x: ("aes".index(x[0]), x[1][1].lower()))
+    page = max(0, min(page, (len(items) - 1) // PAGE))
+    part = items[page * PAGE:(page + 1) * PAGE]
+    titles = {"a": "🟢 ACTIVE", "e": "🔴 EXPIRED", "s": "⏸ SUSPENDED"}
+    text, last, kb = "<b>%s users</b> (%d) — page %d" % (LABEL[proto], len(items), page + 1), None, []
+    for b, r in part:
+        if b != last:
+            text += "\n\n<b>%s</b>" % titles[b]
+            last = b
+        text += "\n• <code>%s</code> — %s" % (esc(r[1]), expiry_text(proto, r[1]))
+        kb.append([("%s %s" % (titles[b][0], r[1]), "u:%s:%s" % (proto, r[1]))])
+    if not part:
+        text += "\n\nNo accounts here."
+    nav = ([("◀️", "l:%s:%s:%d" % (proto, flt, page - 1))] if page else []) + \
+          ([("▶️", "l:%s:%s:%d" % (proto, flt, page + 1))] if (page + 1) * PAGE < len(items) else [])
+    scr.show(text, kb + ([nav] if nav else []) + [[("⬅️ Back", "p:%s" % proto)] + HOME])
+
+
+def user_screen(scr, proto, name, note=""):
+    STATE.clear()
+    r = find(proto, name)
+    if not r:
+        return scr.show("%sAccount <code>%s</code> not found." % (note, esc(name)),
+                        [[("⬅️ Back", "p:%s" % proto)] + HOME])
+    b = bucket(proto, name, r[3])
+    q = core.quotas().get((proto, name), [0, 0])
+    status = {"a": "🟢 active", "e": "🔴 expired", "s": "⏸ %s" % r[3]}[b]
+    key = "%s:%s" % (proto, name)
+    kb = [[("♻️ Renew", "rn:" + key), ("🔗 Show / Export Link", "sl:" + key)]]
+    if b == "a":
+        kb.append([("⏸ Suspend", "sp:" + key), ("🗑 Delete", "dq:" + key)])
+    elif b == "s":
+        kb.append([("▶️ Resume", "rs:" + key), ("🗑 Delete", "dq:" + key)])
+    else:
+        kb.append([("🗑 Delete", "dq:" + key)])
+    if q[1]:
+        kb.append([("📦 Reset data usage", "qr:" + key)])
+    kb.append([("⬅️ Back", "l:%s:all:0" % proto)] + HOME)
+    scr.show("%s👤 <b>%s</b> · %s\n\n<b>Status:</b> %s\n<b>Expires:</b> %s\n<b>Devices:</b> %s\n"
+             "<b>Data:</b> %.2f / %s GB" % (note, esc(name), LABEL[proto], status, expiry_text(proto, name),
+                                            r[2] or "unlimited", q[1] / core.GIB, q[0] or "∞"), kb)
+
+
+# -------------------------------- wizard ------------------------------------
+STEPS = {"name": "Send the <b>username</b> (3-32: letters, numbers, _ -).",
+         "password": "Send a <b>password</b> (4-64 characters, no spaces), or tap Random.",
+         "days": "Duration in <b>days</b>? Tap or type a number.",
+         "devices": "<b>Device limit</b>? Tap or type a number (0 = unlimited).",
+         "gb": "<b>Data cap in GB</b>? Tap or type a number (0 = unlimited)."}
+CHOICES = {"password": [("🎲 Random", "rnd")],
+           "days": [("1", "1"), ("7", "7"), ("30", "30"), ("60", "60"), ("90", "90")],
+           "devices": [("1", "1"), ("2", "2"), ("3", "3"), ("∞", "0")],
+           "gb": [("∞", "0"), ("10", "10"), ("50", "50"), ("100", "100")]}
+RANGE = {"days": (1, 3650), "devices": (0, 100000), "gb": (0, 1000000)}
+
+
+def wizard(scr, error=""):
+    s = STATE
+    summary = "".join("\n%s: <code>%s</code>" % (k.title(), esc("••••" if k == "password" else s[k]))
+                      for k in ("name", "password", "days", "devices", "gb") if k in s)
+    head = "➕ <b>Create %s account</b>%s\n\n%s" % (LABEL[s["proto"]], summary,
+                                                  "⚠️ %s\n" % esc(error) if error else "")
+    cancel = [("⬅️ Back", "p:%s" % s["proto"])] + HOME
+    if s["step"] == "confirm":
+        return scr.show(head + "Create this account?", [[("✅ Create", "w:confirm:ok")], cancel])
+    row = [(t, "w:%s:%s" % (s["step"], v)) for t, v in CHOICES.get(s["step"], [])]
+    scr.show(head + STEPS[s["step"]], ([row] if row else []) + [cancel])
+
+
+def start_wizard(scr, proto):
+    STATE.clear()
+    STATE.update(kind="create", proto=proto, step="name", mid=scr.mid)
+    wizard(scr)
+    STATE["mid"] = scr.mid
+
+
+def wizard_input(scr, value):
+    s = STATE
+    step, proto = s["step"], s["proto"]
+    if step == "name":
+        if not core.NAME_RE.fullmatch(value) or value.startswith("-"):
+            return wizard(scr, "Invalid username.")
+        taken = find(proto, value) is not None
+        if proto == "ssh":
+            taken = taken or core.ssh_exists(value)
+        if taken:
+            return wizard(scr, "That username already exists. Renew or delete it, or choose another.")
+        s["name"], s["step"] = value, "password" if proto == "ssh" else "days"
+    elif step == "password":
+        if value == "rnd":
+            value = secrets.token_hex(5)
+        if not re.fullmatch(r"[A-Za-z0-9._@!#%+=:-]{4,64}", value):
+            return wizard(scr, "Use 4-64 letters, numbers or . _ @ ! # % + = : -")
+        s["password"], s["step"] = value, "days"
+    elif step in RANGE:
+        lo, hi = RANGE[step]
+        if not value.isdecimal() or not lo <= int(value) <= hi:
+            return wizard(scr, "Enter a number from %d to %d." % (lo, hi))
+        s[step] = int(value)
+        s["step"] = {"days": "devices", "devices": "gb", "gb": "confirm"}[step]
+    else:
+        return wizard(scr)
+    wizard(scr)
+
+
+def create(scr):
+    s = dict(STATE)
+    STATE.clear()                         # a second tap on "Create" does nothing
+    proto, name = s["proto"], s["name"]
+    scr.show("⏳ Creating <code>%s</code>…" % esc(name), [HOME])
+    ok, out = menu("create", proto, name, str(s["days"]), str(s["devices"]), str(s["gb"]),
+                   stdin=s.get("password", "") + "\n")
+    if not ok:
+        return scr.show("❌ <b>Not created</b>\n<code>%s</code>" % esc(out), [[("⬅️ Back", "p:%s" % proto)] + HOME])
+    delete_message(scr.mid)
+    send_card(proto, name, "✅ <b>%s account created</b>" % LABEL[proto])
+
+
+def do_renew(scr, proto, name, days):
+    scr.show("⏳ Renewing…", [HOME])
+    msg = core.renew(proto, name, days)
+    user_screen(scr, proto, name, "✅ %s\n\n" % esc(msg))
+
+
+# ------------------------------- engines ------------------------------------
+def engines(scr):
+    st = engine_status()
+    text = "🌐 <b>Tunnel & UDP Engines</b>\n\n" + "\n".join(
+        "<b>%s:</b> %s" % (v, state_icon(*st.get(k, (False, False)))) for k, v in ENGINES.items())
+    scr.show(text, [[("UDP Custom", "en:udpc"), ("SlowDNS", "en:sdns")],
+                    [("OpenVPN XOR", "en:ovpn"), ("Hysteria", "en:hy")],
+                    [("🔄 Refresh", "e")], HOME])
+
+
+def engine(scr, key, note=""):
+    installed, running = engine_status().get(key, (False, False))
+    info = menu("engine-info", key)[1] if installed else "Install it from the Bash menu."
+    text = "%s<b>%s:</b> %s\n\n%s" % (note, ENGINES[key], state_icon(installed, running),
+                                     card_chunks(info[:2500])[0])
+    kb = []
+    if installed:
+        kb.append([("▶️ Start", "ea:%s:start" % key), ("⏹ Stop", "eq:%s" % key),
+                   ("🔁 Restart", "ea:%s:restart" % key)])
+        if key == "ovpn":
+            kb.append([("📄 Send client files", "ovf")])
+    scr.show(text, kb + [[("⬅️ Back", "e")] + HOME])
+
+
+def engine_action(scr, key, action):
+    scr.show("⏳ %s: %s…" % (ENGINES[key], action), [HOME])
+    ok, out = menu("engine", key, action)
+    engine(scr, key, "✅ Done\n\n" if ok else "❌ Failed\n<code>%s</code>\n\n" % esc(out))
+
+
+def send_ovpn_files():
+    r = core.run(core.MENU, "--ovpn-export")
+    if r.returncode != 0:
+        raise core.Fail("OpenVPN export failed")
+    for path in r.stdout.split():
+        core.send_document(path, "OpenVPN XOR client (log in with an SSH account)")
+
+
+# -------------------------------- server ------------------------------------
+def server(scr, note=""):
+    scr.show(note + "🛠 <b>Server & System</b>", [
+        [("🔁 Restart a service", "sr")],
+        [("🔒 Domain & SSL", "ssl"), ("📈 Bandwidth", "bw")],
+        [("🔐 Backup now", "bk"), ("⚠️ Reboot VPS", "rb")],
+        HOME])
+
+
+def restart_list(scr, note=""):
+    items = [("%s" % v, "sx:" + k) for k, v in SERVICES.items()]
+    scr.show(note + "🔁 <b>Restart a service</b>",
+             [items[i:i + 3] for i in range(0, len(items), 3)] + [[("⬅️ Back", "s")] + HOME])
+
+
+def ssl_screen(scr):
+    d, ip = core.server_domain(), core.server_ip()
+    dns = "-"
+    if d:
+        try:
+            got = socket.gethostbyname(d)
+            dns = got + (" ✅ points here" if got == ip else " ⚠️ not this server (normal behind a CDN)")
+        except OSError:
+            dns = "❌ does not resolve"
+    scr.show("🔒 <b>Domain & SSL</b>\n\n<b>Domain:</b> <code>%s</code>\n<b>DNS:</b> %s\n<b>Server IP:</b> "
+             "<code>%s</code>\n<b>Certificate:</b> %s" % (esc(d or "none"), esc(dns), esc(ip), esc(cert_info())),
+             [[("🔄 Refresh", "ssl")], [("⬅️ Back", "s")] + HOME])
+
+
+def bandwidth(scr):
+    total, since = core.bw_tick()
+    top = sorted(core.quotas().items(), key=lambda kv: -kv[1][1])[:10]
+    lines = "\n".join("• <code>%s</code> (%s): %.2f GB" % (esc(n), LABEL.get(p, p), v[1] / core.GIB)
+                      for (p, n), v in top if v[1]) or "No per-user traffic recorded yet."
+    scr.show("📈 <b>Bandwidth</b>\n\n<b>Server:</b> %.2f GB in the last %.1f h\n\n<b>Top users</b>\n%s" % (
+        total / 1e9, (time.time() - since) / 3600, lines),
+        [[("🔄 Refresh", "bw")], [("⬅️ Back", "s")] + HOME])
+
+
+def confirm(scr, question, data, back):
+    scr.show("⚠️ %s\n<i>This button works for %d seconds.</i>" % (question, CONFIRM_TTL),
+             [[("✅ Yes, do it", "%s:%d" % (data, time.time()))], [("✖️ Cancel", back)] + HOME])
+
+
+def fresh(ts):
+    return ts.isdecimal() and 0 <= time.time() - int(ts) <= CONFIRM_TTL
+
+
+def reboot(scr):
+    scr.show("🔄 <b>Rebooting now.</b> You will get a message when the services are back.", [HOME])
+    core.write_file("/var/lib/eyadtech/reboot.pending", "%d\n" % time.time())
+    subprocess.Popen(["systemctl", "reboot"])
+
+
+# ------------------------------- routing ------------------------------------
+def route(scr, data):
+    p = data.split(":")
+    a, rest = p[0], p[1:]
+    if a != "w" and a != "c":
+        STATE.clear()
+    if a == "m":
+        return main_menu(scr)
+    if a == "d":
+        return dashboard(scr)
+    if a == "cm":
+        return create_menu(scr)
+    if a == "e":
+        return engines(scr)
+    if a == "s":
+        return server(scr)
+    if a == "sr":
+        return restart_list(scr)
+    if a == "ssl":
+        return ssl_screen(scr)
+    if a == "bw":
+        return bandwidth(scr)
+    if a == "rb":
+        return confirm(scr, "<b>Reboot the VPS?</b> All users disconnect.", "ry", "s")
+    if a == "ry" and len(rest) == 1:
+        return reboot(scr) if fresh(rest[0]) else server(scr, "⌛ Confirmation expired.\n\n")
+    if a == "bk":
+        subprocess.Popen([core.MENU, "--backup-now"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return server(scr, "🔐 Backup started. The file arrives in this chat.\n\n")
+    if a == "ovf":
+        return send_ovpn_files()
+    if a == "sx" and len(rest) == 1 and rest[0] in SERVICES:
+        scr.show("⏳ Restarting %s…" % SERVICES[rest[0]], [HOME])
+        ok, out = menu("restart", rest[0])
+        return restart_list(scr, ("✅ %s restarted\n\n" % SERVICES[rest[0]]) if ok else
+                            "❌ %s\n\n" % esc(out))
+    if a in ("en", "eq") and len(rest) == 1 and rest[0] in ENGINES:
+        if a == "en":
+            return engine(scr, rest[0])
+        return confirm(scr, "<b>Stop %s?</b> It stays off until you start it." % ENGINES[rest[0]],
+                       "ex:" + rest[0], "en:" + rest[0])
+    if a == "ex" and len(rest) == 2 and rest[0] in ENGINES:
+        return engine_action(scr, rest[0], "stop") if fresh(rest[1]) else engine(scr, rest[0], "⌛ Expired.\n\n")
+    if a == "ea" and len(rest) == 2 and rest[0] in ENGINES and rest[1] in ("start", "restart"):
+        return engine_action(scr, rest[0], rest[1])
+    if a == "w" and len(rest) == 2:
+        if STATE.get("kind") != "create" or STATE.get("step") != rest[0] or STATE.get("mid") != scr.mid:
+            return scr.show("This step is no longer active.", [HOME])
+        return create(scr) if rest[0] == "confirm" else wizard_input(scr, rest[1])
+
+    # everything below is about one protocol
+    if not rest or rest[0] not in PROTOS:
+        return main_menu(scr)
+    proto = rest[0]
+    if a == "p":
+        return manager(scr, proto)
+    if a == "c":
+        return start_wizard(scr, proto)
+    if a == "l" and len(rest) == 3 and rest[1] in ("all", "a", "e", "s") and rest[2].isdecimal():
+        return user_list(scr, proto, rest[1], int(rest[2]))
+
+    # ... or about one account
+    if len(rest) < 2 or not core.NAME_RE.fullmatch(rest[1]):
+        return main_menu(scr)
+    name = rest[1]
+    key = "%s:%s" % (proto, name)
+    if a == "u" or not find(proto, name):
+        return user_screen(scr, proto, name)
+    if a == "sl":
+        STATE.clear()
+        delete_message(scr.mid)
+        return send_card(proto, name, "🔗 <b>%s account</b>" % LABEL[proto])
+    if a == "rn":
+        STATE.update(kind="renew", proto=proto, name=name, mid=scr.mid)
+        return scr.show("♻️ <b>Renew %s</b> (%s)\nExpires: %s\nTap a duration or type the number of days.\n"
+                        "Same credentials; a suspended account is reactivated." % (
+                            esc(name), LABEL[proto], expiry_text(proto, name)),
+                        [[("+%d d" % d, "rd:%s:%d" % (key, d)) for d in (7, 30, 60, 90)],
+                         [("⬅️ Back", "u:" + key)] + HOME])
+    if a == "rd" and len(rest) == 3 and rest[2].isdecimal() and 1 <= int(rest[2]) <= 3650:
+        return do_renew(scr, proto, name, int(rest[2]))
+    if a == "sp":
+        core.suspend(proto, name, "suspended")
+        return user_screen(scr, proto, name, "⏸ Suspended.\n\n")
+    if a == "rs":
+        core.restore(proto, name)
+        return user_screen(scr, proto, name, "▶️ Resumed.\n\n")
+    if a == "qr":
+        core.quota_set(proto, name, reset=True)
+        return user_screen(scr, proto, name, "📦 Data usage reset.\n\n")
+    if a == "dq":
+        return confirm(scr, "<b>Delete %s</b> (%s) permanently?" % (esc(name), LABEL[proto]), "dx:" + key, "u:" + key)
+    if a == "dx" and len(rest) == 3:
+        if not fresh(rest[2]):
+            return user_screen(scr, proto, name, "⌛ Confirmation expired.\n\n")
+        core.delete(proto, name)
+        return scr.show("🗑 <code>%s</code> deleted." % esc(name), [[("⬅️ Back", "p:%s" % proto)] + HOME])
+    main_menu(scr)
+
+
+def on_callback(cq):
+    msg = cq.get("message") or {}
+    if not is_admin(cq.get("from") or {}, msg.get("chat") or {}):
+        return                                          # silent: no answer, no data
+    data = str(cq.get("data", ""))
+    if data.split(":")[0] in LEGACY:
+        return core.handle(cq)
+    try:
+        core.api("answerCallbackQuery", {"callback_query_id": cq["id"]})
+    except Exception:
+        pass
+    mid = msg.get("message_id")
+    if data.startswith("!"):                            # from a saved card: keep it, open a new menu
+        try:
+            core.api("editMessageReplyMarkup", {"chat_id": admin_id(), "message_id": mid})
+        except Exception:
+            pass
+        data, mid = data[1:], None
+    scr = Screen(mid)
+    try:
+        route(scr, data)
+    except Exception as e:
+        report(scr, e)
+
+
+def on_message(msg):
+    if not is_admin(msg.get("from") or {}, msg.get("chat") or {}):
+        return
+    text = str(msg.get("text", "")).strip()
+    if not text:
+        return
+    cmd = text.split()[0].split("@")[0].lower()
+    if cmd in ("/start", "/menu", "/cancel"):
+        return main_menu(Screen())
+    if not STATE:
+        return main_menu(Screen())
+    delete_message(msg.get("message_id"))               # keeps the chat clean, passwords included
+    scr = Screen(STATE.get("mid"))
+    try:
+        if STATE["kind"] == "create":
+            wizard_input(scr, text)
+            if STATE:
+                STATE["mid"] = scr.mid
+        elif text.isdecimal() and 1 <= int(text) <= 3650:
+            proto, name = STATE["proto"], STATE["name"]
+            STATE.clear()
+            do_renew(scr, proto, name, int(text))
+        else:
+            send("Type a number of days from 1 to 3650.")
+    except Exception as e:
+        report(scr, e)
+
+
+def report(scr, e):
+    STATE.clear()
+    reason = str(e) if isinstance(e, core.Fail) else type(e).__name__
+    print("error: %s" % reason, flush=True)
+    scr.show("❌ %s" % esc(reason), [HOME])
+
+
+def main():
+    core.migrate()
+    offfile = core.APP + "/tg_offset"
+    token, warned = None, False
+    while True:
+        try:
+            conf = core.env()
+            if not conf.get("BOT_TOKEN") or not admin_id():
+                if not warned:
+                    print("waiting: set a bot token and a numeric private Admin ID (menu > PRO TOOLS > 9)", flush=True)
+                    warned = True
+                time.sleep(15)
+                continue
+            if token != conf["BOT_TOKEN"]:
+                token, warned = conf["BOT_TOKEN"], False
+                try:
+                    core.api("setMyCommands", {"commands": json.dumps(
+                        [{"command": "menu", "description": "Open the control panel"}]),
+                        "scope": json.dumps({"type": "chat", "chat_id": int(admin_id())})})
+                except Exception:
+                    pass
+            off = (core.read_lines(offfile) or ["0"])[0]
+            updates = core.api("getUpdates", {"offset": off, "timeout": 50,
+                                              "allowed_updates": json.dumps(["message", "callback_query"])},
+                               timeout=70)
+            for u in updates or []:
+                core.write_lines(offfile, [str(u["update_id"] + 1)])   # first: a reboot is never replayed
+                try:
+                    if "message" in u:
+                        on_message(u["message"])
+                    elif "callback_query" in u:
+                        on_callback(u["callback_query"])
+                except Exception as e:
+                    print("update failed: %s" % type(e).__name__, flush=True)
+        except Exception as e:
+            print("bot: %s %s" % (type(e).__name__, getattr(e, "code", "")), flush=True)
+            time.sleep(10)
+
+
+if __name__ == "__main__":
+    main()
+EYADBOT_EOF
+    [[ -s "$EG_TGBOT.tmp" ]] || return 1
+    chmod 700 "$EG_TGBOT.tmp"; mv -f "$EG_TGBOT.tmp" "$EG_TGBOT"
+}
+
 eg_setup() {
     mkdir -p "$APP_DIR" /var/lib/eyadtech
     eg_write_core || return 1
@@ -9493,11 +10312,11 @@ eg_setup() {
     rm -f /etc/systemd/system/eyad-limiter.service /usr/local/bin/eyad-limiter.sh
     rm -rf /etc/systemd/system/eyad-limiter.service.d
     eg_unit eyadtech-limiter "EYAD TECH device limiter" "/usr/bin/python3 $EG_CORE limiter"
-    eg_unit eyadtech-tgbot   "EYAD TECH Telegram bot"   "/usr/bin/python3 $EG_CORE bot"
     eg_unit eyadtech-postboot "EYAD TECH post-reboot confirmation" "/usr/local/bin/menu --post-boot" "Restart=no"
     systemctl daemon-reload
-    systemctl enable eyadtech-limiter eyadtech-tgbot eyadtech-postboot >/dev/null 2>&1
-    systemctl restart eyadtech-limiter eyadtech-tgbot
+    systemctl enable eyadtech-limiter eyadtech-postboot >/dev/null 2>&1
+    systemctl restart eyadtech-limiter
+    tgbot_setup || echo "Telegram control panel not started (PRO TOOLS -> 9)"
 }
 
 eg_haproxy_sync() {     # Nginx:8081 expects the PROXY header, so HAProxy must send it
