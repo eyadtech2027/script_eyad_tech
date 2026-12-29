@@ -957,7 +957,7 @@ ask_install_domain() {
             ui_in "Domain" d || { err "No input."; exit 1; }
         fi
         d="$(clean_domain "$d")"
-        if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; break; fi
+        if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; mkdir -p "$APP_DIR" && echo "$d" > "$DOMAIN_FILE"; break; fi
     done
     INSTALL_EMAIL=""
     echo
@@ -1480,7 +1480,10 @@ full_install() {
     if ! run_step "Nginx + SSL certificate" issue_ssl "$INSTALL_DOMAIN" "$INSTALL_EMAIL"; then
         if ! ssl_fail_hint; then warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE" | sed "s/^/$M/"; fi
     fi
-    fallback_active && warn "No trusted certificate yet: the emergency certificate is active, retried hourly."
+    if fallback_active; then                       # one immediate retry once Nginx and HAProxy hold 80 and 443
+        ssl_ports_listening && ssl_retry_run >>"$LOG_FILE" 2>&1
+        fallback_active && warn "No trusted certificate yet: the emergency certificate is active, retried hourly."
+    fi
     if ! udp_available || ! udpc_installed; then
         run_step "UDP Custom (HTTP Custom)" udpc_auto_install || { warn "UDP Custom skipped - retry from menu → 6."; tail -n 5 "$LOG_FILE" | cut -c1-110 | sed "s/^/$M      /"; }
     fi
@@ -2091,8 +2094,12 @@ legacy_backup() {   # everything the purge can touch, verified, before anything 
     for p in etc/x-ui etc/x-ui-english etc/xray usr/local/etc/xray etc/v2ray usr/local/etc/v2ray \
              etc/nginx/nginx.conf etc/nginx/conf.d etc/nginx/sites-enabled etc/nginx/sites-available etc/haproxy \
              etc/stunnel etc/dropbear etc/systemd/system etc/cron.d etc/crontab var/spool/cron/crontabs \
-             usr/local/bin/menu usr/bin/menu; do
+             usr/local/bin/menu usr/bin/menu bin/menu usr/sbin/menu etc/profile etc/bash.bashrc root/.bashrc root/.profile; do
         [[ -e "/$p" ]] && paths+=("$p")
+    done
+    for p in /etc/ADMcgh /etc/ADM-MANAGER /etc/newadm /etc/vpsmanager /etc/gerenciar /etc/chumo* \
+             /etc/nginx/snippets /etc/apache2 /etc/caddy /etc/lighttpd; do
+        [[ -e "$p" ]] && paths+=("${p#/}")
     done
     (( ${#paths[@]} )) || paths=(etc/hostname)
     ( umask 077; tar -czf "$LEGACY_TAR" -C / "${paths[@]}" 2>>"$LOG_FILE" )
@@ -2262,9 +2269,27 @@ legacy_ssh_safe() {   # the purge stops dropbear / sslh / stunnel: the admin mus
     ss -Htlnp "sport = :$port" 2>/dev/null | grep -qE '"(sshd|systemd)"'
 }
 
+EYAD_PORTS="80 443 8080 8081 8443 8444 8880 8885 2052 2082 2086 2095 7100 7200 7300 10001 10002 10003 10004 10005 10006 10007 10085 5300 5667 36712 1194"
+
+purge_conflicting_ports() {   # kill whatever still holds a port EYAD TECH needs; never sshd, systemd, eyad*, or the SSH port
+    local port line pid name keep
+    keep="$(ssh_ports)"
+    for port in $EYAD_PORTS; do
+        grep -qx "$port" <<<"$keep" && continue
+        while IFS= read -r line; do
+            pid="$(grep -oE 'pid=[0-9]+' <<<"$line" | head -1 | cut -d= -f2)"
+            name="$(grep -oE '\(\("[^"]+"' <<<"$line" | head -1 | tr -d '("')"
+            [[ -n "$pid" && "$pid" != "$$" ]] || continue
+            case "$name" in sshd|sshd-*|systemd*|eyad*) continue ;; esac
+            kill -9 "$pid" >>"$LOG_FILE" 2>&1
+        done < <(ss -Htulpn "( sport = :$port )" 2>/dev/null)
+    done
+    sleep 1
+}
+
 legacy_purge() {
     local u f
-    for u in x-ui 3x-ui v2ray v2ray@ dropbear stunnel4 sslh squid ws-epro ws-dropbear ws-openssh ws-stunnel trojan-go \
+    for u in x-ui 3x-ui v2ray v2ray@ dropbear stunnel4 sslh squid apache2 caddy lighttpd ws-epro ws-dropbear ws-openssh ws-stunnel trojan-go \
              badvpn-udpgw udp-mini xray xray@ udp-custom udp-request zivpn hysteria hysteria-server client-sldns server-sldns \
              $(systemctl list-unit-files --no-legend 'ohp*' 2>/dev/null | awk '{sub(/\.service$/, "", $1); print $1}'); do
         [[ "$u" == eyad* ]] && continue
@@ -2272,9 +2297,17 @@ legacy_purge() {
         rm -rf "/etc/systemd/system/$u.service" "/etc/systemd/system/$u.service.d"
     done
     systemctl stop nginx haproxy >>"$LOG_FILE" 2>&1
+    purge_conflicting_ports
     rm -rf /usr/local/x-ui /etc/x-ui /etc/v2ray /usr/local/etc/v2ray /etc/dropbear
+    rm -rf /etc/ADMcgh /etc/ADM-MANAGER /etc/newadm /etc/vpsmanager /etc/gerenciar
+    for d in /etc/chumo*; do [[ -e "$d" ]] && rm -rf "$d"; done
     rm -f /usr/local/bin/x-ui /usr/bin/x-ui /usr/local/bin/v2ray /usr/local/bin/xray /usr/local/etc/xray/config.json
-    for f in /usr/bin/menu /usr/local/bin/menu; do [[ "$f" -ef "$0" ]] || rm -f "$f"; done
+    for f in /bin/menu /usr/bin/menu /usr/sbin/menu /usr/local/bin/menu; do [[ "$f" -ef "$0" ]] || rm -f "$f"; done
+    for f in /root/.bashrc /root/.profile /etc/profile /etc/bash.bashrc; do   # legacy auto-launch lines (backed up above)
+        [[ -f "$f" ]] || continue
+        sed -i -E '/eyadtech|EYAD/! { /^[[:space:]]*((\/[^[:space:]]*\/)?(menu|chumo|adm))([[:space:]]|;|&|$)|ADMcgh|chumo/d }' "$f"
+    done
+    hash -r 2>/dev/null
     # only cron files that belong to a VPN script; system and eyadtech files are never touched
     for f in /etc/cron.d/*; do
         [[ -f "$f" ]] || continue
@@ -2283,7 +2316,32 @@ legacy_purge() {
             || [[ "${f##*/}" == xp* ]] || continue
         rm -f "$f"
     done
-    rm -f /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/*
+    rm -f /etc/nginx/conf.d/*.conf /etc/nginx/sites-enabled/* /etc/nginx/sites-available/default \
+          /etc/nginx/snippets/tls-router-proxy.conf
+    if command -v nginx >/dev/null 2>&1 && [[ -d /etc/nginx ]]; then   # clean main config: no legacy listen 443 or stream{}
+        mkdir -p /etc/nginx/conf.d
+        cat > /etc/nginx/nginx.conf <<'NGXEOF'
+user www-data;
+worker_processes auto;
+pid /run/nginx.pid;
+worker_rlimit_nofile 65535;
+
+events {
+    worker_connections 8192;
+}
+
+http {
+    sendfile on;
+    tcp_nopush on;
+    types_hash_max_size 2048;
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+    access_log /var/log/nginx/access.log;
+    error_log /var/log/nginx/error.log;
+    include /etc/nginx/conf.d/*.conf;
+}
+NGXEOF
+    fi
     systemctl daemon-reload
     systemctl is-active --quiet ssh sshd ssh.socket 2>/dev/null || systemctl start ssh >>"$LOG_FILE" 2>&1
 }
@@ -5631,7 +5689,14 @@ haproxy_apply() {   # (re)build the TLS front end; never leaves 443 closed when 
     if [[ -f "$APP_DIR/.tls_fallback" ]]; then       # free port 443 before HAProxy tries to bind it
         rm -f "$APP_DIR/.tls_fallback"; write_nginx_conf "${names:-_}" >/dev/null 2>&1
     fi
-    _haproxy_try && return 0
+    if _haproxy_try; then
+        rm -f "$APP_DIR/.tls_fallback"                 # HAProxy owns 443 now
+        if grep -qE 'listen (\[::\]:)?443' "$NGINX_CONF" 2>/dev/null; then
+            write_nginx_conf "${names:-_}" >/dev/null 2>&1
+            nginx_apply >/dev/null 2>&1
+        fi
+        return 0
+    fi
     systemctl stop haproxy >/dev/null 2>&1           # HAProxy unusable: keep TLS + WebSocket alive via Nginx
     touch "$APP_DIR/.tls_fallback"
     write_nginx_conf "${names:-_}" >/dev/null 2>&1
@@ -5646,6 +5711,14 @@ haproxy_apply() {   # (re)build the TLS front end; never leaves 443 closed when 
 SSL_RETRY_CRON="/etc/cron.d/eyadtech-ssl-retry"
 
 fallback_active() { [[ "$(ssl_mode)" == fallback ]]; }
+ssl_ports_listening() {   # up to 30 s for 80 and 443
+    local i
+    for i in $(seq 1 15); do
+        ss -Htln '( sport = :80 )' 2>/dev/null | grep -q . && ss -Htln '( sport = :443 )' 2>/dev/null | grep -q . && return 0
+        sleep 2
+    done
+    return 1
+}
 pem_cert_active() { { origin_active || fallback_active; } && [[ -s "$HAP_PEM" ]]; }
 
 pem_perms() { chmod 600 "$HAP_PEM" "$SSL_KEY" 2>/dev/null; return 0; }
@@ -10807,8 +10880,20 @@ udpgw_build() {   # skipped when the binary is already there
     return $rc
 }
 
+udpgw_free_ports() {   # legacy badvpn / udpgw still on 7100/7200/7300 would block eyad-udpgw
+    local port pid
+    for port in 7100 7200 7300; do
+        for pid in $(ss -Htulpn "( sport = :$port )" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
+            grep -q 'eyad-udpgw' "/proc/$pid/cgroup" 2>/dev/null && continue
+            case "$(cat "/proc/$pid/comm" 2>/dev/null)" in *badvpn*|*udpgw*) kill -9 "$pid" >>"$LOG_FILE" 2>&1 ;; esac
+        done
+    done
+    sleep 1
+}
+
 udpgw_setup() {
     udpgw_build || { err "BadVPN UDPGW build failed (see $LOG_FILE)."; return 1; }
+    udpgw_free_ports
     cat > "$UDPGW_UNIT" <<UEOF
 [Unit]
 Description=EYAD TECH UDPGW (badvpn)
