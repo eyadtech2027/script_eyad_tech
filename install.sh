@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v27"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v28"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -1463,6 +1463,13 @@ full_install() {
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
     ask_install_domain
     run_step "Updating system & installing packages" install_packages || return 1
+    systemctl disable --now apache2 >/dev/null 2>&1 || true     # apt auto-starts it and it holds 80/8080
+    pkill -9 -x DIOS 2>/dev/null || true                        # leftover ws-lacasitamx binary on 8880
+    for u in $(systemctl list-unit-files --no-legend 'ws-*' 'ohp*' 2>/dev/null | awk '{sub(/\.service$/, "", $1); print $1}'); do
+        [[ "$u" == eyad* ]] && continue
+        systemctl disable --now "$u" >/dev/null 2>&1 || true    # Restart=always would respawn it on the port
+    done
+    purge_conflicting_ports
     ui_phase "PHASE 2 · CORE & PROTOCOL ENGINES"
     run_step "Installing Xray-core"                  install_xray     || return 1
     run_step "Configuring SSH (password login)"      configure_ssh    || return 1
@@ -1480,8 +1487,11 @@ full_install() {
     if ! run_step "Nginx + SSL certificate" issue_ssl "$INSTALL_DOMAIN" "$INSTALL_EMAIL"; then
         if ! ssl_fail_hint; then warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE" | sed "s/^/$M/"; fi
     fi
-    if fallback_active; then                       # one immediate retry once Nginx and HAProxy hold 80 and 443
+    if fallback_active; then                       # emergency certificate: bring the front end up, retry once, re-sync
+        haproxy_apply >>"$LOG_FILE" 2>&1
         ssl_ports_listening && ssl_retry_run >>"$LOG_FILE" 2>&1
+        haproxy_apply >>"$LOG_FILE" 2>&1 || warn "HAProxy did not start (see $LOG_FILE)."
+        systemctl is-active --quiet nginx || systemctl restart nginx >>"$LOG_FILE" 2>&1
         fallback_active && warn "No trusted certificate yet: the emergency certificate is active, retried hourly."
     fi
     if ! udp_available || ! udpc_installed; then
@@ -2291,13 +2301,14 @@ legacy_purge() {
     local u f
     for u in x-ui 3x-ui v2ray v2ray@ dropbear stunnel4 sslh squid apache2 caddy lighttpd ws-epro ws-dropbear ws-openssh ws-stunnel trojan-go \
              badvpn-udpgw udp-mini xray xray@ udp-custom udp-request zivpn hysteria hysteria-server client-sldns server-sldns \
-             $(systemctl list-unit-files --no-legend 'ohp*' 2>/dev/null | awk '{sub(/\.service$/, "", $1); print $1}'); do
+             $(systemctl list-unit-files --no-legend 'ws-*' 'ohp*' 2>/dev/null | awk '{sub(/\.service$/, "", $1); print $1}'); do
         [[ "$u" == eyad* ]] && continue
         systemctl disable --now "$u" >>"$LOG_FILE" 2>&1
         rm -rf "/etc/systemd/system/$u.service" "/etc/systemd/system/$u.service.d"
     done
     systemctl stop nginx haproxy >>"$LOG_FILE" 2>&1
     purge_conflicting_ports
+    pkill -9 -x DIOS 2>/dev/null || true
     rm -rf /usr/local/x-ui /etc/x-ui /etc/v2ray /usr/local/etc/v2ray /etc/dropbear
     rm -rf /etc/ADMcgh /etc/ADM-MANAGER /etc/newadm /etc/vpsmanager /etc/gerenciar
     for d in /etc/chumo*; do [[ -e "$d" ]] && rm -rf "$d"; done
