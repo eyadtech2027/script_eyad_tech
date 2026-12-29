@@ -1540,46 +1540,121 @@ sys_metrics() {   # -> CPU_PCT RAM_USED RAM_TOTAL LA1 LA2 LA3 UP_TEXT   (one awk
 
 # ---------------------------- Main dashboard --------------------------------
 # Rounded boxes with coloured tabs, up to 83 columns; shrinks on narrower screens.
+DASH_MAX=56                                     # dashboard width; narrower terminals shrink it
+_dash_w() { local w=${UI_W:-$DASH_MAX}; (( w > DASH_MAX )) && w=$DASH_MAX; echo "$w"; }
+_dash_edge() {   # <left corner> <right corner> <width> [indent]
+    printf '%s%*s%b%s%s%s%b\n' "$M" "${4:-0}" '' "$C_FRAME" "$1" "$(_ui_dash $(( $3 - 2 )))" "$2" "$N"
+}
+_dash_row() {   # <label> <value with colour codes> [indent] : open-right frame row
+    printf '%s%*s%b│%b %b%-6s :%b %b%b\n' "$M" "${3:-0}" '' "$C_FRAME" "$N" "$C_ACCENT" "$1" "$N" "$2" "$N"
+}
+_dash_box() {   # <width> <plain length> <text with colour codes> : closed row, text centred
+    local in=$(( $1 - 2 )) l r
+    l=$(( (in - $2) / 2 )); (( l < 0 )) && l=0
+    r=$(( in - $2 - l )); (( r < 0 )) && r=0
+    printf '%s%b│%b%*s%b%*s%b│%b\n' "$M" "$C_FRAME" "$N" "$l" '' "$3$N" "$r" '' "$C_FRAME" "$N"
+}
 dash_center() {   # <plain text> <text with colour codes>
-    local pad=$(( (${UI_W:-48} - ${#1}) / 2 )); (( pad < 0 )) && pad=0
+    local pad=$(( ($(_dash_w) - ${#1}) / 2 )); (( pad < 0 )) && pad=0
     printf '%s%*s%b%b\n' "$M" "$pad" '' "$2" "$N"
 }
-dash_header() {   # line, brand, line, protocol list
-    local w=${UI_W:-48} hr item line=""
-    hr="$(_ui_dash "$w")"
-    printf '%s%b%s%b\n' "$M" "$C_FRAME" "$hr" "$N"
+dash_header() {   # bracket box with open sides around the brand
+    local w; w="$(_dash_w)"
+    _dash_edge "┌" "┐" "$w"
     dash_center ".:::::. EYAD TECH .:::::." '\033[38;5;44m.:::::. \033[1;38;5;42mEYAD TECH\033[0m \033[38;5;44m.:::::.'
-    printf '%s%b%s%b\n' "$M" "$C_FRAME" "$hr" "$N"
-    for item in "SSH" "VLESS REALITY" "XHTTP" "HYSTERIA" "OPENVPN XOR" "SLOWDNS" "UDP"; do
-        if [[ -n "$line" ]] && (( ${#line} + 3 + ${#item} > w )); then dash_center "$line" "${C_LABEL}${line}"; line=""; fi
-        line+="${line:+ · }$item"
-    done
-    dash_center "$line" "${C_LABEL}${line}"
+    _dash_edge "└" "┘" "$w"
 }
-DASH_UNITS=(ssh sshd eyad-ws-ssh nginx xray haproxy udp-custom udp_custom udpcustom eyad-slowdns
-            eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp eyad-udpgw eyad-hysteria)
-dash_engines() {   # one batch systemctl call, then a grid of status dots
-    local i spec label units u cell w=${UI_W:-48}
-    local -a states=() cells=()
-    local -A st=()
-    mapfile -t states < <(systemctl is-active "${DASH_UNITS[@]}" 2>/dev/null)
-    for i in "${!DASH_UNITS[@]}"; do st["${DASH_UNITS[i]}"]="${states[i]}"; done
-    for spec in "SSH|ssh sshd" "SSH-WS|eyad-ws-ssh" "NGINX|nginx" "XRAY|xray" "HAPROXY|haproxy" \
-                "UDP-CUSTOM|udp-custom udp_custom udpcustom" "SLOWDNS|eyad-slowdns" \
-                "OPENVPN|eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp" \
-                "UDPGW|eyad-udpgw" "HYSTERIA|eyad-hysteria"; do
-        IFS='|' read -r label units <<< "$spec"
-        cell="${C_ERR}○ ${C_LABEL}${label}"
-        for u in $units; do
-            [[ "${st[$u]}" == active ]] && { cell="${C_OK}● ${C_ENGINE}${label}"; break; }
-        done
-        cells+=("$cell")
-    done
-    _ui_grid $(( w >= 68 ? 5 : (w >= 42 ? 3 : 2) )) "${cells[@]}"
+dash_system() {   # open-right frame: host, meters, network
+    local w avail ram mw load dom badge badge_col
+    local val='\033[0;38;5;44m'
+    w="$(_dash_w)"; avail=$(( w - 12 ))
+    ram=$(( RAM_TOTAL > 0 ? RAM_USED * 100 / RAM_TOTAL : 0 ))
+    mw=$(( w - 32 )); (( mw > 18 )) && mw=18; (( mw < 6 )) && mw=6
+    load="$LA1 $LA2 $LA3"; (( 18 + mw + ${#load} > w )) && load="$LA1"
+    dom="$(get_domain)"; [[ -z "$dom" ]] && dom="not set"
+    if tls_up; then badge="TLS OK"; badge_col="$C_OK"; else badge="NO TLS"; badge_col="$C_ERR"; fi
+    _dash_edge "┌" "┐" "$w"
+    _dash_row "SYS OS" "${val}${OS_NAME:0:avail}"
+    _dash_row "RAM" "$(_ui_meter "$ram" "$mw") ${val}${ram}%  ${RAM_USED}/${RAM_TOTAL}M"
+    _dash_row "CPU" "$(_ui_meter "$CPU_PCT" "$mw") ${val}${CPU_PCT}%  ${load}"
+    _dash_row "UP" "${val}${UP_TEXT}"
+    _dash_row "ISP" "${val}${SERVER_ISP:0:avail}"
+    _dash_row "CITY" "${val}${SERVER_CITY:0:avail}"
+    _dash_row "IP" "${val}${SERVER_IP:0:avail}"
+    if (( ${#dom} + 2 + ${#badge} <= avail )); then
+        _dash_row "DOMAIN" "${val}${dom}  ${badge_col}${badge}"
+    else
+        _dash_row "DOMAIN" "${val}${dom:0:avail}"
+        printf '%s%b│%b%*s%b%s%b\n' "$M" "$C_FRAME" "$N" 10 '' "$badge_col" "$badge" "$N"
+    fi
+    _dash_edge "└" "┘" "$w"
 }
-dash_select() {   # VAR : prompt; accepts both "3" and "03"
+dash_engines() {   # one batch systemctl call, closed bar: one row, or two per row on narrow screens
+    local w i per=4 sep=" : " len=0 n=0 line="" state col
+    local -a names=(SSH-WS XRAY NGINX HAPROXY) units=(eyad-ws-ssh xray nginx haproxy) st=() on=()
+    w="$(_dash_w)"
+    mapfile -t st < <(systemctl is-active "${units[@]}" 2>/dev/null)
+    for i in "${!units[@]}"; do
+        on[i]=OFF; [[ "${st[i]}" == active ]] && on[i]=ON
+        len=$(( len + ${#names[i]} + ${#on[i]} + 3 ))
+    done
+    if (( len + 9 > w - 4 )); then
+        if (( len + 1 <= w - 4 )); then sep=":"; else per=2; fi    # 4 names, ":" each, 3 dividers
+    fi
+    len=0
+    _dash_edge "┌" "┐" "$w"
+    for i in "${!names[@]}"; do
+        state="${on[i]}"; col="$C_ERR"; [[ "$state" == ON ]] && col="$C_OK"
+        (( n )) && { line+=" ${C_FRAME}│ "; len=$(( len + 3 )); }
+        line+="${C_ENGINE}${names[i]}${sep}${col}${state}"
+        len=$(( len + ${#names[i]} + ${#sep} + ${#state} ))
+        if (( ++n == per )); then _dash_box "$w" "$len" "$line"; line=""; len=0; n=0; fi
+    done
+    _dash_edge "└" "┘" "$w"
+}
+dash_owner() {   # small indented open-right frame
+    local w bw tls="NO TLS" col="$C_ERR"
+    w="$(_dash_w)"; bw=$(( w - 8 )); (( bw > 34 )) && bw=34
+    tls_up && { tls="TLS OK"; col="$C_OK"; }
+    _dash_edge "┌" "┐" "$bw" 3
+    _dash_row "OWNER" "${C_NUM}${OWNER_NAME:0:bw-11}" 3
+    _dash_row "SCRIPT" "${C_VAL}ACTIVE" 3
+    _dash_row "TLS" "${col}${tls}" 3
+    _dash_edge "└" "┘" "$bw" 3
+}
+dash_counts() {   # two centred lines, no box
+    local n_vm n_vl n_tr n_ss online ssh
+    read -r n_vm n_vl n_tr n_ss < <(jq -r '[("vmess-ws","vless-ws","trojan-ws","ss-ws") as $t
+        | ([.inbounds[] | select(.tag==$t) | .settings.clients | length] | add // 0)] | join(" ")' "$XRAY_CONF" 2>/dev/null)
+    online="$(count_online)"; ssh="$(count_ssh)"
+    dash_center "ONLINE: $online   SSH: $ssh   VMESS: ${n_vm:-0}" \
+        "${C_LABEL}ONLINE: ${C_OK}${online}${C_LABEL}   SSH: ${C_VAL}${ssh}${C_LABEL}   VMESS: ${C_VAL}${n_vm:-0}"
+    dash_center "VLESS: ${n_vl:-0}   TROJAN: ${n_tr:-0}   SS: ${n_ss:-0}" \
+        "${C_LABEL}VLESS: ${C_VAL}${n_vl:-0}${C_LABEL}   TROJAN: ${C_VAL}${n_tr:-0}${C_LABEL}   SS: ${C_VAL}${n_ss:-0}"
+}
+dash_menu() {   # closed two-column box (one column below 48 columns)
+    local w in cw i rows cols=2 k l k2 l2
+    local -a items=("0:Quick Create" "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager"
+                    "5:Shadowsocks" "6:UDP Custom" "7:SlowDNS" "8:OpenVPN XOR" "9:Hysteria v1.3.5"
+                    "10:Domain & SSL" "11:Server & Security" "12:PRO Tools" "x:Exit")
+    w="$(_dash_w)"; in=$(( w - 2 )); cw=$(( in / 2 ))
+    (( cw < 22 )) && { cols=1; cw=$in; }
+    rows=$(( (${#items[@]} + cols - 1) / cols ))
+    _dash_edge "┌" "┐" "$w"
+    for (( i = 0; i < rows; i++ )); do
+        k="${items[i]%%:*}"; l="${items[i]#*:}"
+        printf '%s%b│%b %b%2s.%b %b%-*s%b' "$M" "$C_FRAME" "$N" "$C_NUM" "$k" "$N" "$C_VAL" $(( cw - 5 )) "$l" "$N"
+        if (( cols == 2 )); then
+            k2="${items[i+rows]%%:*}"; l2="${items[i+rows]#*:}"
+            printf ' %b%2s.%b %b%-*s%b' "$C_NUM" "$k2" "$N" "$C_VAL" $(( in - cw - 5 )) "$l2" "$N"
+        fi
+        printf '%b│%b\n' "$C_FRAME" "$N"
+    done
+    _dash_edge "└" "┘" "$w"
+}
+dash_select() {   # VAR : prompt right under the menu; accepts both "3" and "03"
     local _v
-    read -rp "$(printf '%b' "\n${M}${ACCENT}❯❯${N} ")" _v || { echo; exit 0; }
+    read -rp "$(printf '%b' "${M}\033[1;38;5;42mSelect From Options [ 0 - 12 ] : ${N}")" _v || { echo; exit 0; }
     _v="${_v//[[:space:]]/}"
     case "${_v,,}" in menu|exit|x) _v="${_v,,}" ;; esac
     [[ "$_v" =~ ^0[0-9]$ ]] && _v="${_v#0}"
@@ -1588,53 +1663,17 @@ dash_select() {   # VAR : prompt; accepts both "3" and "03"
 
 draw_header() {
     UI_OPEN=0; UI_HOLD=0; _ui_size; clear
-    local dom ram n_vm n_vl n_tr n_ss bw w="$UI_W"
     load_server_info
     [[ -n "$OS_NAME" ]] || OS_NAME="$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")"
-    dom="$(get_domain)"; [[ -z "$dom" ]] && dom="not set"
     sys_metrics
-    ram=$(( RAM_TOTAL > 0 ? RAM_USED * 100 / RAM_TOTAL : 0 ))
-    bw=$(( w - 28 )); (( bw > 36 )) && bw=36
-
     dash_header
-    echo
-    _ui_box "SYSTEM & HOST" "$TAB_BLUE"
-    ui_row "${C_LABEL}${OS_NAME} · up ${UP_TEXT} · ${SCRIPT_VERSION}"
-    ui_blank
-    ui_row "${W}CPU${N}    $(_ui_meter "$CPU_PCT" "$bw") ${C_PCT}${CPU_PCT}%"
-    ui_row "${W}RAM${N}    $(_ui_meter "$ram" "$bw") ${C_PCT}${ram}% ${C_LABEL}${RAM_USED}/${RAM_TOTAL}M"
-    ui_row "${W}LOAD${N}   ${C_LABEL}${LA1}  ${LA2}  ${LA3}"
-    ui_blank
-    ui_kv "◈ IP" "$SERVER_IP"
-    ui_domain "$dom" "◈ DOMAIN"
-    ui_kv "◈ ISP·CITY" "$SERVER_ISP · $SERVER_CITY"
-    ui_kv "◈ OWNER" "$OWNER_NAME"
-    ui_bot
-    echo
-
-    _ui_box "ACTIVE ENGINES" "$TAB_RED"
+    dash_system
     dash_engines
-    ui_blank
-    read -r n_vm n_vl n_tr n_ss < <(jq -r '[("vmess-ws","vless-ws","trojan-ws","ss-ws") as $t
-        | ([.inbounds[] | select(.tag==$t) | .settings.clients | length] | add // 0)] | join(" ")' "$XRAY_CONF" 2>/dev/null)
-    _ui_grid 3 "${C_LABEL}ONLINE ${C_OK}$(count_online)" "${C_LABEL}SSH    ${W}$(count_ssh)" "${C_LABEL}VMESS  ${W}${n_vm:-0}" \
-                "${C_LABEL}VLESS  ${W}${n_vl:-0}" "${C_LABEL}TROJAN ${W}${n_tr:-0}" "${C_LABEL}SS     ${W}${n_ss:-0}"
-    ui_bot
+    dash_owner
     echo
-
-    _ui_box "PROTOCOLS & ACCOUNTS" "$TAB_BLUE"
-    _ui_menu "0:Quick Create" "1:SSH Manager" "2:VMess Manager" "3:VLESS Manager" "4:Trojan Manager" "5:Shadowsocks"
-    ui_bot
+    dash_counts
     echo
-    _ui_box "TUNNEL & UDP ENGINES" "$TAB_RED"
-    _ui_menu "6:UDP Custom" "7:SlowDNS" "8:OpenVPN XOR" "9:Hysteria v1.3.5"
-    ui_bot
-    echo
-    _ui_box "SYSTEM & PRO TOOLS" "$TAB_GOLD"
-    _ui_menu "10:Domain & SSL" "11:Server & Security" "12:PRO Tools"
-    ui_sep
-    ui_row "${C_ACCENT} x ▸ ${C_LABEL}Exit"
-    ui_bot
+    dash_menu
 }
 _ui_meter() {   # <percent> <width>
     local i f=$(( $1 * $2 / 100 )) on="" off=""
