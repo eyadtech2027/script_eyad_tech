@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v25"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v27"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -398,8 +398,8 @@ setup_network_tuning() {
     grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null && bbr=1
     local -a keys=(
         net.core.somaxconn=65535 net.ipv4.tcp_max_syn_backlog=8192 net.ipv4.tcp_tw_reuse=1
-        net.ipv4.tcp_keepalive_time=60 net.ipv4.tcp_keepalive_intvl=10 net.ipv4.tcp_keepalive_probes=6
-        net.ipv4.tcp_fastopen=3 net.netfilter.nf_conntrack_max=262144
+        net.ipv4.tcp_keepalive_time=30 net.ipv4.tcp_keepalive_intvl=10 net.ipv4.tcp_keepalive_probes=6
+        net.ipv4.tcp_fastopen=3 net.ipv4.tcp_mtu_probing=1 net.ipv4.tcp_slow_start_after_idle=0 net.netfilter.nf_conntrack_max=262144
         net.core.rmem_max=16777216 net.core.wmem_max=16777216
         "net.ipv4.tcp_rmem=4096 87380 16777216" "net.ipv4.tcp_wmem=4096 65536 16777216"
         net.ipv4.udp_rmem_min=16384 net.ipv4.udp_wmem_min=16384 net.core.netdev_max_backlog=16384
@@ -513,26 +513,33 @@ write_xray_config() {
     cat > "$XRAY_CONF" <<EOF
 {
   "log": { "loglevel": "warning", "access": "/var/log/xray/access.log" },
+  "stats": {},
+  "api": { "tag": "api", "services": ["StatsService", "HandlerService"] },
+  "policy": { "levels": { "0": { "statsUserUplink": true, "statsUserDownlink": true } } },
   "inbounds": [
     {
       "tag": "vless-ws", "listen": "127.0.0.1", "port": $PORT_VLESS, "protocol": "vless",
       "settings": { "clients": [], "decryption": "none" },
-      "streamSettings": { "network": "ws", "wsSettings": { "path": "/vless" } }
+      "streamSettings": { "network": "ws", "wsSettings": { "path": "/vless", "heartbeatPeriod": 30 } }
     },
     {
       "tag": "vmess-ws", "listen": "127.0.0.1", "port": $PORT_VMESS, "protocol": "vmess",
       "settings": { "clients": [] },
-      "streamSettings": { "network": "ws", "wsSettings": { "path": "/vmess" } }
+      "streamSettings": { "network": "ws", "wsSettings": { "path": "/vmess", "heartbeatPeriod": 30 } }
     },
     {
       "tag": "trojan-ws", "listen": "127.0.0.1", "port": $PORT_TROJAN, "protocol": "trojan",
       "settings": { "clients": [] },
-      "streamSettings": { "network": "ws", "wsSettings": { "path": "/trojan" } }
+      "streamSettings": { "network": "ws", "wsSettings": { "path": "/trojan", "heartbeatPeriod": 30 } }
     },
     {
       "tag": "ss-ws", "listen": "127.0.0.1", "port": $PORT_SS, "protocol": "shadowsocks",
       "settings": { "clients": [], "network": "tcp,udp" },
-      "streamSettings": { "network": "ws", "wsSettings": { "path": "/ss" } }
+      "streamSettings": { "network": "ws", "wsSettings": { "path": "/ss", "heartbeatPeriod": 30 } }
+    },
+    {
+      "tag": "api", "listen": "127.0.0.1", "port": 10085, "protocol": "dokodemo-door",
+      "settings": { "address": "127.0.0.1" }
     }
   ],
   "outbounds": [
@@ -541,12 +548,18 @@ write_xray_config() {
   ],
   "routing": {
     "rules": [
+      { "type": "field", "inboundTag": ["api"], "outboundTag": "api" },
+      { "type": "field", "port": "10085", "outboundTag": "blocked" },
       { "type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked" }
     ]
   }
 }
 EOF
+    if ! xray_api_guard; then   # no guard, no live user management
+        xray_edit '.api.services = ["StatsService"]' || return 1
+    fi
     chmod 644 "$XRAY_CONF"
+    xray run -test -c "$XRAY_CONF" || xray_edit "$WS_NO_HEARTBEAT" || return 1
     xray run -test -c "$XRAY_CONF" && xray_log_perms && systemctl enable xray && systemctl restart xray
 }
 
@@ -617,9 +630,9 @@ write_nginx_conf() {
         echo "    server_name $sn;"
         echo '    location ^~ /.well-known/acme-challenge/ { root /var/www/html; default_type text/plain; }'
         # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
-        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
+        printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_http_version 1.1;\n        tcp_nodelay on;\n        proxy_connect_timeout 10s;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
         for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS"; do
-            printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
+            printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        tcp_nodelay on;\n        proxy_connect_timeout 10s;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
         if [[ -s "$APP_DIR/legacy_paths.db" ]]; then    # paths of a migrated script, rewritten to ours
             local lproto lpath lport
@@ -627,7 +640,7 @@ write_nginx_conf() {
                 case "$lproto" in vless) lport=$PORT_VLESS ;; vmess) lport=$PORT_VMESS ;; trojan) lport=$PORT_TROJAN ;; ss) lport=$PORT_SS ;; *) continue ;; esac
                 [[ "$lpath" =~ ^/[A-Za-z0-9._~/-]{1,100}$ ]] || continue
                 case "$lpath" in /|/vless|/vmess|/trojan|/ss|/ssh-ws|/xhttp) continue ;; esac
-                printf '    location = %s {\n        proxy_pass http://127.0.0.1:%s/%s;\n        proxy_http_version 1.1;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' \
+                printf '    location = %s {\n        proxy_pass http://127.0.0.1:%s/%s;\n        proxy_http_version 1.1;\n        tcp_nodelay on;\n        proxy_connect_timeout 10s;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' \
                     "$lpath" "$lport" "$lproto"
             done < "$APP_DIR/legacy_paths.db"
         fi
@@ -635,6 +648,8 @@ write_nginx_conf() {
     location /xhttp {
         proxy_pass http://127.0.0.1:$PORT_XHTTP;
         proxy_http_version 1.1;
+        tcp_nodelay on;
+        proxy_connect_timeout 10s;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$eyad_client_ip;
         proxy_set_header X-Forwarded-For \$eyad_client_ip;
@@ -648,6 +663,10 @@ write_nginx_conf() {
 XEOF
         echo "}"
     } > "$NGINX_CONF"
+    local ngv; ngv="$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
+    if [[ -n "$ngv" && "$(printf '1.15.6\n%s\n' "$ngv" | sort -V | head -1)" == 1.15.6 ]]; then   # older Nginx rejects the directive
+        sed -i '/proxy_connect_timeout 10s;/a\        proxy_socket_keepalive on;' "$NGINX_CONF"
+    fi
     patch_nginx_main
     nginx -t && systemctl enable nginx && nginx_apply && eg_haproxy_sync
 }
@@ -666,6 +685,8 @@ LISTEN = ("127.0.0.1", __LPORT__)
 SSH = ("127.0.0.1", __SSHPORT__)
 BRAND_FILE = "__BRANDFILE__"   # optional one-line text, set from the menu; overrides DEFAULT_BRAND if present
 DEFAULT_BRAND = "__OWNERNAME__"   # baked in at install time from OWNER_NAME at the top of the script
+MAX_CONN = 4000   # concurrent tunnels; further clients are closed at once
+ACTIVE = 0
 
 def build_resp():
     head = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -691,16 +712,23 @@ async def pipe(r, w):
     except Exception:
         pass
     finally:
-        try:
-            w.close()
-        except Exception:
-            pass
+        await close(w)
 
-def nodelay(w):
+async def close(w):
+    try:
+        w.close()
+        await asyncio.wait_for(w.wait_closed(), 5)
+    except asyncio.TimeoutError:
+        w.transport.abort()   # peer stopped reading: drop the unsent data, free the descriptor
+    except Exception:
+        pass
+
+def tune(w):
     try:
         s = w.get_extra_info("socket")
         if s is not None:
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except Exception:
         pass
 
@@ -723,19 +751,23 @@ def remember(sw, head):
     return None
 
 async def handle(cr, cw):
-    path = None
+    global ACTIVE
+    if ACTIVE >= MAX_CONN:
+        await close(cw)
+        return
+    ACTIVE += 1
+    path = sw = None
     try:
-        nodelay(cw)
+        tune(cw)
         buf = b""
         while b"\r\n\r\n" not in buf:
             d = await asyncio.wait_for(cr.read(65536), 30)
             if not d or len(buf) > 65536:
-                cw.close()
                 return
             buf += d
         rest = buf.split(b"\r\n\r\n", 1)[1]
         sr, sw = await asyncio.open_connection(*SSH)
-        nodelay(sw)
+        tune(sw)
         path = remember(sw, buf.split(b"\r\n\r\n", 1)[0])
         cw.write(build_resp())
         await cw.drain()
@@ -744,16 +776,17 @@ async def handle(cr, cw):
             await sw.drain()
         await asyncio.gather(pipe(cr, sw), pipe(sr, cw))
     except Exception:
-        try:
-            cw.close()
-        except Exception:
-            pass
+        pass
     finally:
+        ACTIVE -= 1
         if path:
             try:
                 os.remove(path)
             except OSError:
                 pass
+        if sw is not None:
+            await close(sw)
+        await close(cw)
 
 async def main():
     srv = await asyncio.start_server(handle, *LISTEN)
@@ -789,6 +822,7 @@ upgrade_ssh_ws() {
     ui_banner
     ui_phase "UPDATE"
     : >> "$LOG_FILE"; STEP_N=0; STEP_T=15
+    ovpn_installed && STEP_T=16
     xray_db_sync >>"$LOG_FILE" 2>&1
     run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
     run_step "Disabling unused daemons"        disable_bloat_services || true
@@ -805,6 +839,10 @@ upgrade_ssh_ws() {
     run_step "BadVPN UDPGW (first build takes a few min)" udpgw_setup || true
     run_step "Hysteria v1.3.5"                 hy_auto || warn "Hysteria skipped (menu → 9)."
     run_step "TLSP relay (port 8885)"           setup_tlsp_server || warn "TLSP relay not updated (menu → tlsp-setup)."
+    if ovpn_installed; then
+        run_step "OpenVPN mobile tuning"          ovpn_tune_confs && { ovpn_export >>"$LOG_FILE" 2>&1 || true; } \
+            || warn "OpenVPN tuning skipped: previous config kept."
+    fi
     STEP_T=0
     echo "$BUILD_STAMP" > "$APP_DIR/.version"
     echo; ok "Update done: SSH + all protocols on 80 / 443 / 8080 ..."
@@ -1730,7 +1768,7 @@ xray_provision() {   # xray_provision <proto> <name> <days> <devices> <GB>  -> X
     xray_edit --arg t "$tag" --argjson c "$client" \
         '(.inbounds[] | select(.tag==$t) | .settings.clients) += [$c]' \
         || { err "Failed to edit Xray config."; return 1; }
-    restart_xray || return 1
+    eg hot-add "$proto" "$name" >/dev/null 2>&1 || restart_xray || return 1
     mkdir -p "$APP_DIR"; echo "${proto}|${name}|${exp}|active" >> "$DB_FILE"
 
     XRAY_NEW_DEV="$lim"; (( lim == 0 )) && XRAY_NEW_DEV="unlimited"
@@ -2593,16 +2631,68 @@ setup_ssh_limiter() { eg_setup; }    # replaced by the Python limiter + bot
 # ---------------------------------------------------------------------------
 xray_stats_enabled() { jq -e '.api' "$XRAY_CONF" >/dev/null 2>&1; }
 
-xray_enable_stats() {    # idempotent: per-user traffic counters
+XRAY_API_GUARD="/usr/local/sbin/eyad-api-guard"
+WS_HEARTBEAT='.inbounds |= map(if .streamSettings.network=="ws" then .streamSettings.wsSettings.heartbeatPeriod=30 else . end)'
+WS_NO_HEARTBEAT='.inbounds |= map(if .streamSettings.wsSettings then del(.streamSettings.wsSettings.heartbeatPeriod) else . end)'
+
+xray_api_guard() {   # HandlerService can rewrite Xray: keep tunnel customers away from 127.0.0.1:10085
+    command -v iptables >/dev/null 2>&1 || return 1
+    cat > "$XRAY_API_GUARD" <<'GUARD'
+#!/bin/bash
+# EYAD TECH - only root may reach the Xray API; root-run tunnel daemons may not
+rule=(OUTPUT -p tcp -d 127.0.0.1 --dport 10085)
+add() { while iptables -D "${rule[@]}" "$@" -j REJECT 2>/dev/null; do :; done; iptables -I "${rule[@]}" "$@" -j REJECT; }
+rc=0
+add -m owner ! --uid-owner 0 || rc=1          # SSH port forwarding and every other non-root process
+for u in udp-custom eyad-hysteria; do         # these run as root and proxy for their users
+    [[ -d "/sys/fs/cgroup/system.slice/$u.service" ]] || { systemctl is-active --quiet "$u" && rc=1; continue; }
+    add -m cgroup --path "system.slice/$u.service" || rc=1
+done
+exit $rc
+GUARD
+    chmod 700 "$XRAY_API_GUARD"
+    cat > /etc/systemd/system/eyad-api-guard.service <<UEOF
+[Unit]
+Description=EYAD TECH Xray API guard
+After=ufw.service
+Before=xray.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$XRAY_API_GUARD
+
+[Install]
+WantedBy=multi-user.target
+UEOF
+    local u
+    for u in udp-custom eyad-hysteria; do   # a restarted unit has a new cgroup: re-apply the rule
+        mkdir -p "/etc/systemd/system/$u.service.d"
+        printf '[Service]\nExecStartPost=-%s\n' "$XRAY_API_GUARD" > "/etc/systemd/system/$u.service.d/eyad-api-guard.conf"
+    done
+    systemctl daemon-reload
+    systemctl enable eyad-api-guard >/dev/null 2>&1
+    "$XRAY_API_GUARD"
+}
+
+xray_enable_stats() {    # idempotent: traffic counters + live user management
     [[ -f "$XRAY_CONF" ]] || return 1
-    xray_stats_enabled && return 0
-    xray_edit '
-      .stats = {} |
-      .api = {"tag":"api","services":["StatsService"]} |
+    local svc='["StatsService"]' before
+    if xray_api_guard; then svc='["StatsService","HandlerService"]'
+    else echo "Xray API guard failed: live user management stays off (Xray restarts instead)."; fi
+    before="$(jq -S . "$XRAY_CONF")"
+    xray_edit --argjson svc "$svc" '
+      {type:"field",inboundTag:["api"],outboundTag:"api"} as $apirule |
+      {type:"field",port:"10085",outboundTag:"blocked"} as $block |
+      .stats = (.stats // {}) |
+      .api = ((.api // {}) + {"tag":"api","services":((((.api.services) // []) - ["StatsService","HandlerService"]) + $svc)}) |
       .policy = ((.policy // {}) | .levels = ((.levels // {}) | .["0"] = (((.["0"]) // {}) + {"statsUserUplink":true,"statsUserDownlink":true}))) |
-      .inbounds += [{"tag":"api","listen":"127.0.0.1","port":10085,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1"}}] |
-      .routing = ((.routing // {}) | .rules = ((.rules // []) + [{"type":"field","inboundTag":["api"],"outboundTag":"api"}]))
+      (if any(.inbounds[]; .tag=="api") then . else
+        .inbounds += [{"tag":"api","listen":"127.0.0.1","port":10085,"protocol":"dokodemo-door","settings":{"address":"127.0.0.1"}}] end) |
+      .routing = ((.routing // {}) | .rules = ([$apirule,$block] + ((.rules // []) - [$apirule,$block]))) |
+      (if any(.outbounds[]?; .tag=="blocked") then . else .outbounds += [{"protocol":"blackhole","tag":"blocked"}] end)
     ' || return 1
+    [[ "$before" == "$(jq -S . "$XRAY_CONF")" ]] && return 0
     restart_xray
 }
 
@@ -4490,10 +4580,12 @@ write_haproxy_cfg() {   # -> $HAP_CFG.new
         echo "# generated by EYAD TECH - do not edit by hand"
         echo "global"
         echo "    maxconn 40000"
+        echo "    ssl-default-bind-options no-sslv3 no-tlsv10 no-tlsv11"
         echo "    user haproxy"
         echo "    group haproxy"
         echo "defaults"
         echo "    mode tcp"
+        echo "    option tcpka"
         echo "    timeout connect 10s"
         echo "    timeout client 24h"
         echo "    timeout server 24h"
@@ -6366,15 +6458,47 @@ push "redirect-gateway def1 bypass-dhcp"
 push "dhcp-option DNS 1.1.1.1"
 push "dhcp-option DNS 8.8.8.8"
 keepalive 10 120
+tun-mtu 1420
+mssfix 1360
+sndbuf 393216
+rcvbuf 393216
+push "sndbuf 393216"
+push "rcvbuf 393216"
 user nobody
 group nogroup
 persist-key
 persist-tun
 verb 3
 EOF
-    [[ "$proto" == udp ]] && echo "explicit-exit-notify 1" >> "$out"
+    [[ "$proto" == udp ]] && printf 'explicit-exit-notify 1\nfast-io\n' >> "$out"
     ovpn_scramble_line >> "$out"
     chmod 600 "$out"
+}
+
+ovpn_tune_confs() {   # upgrade: add the new options to existing configs; port, keys, scramble stay as they are
+    ovpn_installed || return 0
+    local p f line bak changed
+    for p in udp tcp; do
+        f="$OVPN_DIR/eyad-$p.conf"; changed=0
+        bak="$(mktemp)" && cp -a "$f" "$bak" || return 1
+        local -a want=('tun-mtu 1420' 'mssfix 1360' 'sndbuf 393216' 'rcvbuf 393216' 'push "sndbuf 393216"' 'push "rcvbuf 393216"')
+        [[ "$p" == udp ]] && want+=('fast-io')
+        for line in "${want[@]}"; do
+            grep -qxF -- "$line" "$f" && continue
+            [[ -z "$(tail -c1 "$f")" ]] || echo >> "$f"
+            echo "$line" >> "$f"; changed=1
+        done
+        if (( changed )); then
+            if ! ovpn_config_ok "$p"; then cp -a "$bak" "$f"; rm -f "$bak"; return 1; fi
+            if ovpn_running "$p"; then
+                if ! { systemctl restart "$(ovpn_unit "$p")" && sleep 3 && ovpn_running "$p"; }; then
+                    cp -a "$bak" "$f"; rm -f "$bak"; systemctl restart "$(ovpn_unit "$p")"; return 1
+                fi
+            fi
+        fi
+        rm -f "$bak"
+    done
+    return 0
 }
 
 ovpn_config_ok() {   # ovpn_config_ok <udp|tcp> : option parse test before any restart
@@ -6478,6 +6602,10 @@ resolv-retry infinite
 nobind
 persist-key
 persist-tun
+tun-mtu 1420
+mssfix 1360
+sndbuf 393216
+rcvbuf 393216
 remote-cert-tls server
 auth-user-pass
 setenv CLIENT_CERT 0
@@ -8266,9 +8394,85 @@ def sync_vless(cfg):
             ib.setdefault("settings", {})["clients"] = [dict(c) for c in base]
 
 
+HOT_REMOVE = APP + "/.hot_remove"    # opt-in: stock Xray keeps a removed user's open connections alive
+
+
+def client_changes(old, new):
+    """[(inbound, removed, added)] when only client lists differ, else None"""
+    def rest(cfg):
+        out = json.loads(json.dumps(cfg))
+        for ib in out.get("inbounds", []):
+            (ib.get("settings") or {}).pop("clients", None)
+        return out
+
+    if old is None or rest(old) != rest(new):
+        return None
+    out = []
+    for a, b in zip(old.get("inbounds", []), new.get("inbounds", [])):
+        x, y = (a.get("settings") or {}).get("clients", []), (b.get("settings") or {}).get("clients", [])
+        gone, came = [c for c in x if c not in y], [c for c in y if c not in x]
+        if gone or came:
+            if (not b.get("tag") or b.get("protocol") not in ("vless", "vmess", "trojan", "shadowsocks")
+                    or not all(c.get("email") for c in gone + came)):
+                return None
+            out.append((b, gone, came))
+    return out
+
+
+def api_count(word, want, *args):
+    """the xray CLI can exit 0 on a failed user, so the reported total must match"""
+    r = run("xray", "api", args[0], "--server=" + XRAY_API, *args[1:])
+    m = re.search(r"%s (\d+) user" % word, r.stdout + r.stderr)
+    return r.returncode == 0 and bool(m) and int(m.group(1)) == want
+
+
+def hot_apply(changes):
+    """apply client changes to the running Xray; False means: restart instead"""
+    if not changes or run("systemctl", "is-active", "--quiet", "xray").returncode != 0:
+        return False
+    if any(gone for _, gone, _ in changes) and not os.path.exists(HOT_REMOVE):
+        return False        # suspension, deletion, new secret: the restart cuts live connections
+    tmp = XRAY_CONF[:-5] + ".adu.json"
+    try:
+        for ib, gone, _ in changes:
+            if gone and not api_count("Removed", len(gone), "rmu", "-tag=" + ib["tag"], *[c["email"] for c in gone]):
+                return False
+        add = [{"tag": ib["tag"], "listen": ib.get("listen", "127.0.0.1"), "port": ib.get("port"),
+                "protocol": ib["protocol"], "settings": dict(ib.get("settings") or {}, clients=came)}
+               for ib, _, came in changes if came]
+        if not add:
+            return True
+        write_file(tmp, json.dumps({"inbounds": add}), 0o600)
+        return api_count("Added", sum(len(i["settings"]["clients"]) for i in add), "adu", tmp)
+    except (OSError, KeyError):
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def hot_add(proto, name):
+    """for the menu: the client is already saved in config.json"""
+    valid(proto, name)
+    email = "%s@%s" % (name, proto)
+    with locked():
+        if run("xray", "run", "-test", "-c", XRAY_CONF).returncode != 0:
+            return False
+        changes = []
+        for ib in load_xray().get("inbounds", []):
+            hit = [c for c in (ib.get("settings") or {}).get("clients", []) if c.get("email") == email]
+            if hit:
+                changes.append((ib, [], hit))
+        return hot_apply(changes)
+
+
 def apply_xray(cfg):
-    """test -> replace -> restart; the old config comes back if anything fails"""
+    """test -> replace -> live update or restart; the old config comes back if anything fails"""
     sync_vless(cfg)
+    try:
+        old = load_xray()
+    except (OSError, ValueError):
+        old = None
     tmp = XRAY_CONF[:-5] + ".new.json"
     write_file(tmp, json.dumps(cfg, indent=2), 0o644)
     t = run("xray", "run", "-test", "-c", tmp)
@@ -8278,6 +8482,8 @@ def apply_xray(cfg):
     fix_log_perms()
     shutil.copy2(XRAY_CONF, XRAY_CONF + ".bak")
     os.replace(tmp, XRAY_CONF)
+    if hot_apply(client_changes(old, cfg)):
+        return
     run("systemctl", "restart", "xray")
     time.sleep(float(os.environ.get("EG_SETTLE", "1")))
     if run("systemctl", "is-active", "--quiet", "xray").returncode != 0:
@@ -8658,7 +8864,12 @@ def alert_text(proto, name, maxdev, count, ips):
 
 
 def alert_params(proto, name, text):
-    return {"chat_id": env().get("CHAT_ID", ""), "parse_mode": "HTML", "text": text}
+    chat = env().get("CHAT_ID", "").strip()
+    p = {"chat_id": chat, "parse_mode": "HTML", "text": text}
+    if re.fullmatch(r"[1-9][0-9]{3,}", chat):     # the bot only answers its private admin chat
+        p["reply_markup"] = markup([[("🔓 Restore Account", "reactivate:%s:%s" % (proto, name))],
+                                    [("🔄 Restart Service / Status", "svc:%s:%s" % (proto, name))]])
+    return p
 
 
 # -------------------------------- limiter -----------------------------------
@@ -9382,6 +9593,8 @@ def main(a):
             write_file(TRAFFIC, "{}")
     elif cmd == "status":
         print(status_of(a[1], a[2]))
+    elif cmd == "hot-add":
+        sys.exit(0 if hot_add(a[1], a[2]) else 1)
     elif cmd == "suspend":
         suspend(a[1], a[2], a[3])
     elif cmd == "restore":
@@ -10077,6 +10290,17 @@ def server(scr, note=""):
         HOME])
 
 
+def alert_status(scr, proto, name):
+    """state of the account and of the services behind its protocol, with restart buttons"""
+    keys = ["ssh", "eyad-ws-ssh"] if proto == "ssh" else ["xray", "nginx"]
+    keys.append("eyadtech-limiter")
+    lines = ["%s %s" % ("🟢" if core.run("systemctl", "is-active", "--quiet", k).returncode == 0 else "🔴",
+                        SERVICES[k]) for k in keys]
+    scr.show("👤 <code>%s</code> · %s: <b>%s</b>\n\n%s" % (
+        esc(name), LABEL[proto], esc(core.status_of(proto, name)), "\n".join(lines)),
+        [[("🔄 " + SERVICES[k], "sx:" + k) for k in keys], [("👤 Account", "u:%s:%s" % (proto, name))] + HOME])
+
+
 def restart_list(scr, note=""):
     items = [("%s" % v, "sx:" + k) for k, v in SERVICES.items()]
     scr.show(note + "🔁 <b>Restart a service</b>",
@@ -10142,6 +10366,8 @@ def route(scr, data):
         return restart_list(scr)
     if a == "ssl":
         return ssl_screen(scr)
+    if a == "svc" and len(rest) == 2 and rest[0] in PROTOS and core.NAME_RE.fullmatch(rest[1]):
+        return alert_status(scr, rest[0], rest[1])
     if a == "bw":
         return bandwidth(scr)
     if a == "rb":
@@ -10239,6 +10465,8 @@ def on_callback(cq):
         except Exception:
             pass
         data, mid = data[1:], None
+    if data.startswith("svc:"):                         # from an alert: reply below it, keep its buttons
+        mid = None
     scr = Screen(mid)
     try:
         route(scr, data)
@@ -10614,6 +10842,8 @@ xray_upgrade_inbounds() {   # idempotent: (re)creates vless-reality + vless-xhtt
     xray_edit '
         .routing.rules = ([(.routing.rules // [])[] | select(.protocol != ["bittorrent"])] +
           [{type:"field", protocol:["bittorrent"], outboundTag:"blocked"}])' || true
+    xray_edit "$WS_HEARTBEAT" || return 1
+    xray_config_ok >/dev/null 2>&1 || xray_edit "$WS_NO_HEARTBEAT" || return 1
     after="$(jq -S . "$XRAY_CONF")"
     [[ "$before" == "$after" ]] && return 0
     restart_xray
