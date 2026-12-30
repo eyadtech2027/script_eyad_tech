@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v28"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v29"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -50,7 +50,7 @@ _UI_RE=$'\033\\[[0-9;]*m'                 # matches one colour sequence
 # ---------------------------- Paths / Constants -----------------------------
 APP_DIR="/etc/eyadtech"
 DOMAIN_FILE="/etc/eyadtech_domain"
-DB_FILE="$APP_DIR/xray_users.db"          # proto|name|expiry
+DB_FILE="$APP_DIR/xray_users.db"          # proto|name|expiry|status  (status: active|expired|suspended; 3-field rows read as active)
 FLAG_FILE="$APP_DIR/.installed"
 XRAY_CONF="/usr/local/etc/xray/config.json"
 NGINX_CONF="/etc/nginx/conf.d/eyadtech.conf"
@@ -79,6 +79,65 @@ NGINX_EXTRA_PORTS="8080 8880 2052 2082 2086 2095"   # extra no-TLS ports (Cloudf
 TLS_EXTRA_PORTS="8443"                              # extra TLS port served by HAProxy
 
 SS_METHOD="aes-256-gcm"
+
+# ---------------------------- Legacy cleanup --------------------------------
+# Runs first on every fresh install. Removes leftovers of older scripts (other
+# badvpn/udpgw services, LACASITAMX / VPS-MX banners and their helper files)
+# so they cannot clash with eyad-udpgw or with the new login screen.
+cleanup_legacy_scripts() {
+    local unit name pid bfile tmp bak_dir
+
+    # 1. legacy badvpn / udpgw services (eyad-udpgw.service is kept)
+    for unit in /etc/systemd/system/*badvpn*.service /etc/systemd/system/*udpgw*.service; do
+        [[ -e "$unit" || -L "$unit" ]] || continue
+        name="$(basename "$unit")"
+        [[ "$name" == "eyad-udpgw.service" ]] && continue
+        systemctl disable --now "$name" >/dev/null 2>&1 || true
+        rm -f "$unit"
+    done
+    # running badvpn-udpgw processes, except the one eyad-udpgw runs
+    for pid in $(pgrep -x badvpn-udpgw 2>/dev/null); do
+        grep -q 'eyad-udpgw' "/proc/$pid/cgroup" 2>/dev/null && continue
+        kill -9 "$pid" 2>/dev/null || true
+    done
+    systemctl daemon-reload 2>/dev/null || true
+
+    # 2. login banners: drop the fecha= ... PARA PODER ENTRAR block and any
+    #    VPS-MX / LACASITA / last12 lines; export PATH and .acme.sh are never touched
+    for bfile in /root/.bashrc /etc/profile /etc/bash.bashrc; do
+        [[ -f "$bfile" ]] || continue
+        grep -qE '^fecha=|VPS-MX|LACASITA|last12' "$bfile" || continue
+        bak_dir="/root/eyad-backups/legacy-cleanup-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$bak_dir" && cp -a "$bfile" "$bak_dir/$(basename "$bfile")" || continue
+        tmp="$(mktemp)" || continue
+        awk '
+            function keep(s)   { return index(s, "export PATH") > 0 || index(s, ".acme.sh") > 0 }
+            function legacy(s) { return s ~ /VPS-MX|LACASITA|last12/ }
+            function flush(confirmed,   i) {
+                for (i = 1; i <= n; i++)
+                    if (keep(buf[i]) || (!confirmed && !legacy(buf[i]))) print buf[i]
+                n = 0; inblk = 0
+            }
+            /^fecha=/ && !inblk { inblk = 1; n = 0 }
+            inblk {
+                buf[++n] = $0
+                if ($0 ~ /PARA PODER ENTRAR/) flush(1)
+                next
+            }
+            !(legacy($0) && !keep($0)) { print }
+            END { if (inblk) flush(0) }
+        ' "$bfile" > "$tmp" || { rm -f "$tmp"; continue; }
+        if cmp -s "$bfile" "$tmp"; then rm -f "$tmp"; continue; fi
+        cat "$tmp" > "$bfile" && echo "legacy banner removed from $bfile"
+        rm -f "$tmp"
+    done
+
+    # 3. helper files and the old MOTD
+    rm -rf /etc/VPS-MX
+    rm -f /bin/last12 /etc/versin_script_new
+    if [[ -f /etc/motd ]]; then : > /etc/motd; fi
+    return 0
+}
 
 # ---------------------------- Small helpers ---------------------------------
 
@@ -1456,8 +1515,9 @@ full_install() {
     clear
     ui_banner
     echo
-    : > "$LOG_FILE"; STEP_N=0; STEP_T=23
+    : > "$LOG_FILE"; STEP_N=0; STEP_T=24
     ui_phase "PHASE 1 · SYSTEM & KERNEL TUNING"
+    run_step "Removing legacy scripts and banners"  cleanup_legacy_scripts || true
     run_step "Swap (2GB, if needed)"                  setup_swap || true
     run_step "Time sync (NTP)"                         setup_time_sync || true
     run_step "Preparing (curl, dig)" pre_install_deps || return 1
@@ -2828,14 +2888,16 @@ xray_db_sync() {   # add Xray users missing from the database; never changes exi
 }
 
 xray_status_list() {   # proto label mode(all|active|expired|suspended)
-    local proto="$1" mode="$3" n=0 p name exp st m
+    local proto="$1" mode="$3" n=0 p name exp st m dbst
     local -A state=()
     xray_db_sync
     while IFS='|' read -r p name m st; do [[ "$p" == "$proto" ]] && state[$name]="$st"; done < <(eg list)
     ui_thead "#" "Username" "State"
-    while IFS='|' read -r p name exp _; do
+    while IFS='|' read -r p name exp dbst _ || [[ -n "$p$name" ]]; do    # proto|name|expiry|status
         [[ "$p" == "$proto" ]] || continue
-        st="${state[$name]:-active}"
+        case "$dbst" in active|expired|suspended) ;; *) dbst=active ;; esac   # 3-field rows: active
+        [[ "$dbst" == active && -n "$exp" && "$exp" < "$(date +%F)" ]] && dbst=expired   # past expiry, as the core does
+        st="${state[$name]:-$dbst}"
         [[ "$mode" == "all" || "$st" == "$mode" || ( "$mode" == suspended && ( "$st" == limit || "$st" == quota ) ) ]] || continue
         n=$((n+1)); ui_trow "$n" "$name" "$(eg_state_label "$st")" "expires $exp"
     done < "$DB_FILE"
@@ -8779,11 +8841,14 @@ def expire():
 
 
 def all_accounts():
-    lim = limits()
-    keys = [("ssh", n) for n in ssh_users()] + [k for k in xusers()]
+    lim, xu = limits(), xusers()
+    keys = [("ssh", n) for n in ssh_users()] + list(xu)
     out = []
     for k in keys:
         m, s = lim.get(k, [0, "active"])
+        xs = xu[k][1] if k in xu else "active"      # status column of xray_users.db
+        if s == "active" and xs in ("expired", "suspended"):
+            s = xs
         if s == "active" and is_expired(*k):
             s = "expired"
         out.append((k[0], k[1], m, s))
