@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v33"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v35"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -2148,7 +2148,8 @@ xray_delete() {   # proto label
     local proto="$1" label="$2" name
     ui_page "${label^^} MANAGER › DELETE USER"
     xray_status_list "$proto" "$label" all
-    ui_in "Username to delete" name
+    ui_in "Number or username" name; ui_pick_user name
+    [[ -n "$name" ]] && info "Selected: $name"
     valid_name "$name" || { err "Invalid name."; pause; return; }
     grep -q "^${proto}|${name}|" "$DB_FILE" || xray_user_exists "${proto}-ws" "${name}@${proto}" || { err "User not found."; pause; return; }
     confirm "Delete '$name' permanently?" || return
@@ -2173,7 +2174,8 @@ xray_show() {
     local proto="$1" tag="${1}-ws" name id exp dev
     ui_page "${2^^} › SHOW LINK"
     xray_list_inline "$proto"
-    ui_in "Username" name
+    ui_in "Number or username" name; ui_pick_user name
+    [[ -n "$name" ]] && info "Selected: $name"
     valid_name "$name" || { err "Invalid name."; pause; return; }
     id="$(xray_get_secret "$tag" "${name}@${proto}")"
     [[ -z "$id" ]] && { err "User not found."; pause; return; }
@@ -2928,7 +2930,8 @@ ssh_delete() {
     local u
     ui_page "SSH MANAGER › DELETE USER"
     ssh_list_inline
-    ui_in "Username to delete" u
+    ui_in "Number or username" u; ui_pick_user u
+    [[ -n "$u" ]] && info "Selected: $u"
     valid_name "$u" || { err "Invalid name."; pause; return; }
     ssh_is_managed "$u" || { err "User not found or protected."; pause; return; }
     confirm "Delete '$u' permanently?" || { warn "Cancelled."; pause; return; }
@@ -2936,12 +2939,90 @@ ssh_delete() {
     pause
 }
 
+confirm_delete_all() {   # <count> <label> : only the exact word DELETE goes on
+    local ans
+    warn "This permanently deletes ALL $1 $2 account(s), active ones included."
+    ui_in "Type DELETE to confirm" ans
+    [[ "$ans" == "DELETE" ]]
+}
+
+ssh_bulk_delete() {   # expired|all : managed tunnel accounts only
+    local mode="$1" u title="DELETE ALL EXPIRED"
+    local -a names=()
+    [[ "$mode" == all ]] && title="DELETE ALL USERS"
+    ui_page "SSH › $title"
+    while read -r u; do
+        [[ -n "$u" ]] && ssh_is_managed "$u" || continue
+        [[ "$mode" == all ]] || ssh_is_expired "$u" || continue
+        valid_name "$u" || { warn "Skipped (name not manageable here): $u"; continue; }
+        names+=("$u")
+    done < <(ssh_users)
+    bulk_delete_run ssh SSH "$mode" "${names[@]}"
+    pause
+}
+
+xray_accounts() {   # <proto> : every account name (database, live config, suspended), once each
+    local proto="$1"
+    xray_db_sync
+    {
+        awk -F'|' -v p="$proto" '$1==p{print $2}' "$DB_FILE" 2>/dev/null
+        jq -r --arg t "${proto}-ws" --arg s "@${proto}" '.inbounds[] | select(.tag==$t) | .settings.clients[]?
+            | .email // "" | select(endswith($s)) | rtrimstr($s)' "$XRAY_CONF" 2>/dev/null
+        jq -r --arg p "${proto}:" 'keys[] | select(startswith($p)) | ltrimstr($p)' "$APP_DIR/suspended_xray.json" 2>/dev/null
+    } | awk 'NF && !seen[$0]++'
+}
+
+xray_bulk_delete() {   # <proto> <label> expired|all : this protocol only
+    local proto="$1" label="$2" mode="$3" name exp today title="DELETE ALL EXPIRED" left
+    local -a names=()
+    [[ "$mode" == all ]] && title="DELETE ALL USERS"
+    ui_page "${label^^} › $title"
+    today="$(date +%F)"
+    while read -r name; do
+        [[ -n "$name" ]] || continue
+        if [[ "$mode" != all ]]; then   # expired = expiry date already passed (same rule as the engine)
+            exp="$(awk -F'|' -v p="$proto" -v n="$name" '$1==p && $2==n{print $3; exit}' "$DB_FILE" 2>/dev/null)"
+            [[ "$exp" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$exp" < "$today" ]] || continue
+        fi
+        valid_name "$name" || { warn "Skipped (name not manageable here): $name"; continue; }
+        names+=("$name")
+    done < <(xray_accounts "$proto")
+    bulk_delete_run "$proto" "$label" "$mode" "${names[@]}"
+    if [[ "$mode" == all ]]; then
+        left="$(jq -r --arg t "${proto}-ws" '[.inbounds[] | select(.tag==$t) | .settings.clients[]?] | length' "$XRAY_CONF" 2>/dev/null)"
+        [[ "$left" =~ ^[1-9][0-9]*$ ]] && warn "$left client(s) are still in the $label config."
+    fi
+    pause
+}
+
+bulk_delete_run() {   # <proto> <label> expired|all <name>... : list, count, confirm, one engine call
+    local proto="$1" label="$2" mode="$3" n=0 u
+    shift 3
+    if (( $# == 0 )); then
+        if [[ "$mode" == all ]]; then info "No $label accounts to delete."; else info "Expired $label accounts found: 0"; fi
+        return 0
+    fi
+    ui_thead "#" "Username" ""
+    for u in "$@"; do n=$((n+1)); ui_trow "$n" "$u" "" ""; done
+    ui_tend
+    if [[ "$mode" == all ]]; then
+        confirm_delete_all "$#" "$label" || { warn "Cancelled - nothing deleted."; return 0; }
+    else
+        info "Expired $label accounts found: $#"
+        confirm "Delete these $# expired account(s) permanently?" || { warn "Cancelled - nothing deleted."; return 0; }
+    fi
+    save_on_change_backup
+    if eg delete "$proto" "$@"; then ok "Deleted $# $label account(s)."
+    else err "Some or all accounts were not deleted: check the list."; fi
+}
+
 ssh_edit() {
     save_on_change_backup
     local u c p
     ui_page "SSH › EDIT USER"
     ssh_list_inline
-    ui_in "Username" u
+    ui_in "Number or username" u; ui_pick_user u
+    [[ -n "$u" ]] && info "Selected: $u"
     if ! { valid_name "$u" && ssh_is_managed "$u"; }; then err "User not found or protected."; pause; return; fi
     ui_opts "1:Change password" "2:Set expiry (days from today)" "3:Device limit" "4:Lock / Unlock"
     ui_select c
@@ -2974,8 +3055,8 @@ ssh_renew() {
     ui_page "SSH MANAGER › RENEW USER"
     ssh_list_inline
     ui_in "Number or username" u; ui_pick_user u
+    [[ -n "$u" ]] && info "Selected: $u"
     if ! { valid_name "$u" && ssh_is_managed "$u"; }; then err "User not found or protected."; pause; return; fi
-    info "Renewing: $u"
     ask_num "Add days" 30 1 3650 || { pause; return; }
     d="$(ssh_exp_days "$u")"; t=$(( $(date +%s) / 86400 ))
     if [[ -z "$d" || "$d" == "-1" || "$d" -lt "$t" ]]; then base="$t"; else base="$d"; fi
@@ -3161,7 +3242,7 @@ xray_edit_user() {   # proto label
     xray_db_sync
     xray_status_list "$proto" "$label" all
     ui_in "Number or username" name; ui_pick_user name
-    info "Selected: $name"
+    [[ -n "$name" ]] && info "Selected: $name"
     valid_name "$name" || { err "Invalid name."; pause; return; }
     email="${name}@${proto}"
     grep -q "^${proto}|${name}|" "$DB_FILE" || xray_user_exists "$tag" "$email" \
@@ -3201,7 +3282,8 @@ xray_suspend() {     # proto label  (toggle suspend / resume)
     local proto="$1" label="$2" name
     ui_page "${label^^} MANAGER › SUSPEND"
     xray_status_list "$proto" "$label" all
-    ui_in "Username" name
+    ui_in "Number or username" name; ui_pick_user name
+    [[ -n "$name" ]] && info "Selected: $name"
     valid_name "$name" || { err "Invalid name."; pause; return; }
     if xray_user_exists "${proto}-ws" "${name}@${proto}"; then
         if eg suspend "$proto" "$name" suspended; then ok "User suspended."; else err "Failed."; fi
@@ -3240,7 +3322,8 @@ xray_export_account() {   # proto label
     local proto="$1" tag="${1}-ws" name id txt f link
     ui_page "${2^^} › EXPORT"
     xray_list_inline "$proto"
-    ui_in "Username" name
+    ui_in "Number or username" name; ui_pick_user name
+    [[ -n "$name" ]] && info "Selected: $name"
     valid_name "$name" || { err "Invalid name."; pause; return; }
     id="$(xray_get_secret "$tag" "${name}@${proto}")"
     [[ -z "$id" ]] && { err "User not found."; pause; return; }
@@ -4280,7 +4363,8 @@ msg_set_user() {
     local u
     ui_page "Per-account SSH message"
     ssh_list_inline
-    ui_in "Username" u
+    ui_in "Number or username" u; ui_pick_user u
+    [[ -n "$u" ]] && info "Selected: $u"
     if ! { valid_name "$u" && ssh_is_managed "$u"; }; then err "User not found or protected."; pause; return; fi
     ui_opts "1:Set / edit message" "2:Remove message" "3:Turn on" "4:Turn off"
     ui_select c
@@ -5337,7 +5421,8 @@ ssh_account_details() {
     local u p lim host card st
     ui_page "SSH › ACCOUNT DETAILS"
     ssh_list_inline
-    ui_in "Username" u
+    ui_in "Number or username" u; ui_pick_user u
+    [[ -n "$u" ]] && info "Selected: $u"
     if ! { valid_name "$u" && id "$u" &>/dev/null; }; then err "User not found."; pause; return; fi
     p="$(ssh_acc_pass "$u")"; lim="$(ssh_limit_get "$u")"
     st="active"; ssh_is_expired "$u" && st="expired"
@@ -5621,7 +5706,7 @@ ssh_menu() {
     local c
     while true; do
         ui_menu_page "SSH"
-        ui_opts "1:Create user" "2:Bulk create" "3:Delete user" "4:Edit user" "5:Renew user" "6:List all" "7:Active" "8:Expired" "9:Online now" "10:Search" "11:Connection info" "12:Account details" "13:UDP / UDPGW"
+        ui_opts "1:Create user" "2:Bulk create" "3:Delete user" "4:Edit user" "5:Renew user" "6:List all" "7:Active" "8:Expired" "9:Online now" "10:Search" "11:Connection info" "12:Account details" "13:UDP / UDPGW" "14:Delete all expired" "15:Delete ALL users (active + expired)"
         ui_select c
         case "$c" in
             1) ssh_create ;;
@@ -5637,6 +5722,8 @@ ssh_menu() {
             11) ui_page "SSH  ›  CONNECTION INFO"; ssh_conn_info; pause ;;
             12) ssh_account_details ;;
             13) udp_menu ;;
+            14) ssh_bulk_delete expired ;;
+            15) ssh_bulk_delete all ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -5650,7 +5737,7 @@ xray_menu() {   # proto label
         ui_menu_page "$T MANAGER"
         local -a extra=()
         [[ "$proto" == vless ]] && extra=("12:Reality SNI / keys")
-        ui_opts "1:Create user" "2:Delete user" "3:List users" "4:Active / Expired" "5:Edit (renew / secret)" "6:Suspend / Resume" "7:Show link" "8:Export account" "9:Export all" "10:Connection settings" "11:Traffic usage" "${extra[@]}"
+        ui_opts "1:Create user" "2:Delete user" "3:List users" "4:Active / Expired" "5:Edit (renew / secret)" "6:Suspend / Resume" "7:Show link" "8:Export account" "9:Export all" "10:Connection settings" "11:Traffic usage" "${extra[@]}" "13:Delete all expired" "14:Delete ALL users (active + expired)"
         ui_select c
         case "$c" in
             1) xray_create "$proto" "$label" ;;
@@ -5666,6 +5753,8 @@ xray_menu() {   # proto label
             10) xray_conn_info "$proto" "$label" ;;
             11) xray_traffic "$proto" "$label" ;;
             12) if [[ "$proto" == vless ]]; then reality_menu; else warn "Invalid option"; sleep 1; fi ;;
+            13) xray_bulk_delete "$proto" "$label" expired ;;
+            14) xray_bulk_delete "$proto" "$label" all ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -9074,38 +9163,58 @@ def restore(proto, name):
         set_limit(proto, name, status="active")
 
 
-def delete(proto, name):
-    valid(proto, name)
+def delete(proto, name, *more):
+    """delete one or several accounts of one protocol; Xray is applied once for the whole batch"""
+    names = (name,) + more
+    for n in names:
+        valid(proto, n)
+    failed = []
     with locked():
         if proto == "ssh":
-            if ssh_exists(name):
-                if not ssh_managed(name):
-                    raise Fail("protected account")
-                ssh_kill(name)
-                if run("userdel", "-f", name).returncode != 0:
-                    raise Fail("userdel failed")
+            gone = []
+            for n in names:
+                if ssh_exists(n):
+                    if not ssh_managed(n):
+                        failed.append("%s: protected account" % n)
+                        continue
+                    ssh_kill(n)
+                    if run("userdel", "-f", n).returncode != 0:
+                        failed.append("%s: userdel failed" % n)
+                        continue
+                gone.append(n)
+            if not gone:
+                raise Fail("; ".join(failed))
             acc = APP + "/ssh_accounts.db"
             if os.path.exists(acc):
-                write_lines(acc, [x for x in read_lines(acc) if not x.startswith(name + "|")])
+                write_lines(acc, [x for x in read_lines(acc) if x.split("|")[0] not in gone])
         else:
+            gone = list(names)
             cfg, susp = load_xray(), susp_load()
-            email = "%s@%s" % (name, proto)
+            emails = {"%s@%s" % (n, proto) for n in names}
             lst = clients(cfg, proto)
-            if any(c.get("email") == email for c in lst):
-                lst[:] = [c for c in lst if c.get("email") != email]
+            if any(c.get("email") in emails for c in lst):
+                lst[:] = [c for c in lst if c.get("email") not in emails]
                 apply_xray(cfg)
-            if susp.pop("%s:%s" % (proto, name), None) is not None:
+            parked = [susp.pop("%s:%s" % (proto, n), None) for n in names]
+            if any(p is not None for p in parked):
                 susp_save(susp)
-            drop_row(XDB, proto, name)
-        drop_row(QDB, proto, name)
+            for n in names:
+                drop_row(XDB, proto, n)
         t = load_json(TRAFFIC, {})
-        if t.pop("%s@%s" % (name, proto), None) is not None:
-            write_file(TRAFFIC, json.dumps(t))
         d = limits()
-        d.pop((proto, name), None)
+        hit = False
+        for n in gone:
+            drop_row(QDB, proto, n)
+            hit = t.pop("%s@%s" % (n, proto), None) is not None or hit
+            d.pop((proto, n), None)
+        if hit:
+            write_file(TRAFFIC, json.dumps(t))
         save_limits(d)
     if proto == "ssh" and os.path.exists("/usr/local/bin/menu"):
-        run("/usr/local/bin/menu", "--msg-remove", name)
+        for n in gone:
+            run("/usr/local/bin/menu", "--msg-remove", n)
+    if failed:
+        raise Fail("; ".join(failed))
 
 
 def ssh_exists(name):
@@ -10094,7 +10203,7 @@ def main(a):
     elif cmd == "restore":
         restore(a[1], a[2])
     elif cmd == "delete":
-        delete(a[1], a[2])
+        delete(a[1], a[2], *a[3:])
     elif cmd == "expire":
         for p, n in expire():
             print(p, n)
