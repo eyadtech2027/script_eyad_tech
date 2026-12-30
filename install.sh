@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v37"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v39"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -525,6 +525,119 @@ disable_bloat_services() {   # desktop daemons that only use RAM on a VPS
 # ----------------------------------------------------------------------------
 #  Stability tuning (r2): kernel network stack + sshd keep-alive
 # ----------------------------------------------------------------------------
+# ---------------------------- Anti-DDoS shield -------------------------------
+SHIELD_OFF="/etc/eyadtech-shield.off"        # present = per-IP limits off (world readable: tlsp is DynamicUser)
+CF_NET4="173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22"
+CF_NET6="2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32"
+DDOS_BIN="/usr/local/bin/eyad-ddos-shield"
+DDOS_UNIT="/etc/systemd/system/eyad-ddos-shield.service"
+
+shield_on() { [[ ! -f "$SHIELD_OFF" ]]; }
+
+ufw_deny_amplification() {   # must sit above the 1:65535/udp allow
+    local p
+    for p in 19 111 123 161 1900 11211; do
+        ufw --force delete deny "$p/udp" >/dev/null 2>&1
+        ufw prepend deny "$p/udp" >/dev/null 2>&1 || ufw insert 1 deny "$p/udp" >/dev/null 2>&1 \
+            || echo "could not deny $p/udp"
+    done
+    return 0
+}
+
+ddos_shield_write() {
+    {
+        echo '#!/bin/bash'
+        echo "CF=\"$CF_NET4\""
+        cat <<'SHIELD'
+C=EYAD_DDOS
+T() { iptables -w 5 "$@"; }
+stop() {
+    while T -D INPUT -j $C 2>/dev/null; do :; done
+    T -F $C 2>/dev/null; T -X $C 2>/dev/null; return 0
+}
+start() {
+    stop
+    [[ -f /etc/eyadtech-shield.off ]] && return 0
+    T -N $C || return 1
+    T -A $C -i lo -j RETURN &&
+    T -A $C -s 127.0.0.0/8 -j RETURN &&
+    T -A $C -p tcp -m conntrack --ctstate INVALID -j DROP &&
+    T -A $C -p tcp --tcp-flags ALL NONE -j DROP &&
+    T -A $C -p tcp --tcp-flags ALL ALL -j DROP &&
+    T -A $C -p tcp --tcp-flags ALL FIN,PSH,URG -j DROP &&
+    T -A $C -p tcp --tcp-flags SYN,FIN SYN,FIN -j DROP &&
+    T -A $C -p tcp --tcp-flags SYN,RST SYN,RST -j DROP || { stop; return 1; }
+    local n
+    for n in $CF; do T -A $C -s "$n" -j RETURN || { stop; return 1; }; done
+    # only NEW flows are counted: established downloads, calls and games are never throttled
+    T -A $C -p tcp --syn -m conntrack --ctstate NEW -m hashlimit --hashlimit-name eyad_syn \
+        --hashlimit-above 60/sec --hashlimit-burst 120 --hashlimit-mode srcip -j DROP &&
+    T -A $C -p udp -m conntrack --ctstate NEW -m hashlimit --hashlimit-name eyad_udp \
+        --hashlimit-above 400/sec --hashlimit-burst 800 --hashlimit-mode srcip -j DROP &&
+    T -I INPUT 1 -j $C || { stop; return 1; }
+}
+case "$1" in start) start ;; stop) stop ;; *) echo "usage: $0 start|stop"; exit 1 ;; esac
+SHIELD
+    } > "$DDOS_BIN.new" && bash -n "$DDOS_BIN.new" && chmod 755 "$DDOS_BIN.new" && mv -f "$DDOS_BIN.new" "$DDOS_BIN" || return 1
+    cat > "$DDOS_UNIT" <<UNIT
+[Unit]
+Description=EYAD TECH anti-flood iptables chain
+After=network-pre.target ufw.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$DDOS_BIN start
+ExecStop=$DDOS_BIN stop
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+ddos_shield_apply() {
+    ddos_shield_write && systemctl daemon-reload || return 1
+    if shield_on; then
+        systemctl enable eyad-ddos-shield >/dev/null 2>&1; systemctl restart eyad-ddos-shield
+    else
+        systemctl disable --now eyad-ddos-shield >/dev/null 2>&1; "$DDOS_BIN" stop
+    fi
+}
+
+ddos_status() {
+    local bans
+    ui_page "SECURITY › DDOS SHIELD"
+    ui_title "STATUS"
+    ui_kv "Limits" "$(shield_on && echo on || echo off)"
+    ui_kv "iptables" "$(iptables -C INPUT -j EYAD_DDOS 2>/dev/null && echo loaded || echo 'not loaded')"
+    ui_kv "Nginx hits" "$(grep -c 'limiting ' /var/log/nginx/error.log 2>/dev/null || echo 0)"
+    ui_bot
+    iptables -nvL EYAD_DDOS 2>/dev/null | grep DROP | cut -c1-110 | ui_block "DROP COUNTERS (pkts, bytes)"
+    bans="$(journalctl -u eyad-ws-ssh -u tlsp-server --since '5 min ago' -o cat 2>/dev/null | grep 'SHIELD BAN' | tail -n 15)"
+    if [[ -n "$bans" ]]; then ui_block "BANS, LAST 5 MIN" <<<"$bans"; else ui_note "No bans in the last 5 minutes."; fi
+}
+
+ddos_menu() {
+    local c
+    while true; do
+        ui_menu_page "SECURITY › DDOS SHIELD"
+        ui_opts "1:Status, counters, bans" "2:Enable" "3:Disable"
+        ui_select c
+        case "$c" in
+            1) ddos_status; pause ;;
+            2) rm -f "$SHIELD_OFF"
+               if ddos_shield_apply; then ok "iptables shield loaded."; else err "iptables rules not loaded on this kernel."; fi
+               if refresh_nginx >>"$LOG_FILE" 2>&1; then ok "Proxy limits on."; else err "Proxy update failed (see $LOG_FILE)."; fi; pause ;;
+            3) confirm "Disable all per-IP flood limits?" || continue
+               touch "$SHIELD_OFF"; chmod 644 "$SHIELD_OFF"
+               ddos_shield_apply; ok "iptables shield off, bans ignored."
+               if refresh_nginx >>"$LOG_FILE" 2>&1; then ok "Proxy limits off."; else err "Proxy update failed (see $LOG_FILE)."; fi; pause ;;
+            menu) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
 setup_network_tuning() {
     local f="/etc/sysctl.d/99-eyadtech.conf" bbr=0 kv k
     modprobe tcp_bbr >/dev/null 2>&1 || true
@@ -538,6 +651,9 @@ setup_network_tuning() {
         "net.ipv4.tcp_rmem=4096 87380 16777216" "net.ipv4.tcp_wmem=4096 65536 16777216"
         net.ipv4.udp_rmem_min=16384 net.ipv4.udp_wmem_min=16384 net.core.netdev_max_backlog=16384
         fs.file-max=655350 vm.swappiness=10
+        net.ipv4.tcp_syncookies=1 net.ipv4.tcp_synack_retries=2 net.ipv4.tcp_syn_retries=3
+        net.ipv4.tcp_max_orphans=65536 net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.default.rp_filter=1
+        net.ipv4.icmp_echo_ignore_broadcasts=1 net.ipv4.icmp_ignore_bogus_error_responses=1
     )
     (( bbr )) && keys+=(net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr)
     mkdir -p /etc/sysctl.d /etc/modules-load.d
@@ -644,6 +760,7 @@ write_xray_config() {
         return
     fi
     xray_log_perms
+    : >> "$XRAY_CONF" && chmod 600 "$XRAY_CONF"   # private before any secret is written
     cat > "$XRAY_CONF" <<EOF
 {
   "log": { "loglevel": "warning", "access": "/var/log/xray/access.log" },
@@ -692,7 +809,7 @@ EOF
     if ! xray_api_guard; then   # no guard, no live user management
         xray_edit '.api.services = ["StatsService"]' || return 1
     fi
-    chmod 644 "$XRAY_CONF"
+    chmod 600 "$XRAY_CONF"
     xray run -test -c "$XRAY_CONF" || xray_edit "$WS_NO_HEARTBEAT" || return 1
     xray run -test -c "$XRAY_CONF" && xray_log_perms && systemctl enable xray && systemctl restart xray
 }
@@ -753,6 +870,10 @@ write_nginx_conf() {
         echo '    default $remote_addr;'
         echo '    "~^1:(?<cfip>[0-9A-Fa-f:.]+)$" $cfip;'
         echo "}"
+        if shield_on; then    # keyed by real client IP, not the Cloudflare edge
+            echo 'limit_conn_zone $eyad_client_ip zone=eyad_conn:20m;'
+            echo 'limit_req_zone $eyad_client_ip zone=eyad_req:20m rate=30r/s;'
+        fi
         echo "server {"
         echo "    listen 80;"
         echo "    listen [::]:80;"
@@ -807,6 +928,9 @@ write_nginx_conf() {
 XEOF
         echo "}"
     } > "$NGINX_CONF"
+    if shield_on; then   # not on /xhttp (many POSTs per user) or the ACME path
+        sed -i -E '/^    location (\/ |\/vless |\/vmess |\/trojan |= )/a\        limit_conn eyad_conn 50;\n        limit_req zone=eyad_req burst=60 nodelay;\n        limit_conn_status 429;\n        limit_req_status 429;' "$NGINX_CONF"
+    fi
     local ngv; ngv="$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
     if [[ -n "$ngv" && "$(printf '1.15.6\n%s\n' "$ngv" | sort -V | head -1)" == 1.15.6 ]]; then   # older Nginx rejects the directive
         sed -i '/proxy_connect_timeout 10s;/a\        proxy_socket_keepalive on;' "$NGINX_CONF"
@@ -816,19 +940,20 @@ XEOF
 }
 
 setup_ssh_ws() {
-    local sp owner_esc
+    local sp
     sp="$(ssh_port_now)"
-    owner_esc="${OWNER_NAME//\\/\\\\}"; owner_esc="${owner_esc//\"/\\\"}"
     cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
 #!/usr/bin/env python3
 # EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
 import asyncio
+import ipaddress
 import os
 import socket
+import time
 LISTEN = ("127.0.0.1", __LPORT__)
 SSH = ("127.0.0.1", __SSHPORT__)
 BRAND_FILE = "__BRANDFILE__"   # optional one-line text, set from the menu; overrides DEFAULT_BRAND if present
-DEFAULT_BRAND = "__OWNERNAME__"   # baked in at install time from OWNER_NAME at the top of the script
+DEFAULT_BRAND = ""   # baked in at install time from OWNER_NAME at the top of the script
 MAX_CONN = 4000   # concurrent tunnels; further clients are closed at once
 ACTIVE = 0
 
@@ -894,21 +1019,98 @@ def remember(sw, head):
                 return None
     return None
 
+# ---- flood guard: per-IP ceiling and temporary ban ----
+SHIELD_OFF = "/etc/eyadtech-shield.off"
+TRUSTED = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128", "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32")]
+MAX_PER_IP, BAD_MAX, BAD_WINDOW, BAN_SECONDS = 40, 20, 60, 300
+PER_IP, BAD, BAN_UNTIL = {}, {}, {}
+
+def shield_key(ip):
+    """the address to count, or None (shield off, loopback, Cloudflare, unknown)"""
+    if os.path.exists(SHIELD_OFF):
+        return None
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    a = getattr(a, "ipv4_mapped", None) or a
+    if a.is_loopback or any(a in n for n in TRUSTED):
+        return None
+    return str(a)
+
+def banned(ip):
+    if ip is None or ip not in BAN_UNTIL:
+        return False
+    if time.monotonic() < BAN_UNTIL[ip]:
+        return True
+    del BAN_UNTIL[ip]
+    return False
+
+def strike(ip):
+    if ip is None:
+        return
+    now = time.monotonic()
+    if len(BAD) > 10000:
+        BAD.clear()
+    hits = [t for t in BAD.get(ip, ()) if now - t < BAD_WINDOW] + [now]
+    if len(hits) < BAD_MAX:
+        BAD[ip] = hits
+        return
+    BAD.pop(ip, None)
+    for k in [k for k, v in BAN_UNTIL.items() if v <= now]:
+        del BAN_UNTIL[k]
+    BAN_UNTIL[ip] = now + BAN_SECONDS
+    print("SHIELD BAN %s for %ds" % (ip, BAN_SECONDS), flush=True)
+
+def client_ip(peer, head):
+    """X-Real-IP is believed only from the local proxy"""
+    try:
+        local = ipaddress.ip_address(peer).is_loopback
+    except ValueError:
+        return peer
+    if local:
+        for line in head.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]:
+            name, _, value = line.partition(b":")
+            if name.strip().lower() == b"x-real-ip":
+                return value.strip().decode("ascii", "replace")
+    return peer
+
+async def read_head(r, seen):
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        d = await r.read(65536)
+        if not d or len(buf) > 65536:
+            return None
+        buf += d
+        seen.append(len(d))
+    return buf
+
 async def handle(cr, cw):
     global ACTIVE
     if ACTIVE >= MAX_CONN:
         await close(cw)
         return
     ACTIVE += 1
-    path = sw = None
+    path = sw = key = None
     try:
         tune(cw)
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            d = await asyncio.wait_for(cr.read(65536), 30)
-            if not d or len(buf) > 65536:
-                return
-            buf += d
+        # one deadline for the whole request header (slowloris)
+        seen = []
+        peer = (cw.get_extra_info("peername") or ("",))[0]
+        try:
+            buf = await asyncio.wait_for(read_head(cr, seen), 15)
+        except asyncio.TimeoutError:
+            buf = None
+        if buf is None:
+            if seen:                     # half a header: malformed. A bare TCP probe is not counted
+                strike(shield_key(peer))
+            return
+        ip = shield_key(client_ip(peer, buf))
+        if banned(ip) or (ip and PER_IP.get(ip, 0) >= MAX_PER_IP):
+            return
+        if ip:
+            key = ip
+            PER_IP[key] = PER_IP.get(key, 0) + 1
         rest = buf.split(b"\r\n\r\n", 1)[1]
         sr, sw = await asyncio.open_connection(*SSH)
         tune(sw)
@@ -923,6 +1125,10 @@ async def handle(cr, cw):
         pass
     finally:
         ACTIVE -= 1
+        if key:
+            PER_IP[key] -= 1
+            if not PER_IP[key]:
+                del PER_IP[key]
         if path:
             try:
                 os.remove(path)
@@ -939,7 +1145,16 @@ async def main():
 
 asyncio.run(main())
 PYEOF
-    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/; s|__BRANDFILE__|$BRAND_FILE|; s|__OWNERNAME__|$owner_esc|" /usr/local/bin/eyad-ws-ssh.py
+    sed -i "s/__LPORT__/$PORT_SSHWS/; s/__SSHPORT__/$sp/; s|__BRANDFILE__|$BRAND_FILE|" /usr/local/bin/eyad-ws-ssh.py
+    OWNER_NAME="$OWNER_NAME" python3 - /usr/local/bin/eyad-ws-ssh.py <<'PYEOF' || return 1
+import os, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    src = f.read()
+brand = os.environ.get("OWNER_NAME", "")
+with open(path, "w", encoding="utf-8") as f:
+    f.write(src.replace('DEFAULT_BRAND = ""', "DEFAULT_BRAND = " + repr(brand), 1))
+PYEOF
     chmod +x /usr/local/bin/eyad-ws-ssh.py
     cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
 [Unit]
@@ -965,14 +1180,15 @@ upgrade_ssh_ws() {
     clear
     ui_banner
     ui_phase "UPDATE"
-    : >> "$LOG_FILE"; STEP_N=0; STEP_T=15
-    ovpn_installed && STEP_T=16
+    : >> "$LOG_FILE"; STEP_N=0; STEP_T=16
+    ovpn_installed && STEP_T=17
     cleanup_legacy_scripts >>"$LOG_FILE" 2>&1 || true     # legacy badvpn/udpgw units and banners, before eyad-udpgw is rebuilt
     xray_db_sync >>"$LOG_FILE" 2>&1
     domain_info_migrate >>"$LOG_FILE" 2>&1 || true
     run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
     run_step "Disabling unused daemons"        disable_bloat_services || true
     run_step "Updating Xray-core"              install_xray upgrade || warn "Xray update failed: previous core kept."
+    run_step "Security hardening"              v38_hardening || true
     run_step "SSH keep-alive tuning"           configure_ssh_tuning || true
     run_step "Installing SSH WebSocket bridge" setup_ssh_ws  || { sleep 3; return 1; }
     run_step "Opening ports (UFW)"             setup_firewall || true
@@ -1021,7 +1237,10 @@ setup_firewall() {
     for p in 22 80 443 8080 10000 $NGINX_EXTRA_PORTS $TLS_EXTRA_PORTS; do ufw allow "${p}/tcp"; done
     ufw allow "$(hy_port)/udp"
     setup_antitorrent_fw
-    ufw --force enable
+    ufw_deny_amplification
+    ufw --force enable || return 1
+    ddos_shield_apply || echo "DDoS shield not loaded (menu → Security → DDoS Shield)"
+    return 0
 }
 
 GH_TOKEN_FILE="$APP_DIR/github.token"      # optional, root-only
@@ -1076,7 +1295,7 @@ install_shortcut() {
     chmod 700 "$tmp"; mv -f "$tmp" /usr/local/bin/menu
     install_autostart
     eyad_hooks_install
-    printf 'PATH=%s\n0 0 * * * root /usr/local/bin/menu --cleanup >/dev/null 2>&1\n0 3 * * * root /usr/local/bin/menu --daily-vip-maintenance >/dev/null 2>&1\n' "$PATH" > /etc/cron.d/eyadtech
+    eyad_cron_write
 }
 
 # shared: write Nginx (80) for <domain>, request cert (adds 443), save domain
@@ -1215,7 +1434,7 @@ tlsp_write_relay() {   # installs the relay (stdlib Python 3 only, no pip packag
 #                                                         inbound (TLSP_XRAY_TARGET, path TLSP_XRAY_PATH) with
 #                                                         the client IP set the way nginx sets it.
 #   GET /health from 127.0.0.1 only:                      TLSP_RELAY_OK
-import asyncio, base64, hashlib, hmac, ipaddress, json, os, struct, sys
+import asyncio, base64, hashlib, hmac, ipaddress, json, os, struct, sys, time
 from urllib.parse import urlsplit, parse_qs
 
 ENV = os.environ.get
@@ -1261,6 +1480,49 @@ if not TOKEN:
     print("tlsp: TLSP_TOKEN is empty, all connections will be refused", file=sys.stderr)
 
 active = 0
+
+# ---- flood guard: per-IP ceiling and temporary ban ----
+SHIELD_OFF = "/etc/eyadtech-shield.off"
+TRUSTED = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128", "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32")]
+MAX_PER_IP, BAD_MAX, BAD_WINDOW, BAN_SECONDS = 40, 20, 60, 300
+PER_IP, BAD, BAN_UNTIL = {}, {}, {}
+
+def shield_key(ip):
+    """the address to count, or None (shield off, loopback, Cloudflare, unknown)"""
+    if os.path.exists(SHIELD_OFF):
+        return None
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    a = getattr(a, "ipv4_mapped", None) or a
+    if a.is_loopback or any(a in n for n in TRUSTED):
+        return None
+    return str(a)
+
+def banned(ip):
+    if ip is None or ip not in BAN_UNTIL:
+        return False
+    if time.monotonic() < BAN_UNTIL[ip]:
+        return True
+    del BAN_UNTIL[ip]
+    return False
+
+def strike(ip):
+    if ip is None:
+        return
+    now = time.monotonic()
+    if len(BAD) > 10000:
+        BAD.clear()
+    hits = [t for t in BAD.get(ip, ()) if now - t < BAD_WINDOW] + [now]
+    if len(hits) < BAD_MAX:
+        BAD[ip] = hits
+        return
+    BAD.pop(ip, None)
+    for k in [k for k, v in BAN_UNTIL.items() if v <= now]:
+        del BAN_UNTIL[k]
+    BAN_UNTIL[ip] = now + BAN_SECONDS
+    print("SHIELD BAN %s for %ds" % (ip, BAN_SECONDS), flush=True)
 
 
 class ProtocolError(Exception):
@@ -1409,10 +1671,20 @@ def handshake_token(payload):                        # first WebSocket message: 
 
 
 async def session(reader, writer, peer):
-    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), HANDSHAKE_TIMEOUT)
+    who = shield_key(peer[0])
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), HANDSHAKE_TIMEOUT)
+    except asyncio.LimitOverrunError:
+        strike(who)
+        raise
+    except asyncio.IncompleteReadError as exc:
+        if exc.partial:                  # half a header; a bare TCP probe is not counted
+            strike(who)
+        raise
     lines = head[:-4].decode("latin-1").split("\r\n")
     parts = lines[0].split(" ")
     if len(parts) != 3:
+        strike(who)
         writer.write(reply("400 Bad Request"))
         return
     method, raw_target, version = parts
@@ -1442,13 +1714,16 @@ async def session(reader, writer, peer):
     authed = False
     if token:
         if not token_ok(token.encode()):
+            strike(who)
             writer.write(reply("403 Forbidden"))
             return
         authed = True
     elif not (websocket and route == "ssh"):        # no token: only the SSH WebSocket handshake frame may follow
+        strike(who)
         writer.write(reply("403 Forbidden"))
         return
     if route not in TARGETS:
+        strike(who)
         writer.write(reply("400 Bad Request"))
         return
 
@@ -1472,6 +1747,7 @@ async def session(reader, writer, peer):
     if websocket:
         key = hdr.get("sec-websocket-key", "")
         if not key:
+            strike(who)
             writer.write(reply("400 Bad Request"))
             return
         accept = base64.b64encode(hashlib.sha1(key.encode() + WS_GUID).digest()).decode()
@@ -1481,6 +1757,7 @@ async def session(reader, writer, peer):
         if not authed:                               # no header token: the first message must carry it
             opcode, payload = await asyncio.wait_for(read_frame(reader), HANDSHAKE_TIMEOUT)
             if opcode not in (0x1, 0x2) or not token_ok(handshake_token(payload)):
+                strike(who)
                 writer.write(frame(0x8, struct.pack("!H", 1008)))
                 return
 
@@ -1509,9 +1786,15 @@ async def handle(reader, writer):
         writer.write(reply("503 Service Unavailable"))
         writer.close()
         return
+    peer = writer.get_extra_info("peername") or ("0.0.0.0", 0)
+    ip = shield_key(peer[0])
+    if banned(ip) or (ip and PER_IP.get(ip, 0) >= MAX_PER_IP):
+        writer.close()
+        return
+    if ip:
+        PER_IP[ip] = PER_IP.get(ip, 0) + 1
     active += 1
     try:
-        peer = writer.get_extra_info("peername") or ("0.0.0.0", 0)
         await session(reader, writer, peer)
     except (asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError,
             ProtocolError, OSError):
@@ -1520,6 +1803,10 @@ async def handle(reader, writer):
         print("tlsp: session error: %s" % type(exc).__name__, file=sys.stderr)
     finally:
         active -= 1
+        if ip:
+            PER_IP[ip] -= 1
+            if not PER_IP[ip]:
+                del PER_IP[ip]
         writer.close()
 
 
@@ -1620,7 +1907,7 @@ full_install() {
     clear
     ui_banner
     echo
-    : > "$LOG_FILE"; STEP_N=0; STEP_T=24
+    : > "$LOG_FILE"; STEP_N=0; STEP_T=25
     ui_phase "PHASE 1 · SYSTEM & KERNEL TUNING"
     run_step "Removing legacy scripts and banners"  cleanup_legacy_scripts || true
     run_step "Swap (2GB, if needed)"                  setup_swap || true
@@ -1679,6 +1966,7 @@ full_install() {
         warn "Shortcut not installed (check SCRIPT_URL). You can still run this script directly."
     fi
     STEP_T=0
+    run_step "Security hardening" v38_hardening || true
     touch "$FLAG_FILE"; echo "$BUILD_STAMP" > "$APP_DIR/.version"
     pro_watchdog_auto >>"$LOG_FILE" 2>&1 || warn "Watchdog not installed (PRO TOOLS → Watchdog)."
     echo; ui_progress 1 1 | sed 's/^/  /'; echo
@@ -1922,8 +2210,8 @@ _xray_edit() {   # xray_edit <jq args...> <filter>
     local tmp
     tmp="$(mktemp "$XRAY_CONF.XXXXXX")" || return 1
     if jq "$@" "$XRAY_CONF" 2>/dev/null | jq "$VLESS_SYNC" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
-        chmod 644 "$tmp"
-        cp -f "$XRAY_CONF" "$XRAY_CONF.bak"
+        chmod 600 "$tmp"
+        cp -f "$XRAY_CONF" "$XRAY_CONF.bak"; chmod 600 "$XRAY_CONF.bak"
         mv -f "$tmp" "$XRAY_CONF"
     else
         rm -f "$tmp"; return 1
@@ -3957,8 +4245,8 @@ backup_restore() {
     if [[ "$scope" == 1 || "$scope" == 2 ]]; then
         [[ -d "$st/x/eyadtech" ]] && cp -a "$st/x/eyadtech/." "$APP_DIR/" && ok "Database files restored."
         if [[ -f "$st/x/xray/config.json" ]]; then
-            cp -a "$XRAY_CONF" "$XRAY_CONF.pre-restore" 2>/dev/null
-            cp "$st/x/xray/config.json" "$XRAY_CONF"; chmod 644 "$XRAY_CONF"
+            cp -a "$XRAY_CONF" "$XRAY_CONF.pre-restore" 2>/dev/null; chmod 600 "$XRAY_CONF.pre-restore" 2>/dev/null
+            cp "$st/x/xray/config.json" "$XRAY_CONF"; chmod 600 "$XRAY_CONF"
             if xray run -test -c "$XRAY_CONF" >/dev/null 2>&1 && systemctl restart xray && sleep 1 && systemctl is-active --quiet xray; then ok "Xray config restored."
             else err "Restored Xray config invalid - rolled back."; cp -a "$XRAY_CONF.pre-restore" "$XRAY_CONF"; systemctl restart xray; fi
         fi
@@ -5135,6 +5423,13 @@ write_haproxy_cfg() {   # -> $HAP_CFG.new
             echo "    bind 0.0.0.0:$p"
             [[ $v6 -eq 1 ]] && echo "    bind :::$p v6only"
         done
+        if shield_on; then    # loopback and Cloudflare edges carry many users: never counted
+            echo "    stick-table type ipv6 size 100k expire 30s store conn_cur,conn_rate(10s)"
+            echo "    acl eyad_trusted src 127.0.0.0/8 ::1 $CF_NET4 $CF_NET6"
+            echo "    tcp-request connection track-sc0 src if !eyad_trusted"
+            echo "    tcp-request connection reject if !eyad_trusted { sc0_conn_cur gt 60 }"
+            echo "    tcp-request connection reject if !eyad_trusted { sc0_conn_rate gt 80 }"
+        fi
         echo "    tcp-request inspect-delay 3s"
         echo "    tcp-request content accept if { req.ssl_hello_type 1 }"
         [[ -n "$rsni" ]] && echo "    use_backend bk_reality if { req.ssl_sni -i $rsni }"
@@ -5851,11 +6146,12 @@ security_menu() {
     local c
     while true; do
         ui_menu_page "SECURITY & FAIL2BAN"
-        ui_opts "1:Protection status" "2:Failed login attempts" "3:SSH login history" "4:Suspicious attempts" "5:Fail2Ban" "6:Security updates" "7:Open ports" "8:Users & permissions" "9:Update Ubuntu packages"
+        ui_opts "1:Protection status" "2:Failed login attempts" "3:SSH login history" "4:Suspicious attempts" "5:Fail2Ban" "6:Security updates" "7:Open ports" "8:Users & permissions" "9:Update Ubuntu packages" "10:DDoS Shield"
         ui_select c
         case "$c" in
             1) sec_status ;; 2) sec_failed ;; 3) sec_history ;; 4) sec_suspicious ;;
             5) sec_f2b ;; 6) sec_updates ;; 7) sec_ports ;; 8) sec_users ;; 9) tools_update ;;
+            10) ddos_menu ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -6361,7 +6657,7 @@ UEOF
 udpc_firewall() {   # udpc_firewall open|close   (the client hops over the whole UDP range)
     command -v ufw >/dev/null 2>&1 || return 0
     ufw status 2>/dev/null | grep -q '^Status: active' || return 0
-    if [[ "$1" == open ]]; then ufw allow 1:65535/udp >/dev/null 2>&1
+    if [[ "$1" == open ]]; then ufw_deny_amplification; ufw allow 1:65535/udp >/dev/null 2>&1
     else ufw --force delete allow 1:65535/udp >/dev/null 2>&1; fi
     return 0
 }
@@ -6376,7 +6672,7 @@ udpc_download() {   # tries: custom URL -> $UDPC_URL -> built-in mirrors; keeps 
     list+=("${UDPC_URLS[@]}")
     for u in "${list[@]}"; do
         rm -f "$tmp"
-        curl -fsSL --max-time 120 -o "$tmp" "$u" || continue
+        curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 -o "$tmp" "$u" || continue
         size="$(stat -c %s "$tmp" 2>/dev/null || echo 0)"
         if (( size > 200000 )) && verify_pin "$tmp" udp-custom && elf_ok "$tmp"; then
             chmod +x "$tmp"; mv -f "$tmp" "$UDPC_BIN"; echo "$u" > "$UDPC_DIR/.source"; return 0
@@ -6485,9 +6781,9 @@ udpc_do_url() {
     ui_title "SOURCE"; ui_kv "URL" "$(head -1 "$UDPC_URL_FILE" 2>/dev/null || echo 'built-in mirrors')"; ui_bot
     ui_in "URL [built-in]" u
     if [[ -z "$u" ]]; then rm -f "$UDPC_URL_FILE"; ok "Using built-in mirrors."; pause; return; fi
-    [[ "$u" =~ ^https?://[^[:space:]]+$ ]] || { err "Invalid URL."; pause; return; }
+    [[ "$u" =~ ^https://[^[:space:]]+$ ]] || { err "Invalid URL (https:// only)."; pause; return; }
     mkdir -p "$UDPC_DIR"; tmp="$UDPC_DIR/.test.tmp"
-    if curl -fsSL --max-time 120 -o "$tmp" "$u" && elf_ok "$tmp" && size="$(stat -c %s "$tmp")" && (( size > 200000 )); then
+    if curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 -o "$tmp" "$u" && elf_ok "$tmp" && size="$(stat -c %s "$tmp")" && (( size > 200000 )); then
         printf '%s' "$u" > "$UDPC_URL_FILE"; ok "URL saved."
     else
         err "Not a valid Linux binary. Nothing changed."
@@ -6572,7 +6868,7 @@ sdns_get_binary() {
     mkdir -p "$SDNS_DIR"
     if [[ -s "$SDNS_BINURL_FILE" ]]; then       # 1) a prebuilt binary supplied by the owner
         url="$(head -1 "$SDNS_BINURL_FILE")"
-        if curl -fsSL --max-time 180 -o "$SDNS_BIN.tmp" "$url" && verify_pin "$SDNS_BIN.tmp" sdns && elf_ok "$SDNS_BIN.tmp" && chmod +x "$SDNS_BIN.tmp" && sdns_bin_works "$SDNS_BIN.tmp"; then
+        if curl --proto '=https' --proto-redir '=https' -fsSL --max-time 180 -o "$SDNS_BIN.tmp" "$url" && verify_pin "$SDNS_BIN.tmp" sdns && elf_ok "$SDNS_BIN.tmp" && chmod +x "$SDNS_BIN.tmp" && sdns_bin_works "$SDNS_BIN.tmp"; then
             mv -f "$SDNS_BIN.tmp" "$SDNS_BIN"; return 0
         fi
         rm -f "$SDNS_BIN.tmp"
@@ -6814,8 +7110,8 @@ sdns_menu() {
                ui_in "URL [build from source]" u
                mkdir -p "$SDNS_DIR"
                if [[ -z "$u" ]]; then rm -f "$SDNS_BINURL_FILE"; ok "Will build from source."
-               elif [[ "$u" =~ ^https?://[^[:space:]]+$ ]]; then printf '%s' "$u" > "$SDNS_BINURL_FILE"; ok "Saved."
-               else err "Invalid URL."; fi
+               elif [[ "$u" =~ ^https://[^[:space:]]+$ ]]; then printf '%s' "$u" > "$SDNS_BINURL_FILE"; ok "Saved."
+               else err "Invalid URL (https:// only)."; fi
                pause ;;
             7) ui_page "SLOWDNS › LOGS"; journalctl -u eyad-slowdns --no-pager -n 40 -o short 2>/dev/null | cut -c1-150 | ui_block "LOG"; pause ;;
             8) if confirm "Remove SlowDNS completely (keys included)?"; then sdns_do_uninstall; ok "Removed."; fi; pause ;;
@@ -7843,7 +8139,7 @@ pro_restore_files() {   # pro_restore_files <rootfs>
         cp -a "$r$p" "$p" || return 1
     done
     pro_restore_domains "${r%/rootfs}/domain_info" "$r$DOMAIN_FILE" || return 1
-    [[ -f "$XRAY_CONF" ]] && chmod 644 "$XRAY_CONF"
+    xray_private_perms
     [[ -f "$PRO_ENV" ]] && chmod 600 "$PRO_ENV"
     return 0
 }
@@ -7860,6 +8156,7 @@ pro_restore_services() {
         if xray run -test -c "$XRAY_CONF" >>"$LOG_FILE" 2>&1; then ok "Xray config valid."; else err "Restored Xray config failed the test (see $LOG_FILE)."; fi
     fi
     ssh_allow_forwarding >>"$LOG_FILE" 2>&1 || warn "SSH forwarding not updated."
+    v38_hardening >>"$LOG_FILE" 2>&1
     xray_upgrade_inbounds >>"$LOG_FILE" 2>&1 || warn "VLESS Reality / XHTTP not added."
     ssl_migrate; pro_install_ssl_cron >/dev/null || warn "SSL renewal cron not installed."
     build_haproxy_pem || true
@@ -8414,6 +8711,9 @@ pro_watchdog_run() {    # CLI: menu --watchdog
     pro_file_guard
     pro_ssh_guard
     pro_firewall_guard
+    if shield_on && [[ -f "$DDOS_UNIT" ]] && ! iptables -C INPUT -j EYAD_DDOS 2>/dev/null; then
+        systemctl restart eyad-ddos-shield && pro_wd_log "DDoS shield rules restored"
+    fi
     pro_ssl_guard
     pro_ram_guard
     pro_choke_check
@@ -8779,11 +9079,93 @@ pro_migrate_menu() {
     esac
 }
 
+# ---------------------------- v38 hardening ----------------------------------
+SSH_PO_CONF="/etc/ssh/sshd_config.d/99-eyadtech-permitopen.conf"
+
+xray_private_perms() {   # client secrets and Reality keys: root only
+    local f
+    for f in "$XRAY_CONF" "$XRAY_CONF".bak "$XRAY_CONF".pre-restore* "$REALITY_ENV"; do
+        [[ -f "$f" ]] && chmod 600 "$f"
+    done
+    return 0
+}
+
+quota_mode_default() {   # quotas are plan totals unless the admin chose the daily reset
+    mkdir -p "$APP_DIR"
+    [[ -f "$APP_DIR/.daily_reset" ]] || touch "$APP_DIR/.keep_usage"
+}
+
+eyad_cron_write() {      # 03:15: after the 03:00 watchdog night job
+    printf 'PATH=%s\n0 0 * * * root /usr/local/bin/menu --cleanup >/dev/null 2>&1\n15 3 * * * root /usr/local/bin/menu --daily-vip-maintenance >/dev/null 2>&1\n' "$PATH" > /etc/cron.d/eyadtech
+}
+
+ssh_reload() { systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null; }
+
+ssh_permitopen_apply() {   # opt-in: non-root SSH users may forward to UDPGW only
+    if [[ ! -f "$APP_DIR/.ssh_udpgw_only" ]]; then
+        [[ -f "$SSH_PO_CONF" ]] || return 0
+        rm -f "$SSH_PO_CONF"; sshd -t && ssh_reload
+        return
+    fi
+    grep -qiE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config || return 1
+    mkdir -p "${SSH_PO_CONF%/*}" /run/sshd
+    printf 'Match User *,!root\n    PermitOpen 127.0.0.1:7100 127.0.0.1:7200 127.0.0.1:7300 [::1]:7100 [::1]:7200 [::1]:7300\n' > "$SSH_PO_CONF"
+    chmod 644 "$SSH_PO_CONF"
+    if ! sshd -t; then rm -f "$SSH_PO_CONF"; return 1; fi
+    ssh_reload
+}
+
+v38_hardening() {        # install, upgrade and restore
+    quota_mode_default
+    if [[ -f "$XRAY_CONF" ]]; then xray_log_perms; xray_private_perms; fi   # root drop-in first
+    [[ -f /etc/cron.d/eyadtech ]] && eyad_cron_write
+    ssh_permitopen_apply || echo "SSH forwarding limit not applied: SSH left unrestricted"
+    return 0
+}
+
+pro_night_menu() {
+    local c
+    while true; do
+        ui_menu_page "PRO TOOLS › NIGHT & LIMITS"
+        ui_title "STATUS"
+        ui_kv "03:00 reboot" "$([[ -f "$APP_DIR/.no_night_reboot" ]] && echo off || echo on)"
+        ui_kv "Data quota" "$([[ -f "$APP_DIR/.keep_usage" ]] && echo 'total plan' || echo 'daily reset')"
+        ui_kv "SSH forwards" "$([[ -f "$APP_DIR/.ssh_udpgw_only" ]] && echo 'UDPGW only' || echo 'unrestricted')"
+        ui_bot
+        ui_opts "1:Night reboot on / off" "2:Quota: total / daily reset" "3:SSH: UDPGW only on / off"
+        ui_select c
+        case "$c" in
+            1) mkdir -p "$APP_DIR"
+               if [[ -f "$APP_DIR/.no_night_reboot" ]]; then rm -f "$APP_DIR/.no_night_reboot"; ok "Night reboot ON (needs the watchdog)."
+               else touch "$APP_DIR/.no_night_reboot"; ok "Night reboot OFF."; fi; pause ;;
+            2) mkdir -p "$APP_DIR"
+               if [[ -f "$APP_DIR/.keep_usage" ]]; then
+                   if confirm "Reset used data every night (quota becomes per day)?"; then
+                       rm -f "$APP_DIR/.keep_usage"; touch "$APP_DIR/.daily_reset"; save_on_change_backup; ok "Daily Reset Quota."; fi
+               else touch "$APP_DIR/.keep_usage"; rm -f "$APP_DIR/.daily_reset"; save_on_change_backup; ok "Total Plan Quota."; fi; pause ;;
+            3) mkdir -p "$APP_DIR"
+               if [[ -f "$APP_DIR/.ssh_udpgw_only" ]]; then
+                   rm -f "$APP_DIR/.ssh_udpgw_only"
+                   if ssh_permitopen_apply; then ok "Forwarding unrestricted."; else err "SSH not reloaded: check sshd -t."; fi
+               else
+                   warn "SSH tunnel users lose internet access: only UDPGW stays reachable."
+                   if confirm "Enable anyway?"; then
+                       touch "$APP_DIR/.ssh_udpgw_only"
+                       if ssh_permitopen_apply; then ok "UDPGW only (new sessions)."
+                       else rm -f "$APP_DIR/.ssh_udpgw_only"; err "Not applied: SSH unchanged."; fi
+                   fi
+               fi; pause ;;
+            menu) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
+}
+
 pro_menu() {
     local c
     while true; do
         ui_menu_page "PRO TOOLS"
-        ui_opts "1:Telegram Bot & Encryption" "2:Send test message" "3:Encrypted backup / schedule" "4:Backup & Restore (.enc / token)" "5:Long-term SSL" "6:24/7 Port Watchdog" "7:Device limits" "8:Local Backup & Restore" "9:Telegram Control Panel"
+        ui_opts "1:Telegram Bot & Encryption" "2:Send test message" "3:Encrypted backup / schedule" "4:Backup & Restore (.enc / token)" "5:Long-term SSL" "6:24/7 Port Watchdog" "7:Device limits" "8:Local Backup & Restore" "9:Telegram Control Panel" "10:Night reboot, quota, SSH"
         ui_select c
         case "$c" in
             1) pro_telegram_setup ;;
@@ -8795,6 +9177,7 @@ pro_menu() {
             7) pro_limits_menu ;;
             8) backup_menu ;;
             9) tgbot_menu ;;
+            10) pro_night_menu ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -9164,7 +9547,7 @@ def apply_xray(cfg):
     except (OSError, ValueError):
         old = None
     tmp = XRAY_CONF[:-5] + ".new.json"
-    write_file(tmp, json.dumps(cfg, indent=2), 0o644)
+    write_file(tmp, json.dumps(cfg, indent=2), 0o600)
     t = run("xray", "run", "-test", "-c", tmp)
     if t.returncode != 0:
         os.unlink(tmp)
@@ -9520,7 +9903,7 @@ def server_ip():
             lines = f.read().split("\n")        # keep empty ISP / city lines in place
     while lines and lines[-1] == "":
         lines.pop()
-    if lines and lines[0].strip() not in ("", "unknown"):
+    if lines and lines[0].strip().lower() not in ("", "unknown"):
         return lines[0].strip()
     ip = ""
     for cmd in (("curl", "-s4", "--max-time", "3", "ifconfig.me"), ("ip", "-4", "route", "get", "1.1.1.1")):
@@ -9924,12 +10307,13 @@ def xray_poll():
     return out
 
 
+def ssh_ports():
+    """every port sshd listens on, drop-in files included (same source as ssh_sessions)"""
+    return re.findall(r"(?m)^port (\d+)$", run("sshd", "-T").stdout) or ["22"]
+
+
 def ssh_port():
-    for line in read_lines("/etc/ssh/sshd_config"):
-        f = line.split()
-        if len(f) == 2 and f[0] == "Port" and f[1].isdigit():
-            return f[1]
-    return "22"
+    return ssh_ports()[0]
 
 
 def ssh_bytes():
@@ -9939,7 +10323,7 @@ def ssh_bytes():
         m = re.match(r"\s*(\d+)\s+sshd(?:-session)?: ([A-Za-z0-9_-]+)(?:@\S+)?\s*$", line)
         if m and ssh_managed(m.group(2)):
             pids[m.group(1)] = m.group(2)
-    r = run("ss", "-Htinp", "state", "established", "( sport = :%s )" % ssh_port())
+    r = run("ss", "-Htinp", "state", "established", "( %s )" % " or ".join("sport = :%s" % p for p in ssh_ports()))
     if r.returncode != 0:
         return {}
     socks, cur = {}, None
