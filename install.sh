@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v32"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v33"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -1730,7 +1730,7 @@ dash_header() {   # bracket box with open sides around the brand
     _dash_edge "└" "┘" "$w"
 }
 dash_system() {   # open-right frame: host, meters, network
-    local w avail ram mw load dom badge badge_col
+    local w avail ram mw load dom badge badge_col v2dom v2badge v2col
     local val='\033[0;38;5;44m'
     w="$(_dash_w)"; avail=$(( w - 12 ))
     ram=$(( RAM_TOTAL > 0 ? RAM_USED * 100 / RAM_TOTAL : 0 ))
@@ -1751,6 +1751,16 @@ dash_system() {   # open-right frame: host, meters, network
     else
         _dash_row "DOMAIN" "${val}${dom:0:avail}"
         printf '%s%b│%b%*s%b%s%b\n' "$M" "$C_FRAME" "$N" 10 '' "$badge_col" "$badge" "$N"
+    fi
+    if domain_is_dual; then                                   # dual mode: the V2Ray domain gets its own row
+        v2dom="$(get_domain_v2)"; [[ -z "$v2dom" ]] && v2dom="not set"
+        if tls_v2_up; then v2badge="TLS OK"; v2col="$C_OK"; else v2badge="NO TLS"; v2col="$C_ERR"; fi
+        if (( ${#v2dom} + 2 + ${#v2badge} <= avail )); then
+            _dash_row "V2RAY" "${val}${v2dom}  ${v2col}${v2badge}"
+        else
+            _dash_row "V2RAY" "${val}${v2dom:0:avail}"
+            printf '%s%b│%b%*s%b%s%b\n' "$M" "$C_FRAME" "$N" 10 '' "$v2col" "$v2badge" "$N"
+        fi
     fi
     _dash_edge "└" "┘" "$w"
 }
@@ -4887,14 +4897,14 @@ acme_issue() {   # <server> <domain>...  : webroot first, standalone (port 80 fr
     for d in "$@"; do dargs+=(-d "$d"); done
     [[ -n "${SSL_FORCE:-}" ]] && force=(--force)
     mkdir -p "$ACME_WEBROOT/.well-known/acme-challenge"
-    acme --issue "${dargs[@]}" --server "$server" --keylength ec-256 --webroot "$ACME_WEBROOT" "${force[@]}"
+    acme --issue "${dargs[@]}" --server "$server" --keylength ec-384 --webroot "$ACME_WEBROOT" "${force[@]}"
     rc=$?
     (( rc == 0 || rc == 2 )) && return 0          # 2 = still valid, nothing to renew
     echo "Webroot failed ($server): retrying standalone"
     for u in nginx apache2; do
         systemctl is-active --quiet "$u" 2>/dev/null && { systemctl stop "$u"; stopped+=("$u"); }
     done
-    acme --issue "${dargs[@]}" --server "$server" --keylength ec-256 --standalone \
+    acme --issue "${dargs[@]}" --server "$server" --keylength ec-384 --standalone \
         --pre-hook "systemctl stop nginx || true" --post-hook "systemctl start nginx || true" "${force[@]}"
     rc=$?
     for u in "${stopped[@]}"; do systemctl start "$u"; done
@@ -6013,6 +6023,13 @@ msg_create_new() {
 
 tls_up() {   # certificate present AND HAProxy (or the Nginx fallback) really listening on 443
     has_tls && ss -Htlnp "( sport = :443 )" 2>/dev/null | grep -qE 'haproxy|nginx'
+}
+
+tls_v2_up() {   # V2Ray domain: certificate files present and not expired, HAProxy listening on 443 with its PEM in the active config
+    [[ -s "$V2_FULLCHAIN" && -s "$V2_KEY" && -s "$V2_HAP_PEM" ]] || return 1
+    openssl x509 -checkend 0 -noout -in "$V2_FULLCHAIN" >/dev/null 2>&1 || return 1
+    grep -qF "crt $V2_HAP_PEM" "$HAP_CFG" 2>/dev/null || return 1
+    ss -Htlnp "( sport = :443 )" 2>/dev/null | grep -q 'haproxy'
 }
 
 _haproxy_try() {
