@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v35"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v36"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -76,7 +76,7 @@ HY_UNIT="/etc/systemd/system/eyad-hysteria.service"
 HY_URL="https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-linux-amd64"
 HY_DEFAULT_PORT=5667
 NGINX_EXTRA_PORTS="8080 8880 2052 2082 2086 2095"   # extra no-TLS ports (Cloudflare HTTP ports)
-TLS_EXTRA_PORTS="8443"                              # extra TLS port served by HAProxy
+TLS_EXTRA_PORTS="8443 2053 2083 2087 2096"          # extra TLS ports served by HAProxy (Cloudflare HTTPS ports)
 
 SS_METHOD="aes-256-gcm"
 
@@ -763,13 +763,19 @@ write_nginx_conf() {
             printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        tcp_nodelay on;\n        proxy_connect_timeout 10s;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
         if [[ -s "$APP_DIR/legacy_paths.db" ]]; then    # paths of a migrated script, rewritten to ours
-            local lproto lpath lport
+            local lproto lpath lport lbase lloc seen=" "
             while IFS='|' read -r lproto lpath; do
                 case "$lproto" in vless) lport=$PORT_VLESS ;; vmess) lport=$PORT_VMESS ;; trojan) lport=$PORT_TROJAN ;; ss) lport=$PORT_SS ;; *) continue ;; esac
                 [[ "$lpath" =~ ^/[A-Za-z0-9._~/-]{1,100}$ ]] || continue
-                case "$lpath" in /|/vless|/vmess|/trojan|/ss|/ssh-ws|/xhttp) continue ;; esac
+                lbase="$lpath"; while [[ "$lbase" == */ && "$lbase" != / ]]; do lbase="${lbase%/}"; done
+                case "$lbase" in /|/xhttp) continue ;; esac
+                for lloc in "$lbase" "$lbase/"; do
+                [[ "$seen" == *" $lloc "* ]] && continue
+                case "$lloc" in /vless|/vmess|/trojan|/ss|/ssh-ws) continue ;; esac   # already served above
+                seen+="$lloc "
                 printf '    location = %s {\n        proxy_pass http://127.0.0.1:%s/%s;\n        proxy_http_version 1.1;\n        tcp_nodelay on;\n        proxy_connect_timeout 10s;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' \
-                    "$lpath" "$lport" "$lproto"
+                    "$lloc" "$lport" "$lproto"
+                done
             done < "$APP_DIR/legacy_paths.db"
         fi
         cat <<XEOF
@@ -2365,7 +2371,7 @@ LEGACY_PATHS="$APP_DIR/legacy_paths.db"     # proto|path   (old WebSocket paths 
 legacy_backup() {   # everything the purge can touch, verified, before anything changes
     local p paths=()
     LEGACY_TAR="/root/legacy-script-backup-$(date +%Y%m%d-%H%M%S).tar.gz"
-    for p in etc/x-ui etc/x-ui-english etc/xray usr/local/etc/xray etc/v2ray usr/local/etc/v2ray \
+    for p in etc/x-ui etc/x-ui-english etc/3x-ui usr/local/x-ui/bin/config.json etc/v2ray-agent etc/xray usr/local/etc/xray etc/v2ray usr/local/etc/v2ray \
              etc/nginx/nginx.conf etc/nginx/conf.d etc/nginx/sites-enabled etc/nginx/sites-available etc/haproxy \
              etc/stunnel etc/dropbear etc/systemd/system etc/cron.d etc/crontab var/spool/cron/crontabs \
              usr/local/bin/menu usr/bin/menu bin/menu usr/sbin/menu etc/profile etc/bash.bashrc root/.bashrc root/.profile; do
@@ -2382,7 +2388,7 @@ legacy_backup() {   # everything the purge can touch, verified, before anything 
 
 legacy_extract() {  # <default device limit>: read every account into $LEGACY_IMPORT, change nothing else
     ( umask 077; python3 - "$LEGACY_IMPORT" "$1" <<'LEGACYPY'
-import datetime, json, os, re, sqlite3, sys
+import datetime, glob, json, os, re, sqlite3, sys
 
 ROOT = os.environ.get("LEGACY_ROOT", "")
 OUT, LIMIT = sys.argv[1], int(sys.argv[2])
@@ -2401,6 +2407,12 @@ def obj(x):
 
 
 def clean_name(raw, proto):
+    if not str(raw or "").split("@")[0].strip():      # no email: vless_1, vmess_1, ...
+        n = 1
+        while (proto, "%s_%d" % (proto, n)) in names:
+            n += 1
+        names.add((proto, "%s_%d" % (proto, n)))
+        return "%s_%d" % (proto, n)
     base = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw or "").split("@")[0]).strip("_")[:28]
     if len(base) < 3:
         base = ("u_" + base) if base else "imported"
@@ -2417,7 +2429,10 @@ def add_path(proto, stream):
     if net != "ws":
         warnings.append("%s accounts on '%s' transport need a new link" % (proto, net))
         return
-    path = str(obj(stream.get("wsSettings")).get("path", "/")).split("?")[0]
+    path = "/" + str(obj(stream.get("wsSettings")).get("path", "/")).split("?")[0].lstrip("/")
+    if path == "/":
+        warnings.append("%s accounts on path / need the new path (/ now belongs to SSH)" % proto)
+        return
     if not re.match(r"^/[A-Za-z0-9._~/-]{0,100}$", path) or path.startswith("/.well-known"):
         warnings.append("WebSocket path not kept: %r" % path[:60])
     elif path not in DEFAULT_PATHS:
@@ -2459,8 +2474,9 @@ def panel(path):
     db = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
     db.row_factory = sqlite3.Row
     traffic = {}
-    for r in db.execute("select * from client_traffics"):
-        traffic[r["email"]] = dict(r)
+    if db.execute("select 1 from sqlite_master where name='client_traffics'").fetchone():   # older panels lack it
+        for r in db.execute("select * from client_traffics"):
+            traffic[r["email"]] = dict(r)
     for ib in db.execute("select * from inbounds"):
         proto = PROTOS.get(ib["protocol"])
         if not proto:
@@ -2501,9 +2517,11 @@ def config(path):
 
 
 failed = []
-for reader, files in ((panel, ("/etc/x-ui/x-ui.db", "/etc/x-ui-english/x-ui.db")),
+split = sorted(p[len(ROOT):] for p in glob.glob(ROOT + "/etc/v2ray-agent/xray/conf/*.json"))
+for reader, files in ((panel, ("/etc/x-ui/x-ui.db", "/etc/x-ui-english/x-ui.db", "/etc/3x-ui/x-ui.db")),
                       (config, ("/etc/xray/config.json", "/usr/local/etc/xray/config.json",
-                                "/etc/v2ray/config.json", "/usr/local/etc/v2ray/config.json"))):
+                                "/etc/v2ray/config.json", "/usr/local/etc/v2ray/config.json",
+                                "/usr/local/x-ui/bin/config.json", *split))):
     for name in files:
         if os.path.isfile(ROOT + name):
             try:
@@ -2524,7 +2542,7 @@ with open(ROOT + "/etc/passwd") as f:
     for line in f:
         p = line.strip().split(":")
         if len(p) == 7 and p[2].isdigit() and 1000 <= int(p[2]) < 65534 and p[0] != "nobody" and p[0] not in admins:
-            ok = p[6] in ("/bin/false", "/usr/sbin/nologin") and re.match(r"^[A-Za-z0-9_-]{3,32}$", p[0])
+            ok = p[6] in ("/bin/false", "/usr/bin/false", "/sbin/nologin", "/usr/sbin/nologin") and re.match(r"^[A-Za-z0-9_-]{3,32}$", p[0])
             (ssh if ok else untouched).append(p[0])
 data = {"users": users, "paths": paths, "ssh": ssh, "ssh_untouched": untouched,
         "ssh_limit": LIMIT, "warnings": sorted(set(warnings))}
@@ -2543,7 +2561,7 @@ legacy_ssh_safe() {   # the purge stops dropbear / sslh / stunnel: the admin mus
     ss -Htlnp "sport = :$port" 2>/dev/null | grep -qE '"(sshd|systemd)"'
 }
 
-EYAD_PORTS="80 443 8080 8081 8443 8444 8880 8885 2052 2082 2086 2095 7100 7200 7300 10001 10002 10003 10004 10005 10006 10007 10085 5300 5667 36712 1194"
+EYAD_PORTS="80 443 8080 8081 8443 2053 2083 2087 2096 8444 8880 8885 2052 2082 2086 2095 7100 7200 7300 10001 10002 10003 10004 10005 10006 10007 10085 5300 5667 36712 1194"
 
 purge_conflicting_ports() {   # kill whatever still holds a port EYAD TECH needs; never sshd, systemd, eyad*, or the SSH port
     local port line pid name keep
@@ -2717,6 +2735,7 @@ INJECTPY
         rm -f "$NGINX_CONF.pre-legacy"
     fi
     rm -f "$LEGACY_IMPORT"
+    xray_db_sync >>"$LOG_FILE" 2>&1      # every client in config.json is listed in 'menu'
 
     echo
     ui_title "MIGRATION COMPLETE"
@@ -2845,12 +2864,13 @@ save_export() {  # save_export <file> <text>   (root-only file, never logged)
 # ---------------------------------------------------------------------------
 ssh_users() { awk -F: '$3>=1000 && $1!="nobody"{print $1}' /etc/passwd; }
 
+tunnel_shell() { case "$1" in /bin/false|/usr/bin/false|/sbin/nologin|/usr/sbin/nologin) return 0 ;; *) return 1 ;; esac; }
 ssh_is_managed() {   # tunnel-only account (never an admin / login user)
     local u="$1" uid sh
     uid="$(id -u "$u" 2>/dev/null)" || return 1
     [[ "$uid" -ge 1000 && "$u" != "nobody" ]] || return 1
     sh="$(getent passwd "$u" | cut -d: -f7)"
-    [[ "$sh" == "/bin/false" || "$sh" == "/usr/sbin/nologin" ]] || return 1
+    tunnel_shell "$sh" || return 1
     id -nG "$u" | tr ' ' '\n' | grep -qxE 'sudo|admin|root' && return 1
     return 0
 }
@@ -5078,6 +5098,8 @@ write_haproxy_cfg() {   # -> $HAP_CFG.new
         # front router: reads the SNI only, never decrypts
         echo "frontend ft_sni"
         for p in 443 $TLS_EXTRA_PORTS; do
+            # an extra port owned by another program is skipped: it must never take 443 down
+            [[ $p != 443 ]] && ss -Htlnp "( sport = :$p )" 2>/dev/null | grep -v '"haproxy"' | grep -q . && continue
             echo "    bind 0.0.0.0:$p"
             [[ $v6 -eq 1 ]] && echo "    bind :::$p v6only"
         done
@@ -7590,9 +7612,12 @@ pro_stage() {       # pro_stage <dir>
         LC_ALL=C chage -l "$u" 2>/dev/null | sed "s/^/$u: /" >> "$st/accounts/chage.txt"
     done < <(pro_users)
     for p in "$APP_DIR" "$XRAY_CONF" "$DOMAIN_FILE" "$NGINX_CONF" "$BANNER_CONF" \
-             "$SDNS_DIR" /etc/slowdns /etc/dnstt /etc/letsencrypt /etc/stunnel; do
+             "$SDNS_DIR" /etc/slowdns /etc/dnstt /etc/letsencrypt /etc/stunnel "$ACME_HOME"; do
         pro_copy "$st" "$p" || return 1
     done
+    # archive_safe rejects some links, so none are taken from the acme.sh folder
+    [[ -d "$st/rootfs$ACME_HOME" ]] && find "$st/rootfs$ACME_HOME" -type l -delete
+    grep -E '^DOMAIN_(SSH|V2RAY)=' "$st/rootfs$SERVER_INFO" > "$st/domain_info" 2>/dev/null || rm -f "$st/domain_info"
     rm -f "$st/rootfs$APP_DIR"/{server_info,.installed,.version,.tls_fallback,watchdog.sh,.watchdog_paused,bw_state,tg_offset,hysteria/hysteria}
 }
 
@@ -7722,12 +7747,12 @@ pro_restore_accounts() {    # pro_restore_accounts <dir with passwd + shadow>
         if id "$u" >/dev/null 2>&1; then
             cur="$(getent passwd "$u" | cut -d: -f7)"
             # never overwrite a login account that already exists on this server
-            if (( $(id -u "$u") < 1000 )) || [[ "$cur" != /bin/false && "$cur" != /usr/sbin/nologin ]]; then
+            if (( $(id -u "$u") < 1000 )) || ! tunnel_shell "$cur"; then
                 warn "Kept existing login account: $u"; skipped=$((skipped+1)); continue
             fi
         else
             [[ -x "$shell" ]] || shell=/bin/false
-            if [[ "$shell" == /bin/false || "$shell" == /usr/sbin/nologin ]]; then
+            if tunnel_shell "$shell"; then
                 useradd -M -s "$shell" -c "$gecos" "$u" || { err "Could not create $u"; continue; }
             else
                 useradd -m -s "$shell" -c "$gecos" "$u" || { err "Could not create $u"; continue; }
@@ -7756,11 +7781,24 @@ pro_base_install() {    # fresh VPS: everything except the domain / certificate 
     STEP_T=0
 }
 
+pro_restore_domains() {   # <domain_info> <restored domain file> : SSH + V2Ray domains back into server_info
+    local s="" v=""
+    if [[ -s "$1" ]]; then
+        s="$(sed -n 's/^DOMAIN_SSH=//p' "$1" | head -1 | tr -d '[:space:]')"
+        v="$(sed -n 's/^DOMAIN_V2RAY=//p' "$1" | head -1 | tr -d '[:space:]')"
+    fi
+    # older backups have no domain_info: the restored domain file replaces whatever this server had
+    [[ -n "$s" ]] || { [[ -s "$2" ]] && s="$(tr -d '[:space:]' < "$2")"; }
+    valid_domain "$s" || return 0
+    valid_domain "$v" || v="$s"
+    info_set DOMAIN_SSH "$s" && info_set DOMAIN_V2RAY "$v"
+}
+
 pro_restore_files() {   # pro_restore_files <rootfs>
     local r="$1" p ts; ts="$(date +%s)"
     mkdir -p "$APP_DIR"
     [[ -d "$r$APP_DIR" ]] && { cp -a "$r$APP_DIR/." "$APP_DIR/" || return 1; }
-    for p in /etc/letsencrypt /etc/stunnel "$SDNS_DIR" /etc/slowdns /etc/dnstt; do
+    for p in /etc/letsencrypt /etc/stunnel "$SDNS_DIR" /etc/slowdns /etc/dnstt "$ACME_HOME"; do
         [[ -d "$r$p" ]] || continue
         [[ -d "$p" ]] && mv "$p" "$p.pre-restore.$ts"
         cp -a "$r$p" "$p" || return 1
@@ -7771,6 +7809,7 @@ pro_restore_files() {   # pro_restore_files <rootfs>
         [[ -f "$p" ]] && cp -a "$p" "$p.pre-restore.$ts"
         cp -a "$r$p" "$p" || return 1
     done
+    pro_restore_domains "${r%/rootfs}/domain_info" "$r$DOMAIN_FILE" || return 1
     [[ -f "$XRAY_CONF" ]] && chmod 644 "$XRAY_CONF"
     [[ -f "$PRO_ENV" ]] && chmod 600 "$PRO_ENV"
     return 0
@@ -7779,8 +7818,11 @@ pro_restore_files() {   # pro_restore_files <rootfs>
 pro_restore_services() {
     local ns s h
     setup_ssh_ws >>"$LOG_FILE" 2>&1 || warn "SSH-WS bridge failed."
+    domain_info_migrate >>"$LOG_FILE" 2>&1 || true
     setup_v2_components >>"$LOG_FILE" 2>&1
     xray_db_sync >>"$LOG_FILE" 2>&1
+    if domain_is_dual; then write_v2_deploy || warn "V2Ray SSL deploy helper not created."; fi
+    if [[ -x "$ACME_HOME/acme.sh" ]]; then acme --install-cronjob >>"$LOG_FILE" 2>&1 || warn "SSL auto-renewal cron not installed."; fi
     if [[ -f "$XRAY_CONF" ]]; then
         if xray run -test -c "$XRAY_CONF" >>"$LOG_FILE" 2>&1; then ok "Xray config valid."; else err "Restored Xray config failed the test (see $LOG_FILE)."; fi
     fi
@@ -7806,6 +7848,9 @@ pro_restore_services() {
     fi
     install_shortcut >>"$LOG_FILE" 2>&1 || warn "'menu' shortcut not installed."
     touch "$FLAG_FILE"; echo "$BUILD_STAMP" > "$APP_DIR/.version"
+    if [[ -f "$TLSP_CONF" ]]; then
+        if setup_tlsp_server >>"$LOG_FILE" 2>&1; then ok "TLSP relay restored."; else warn "TLSP did not start (run: menu tlsp-setup)."; fi
+    fi
     ovpn_restore
     udpgw_setup >>"$LOG_FILE" 2>&1 || true
     hy_auto >>"$LOG_FILE" 2>&1 || warn "Hysteria did not start (menu → 9)."
@@ -7878,7 +7923,12 @@ pro_dns_reminder() {
     local d; d="$(get_domain)"
     echo
     ui_title "RESTORE FINISHED"
-    ui_kv "A record" "${d:-your domain}"
+    if domain_is_dual; then
+        ui_kv "SSH A" "$d"
+        ui_kv "V2Ray A" "$(get_domain_v2)"
+    else
+        ui_kv "A record" "${d:-your domain}"
+    fi
     ui_kv "Value" "$(get_ip)"
     ui_kv "Proxy" "DNS only"
     [[ -n "$(sdns_nshost)" ]] && ui_kv "NS host" "$(sdns_nshost)"
@@ -8806,6 +8856,7 @@ XDB = APP + "/xray_users.db"                # proto|name|expiry|status
 SUSP = APP + "/suspended_xray.json"         # {"proto:name": client}
 PROTOS = ("vless", "vmess", "trojan", "ss")
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{3,32}$")
+TUNNEL_SHELLS = ("/bin/false", "/usr/bin/false", "/sbin/nologin", "/usr/sbin/nologin")
 DIRTY = os.environ.get("EG_DIRTY", "/var/lib/eyadtech/backup.dirty")
 LABEL = {"ssh": "SSH", "vless": "VLESS", "vmess": "VMess", "trojan": "Trojan", "ss": "Shadowsocks"}
 
@@ -8925,7 +8976,7 @@ def ssh_managed(name):
         u = pwd.getpwnam(name)
     except KeyError:
         return False
-    if not 1000 <= u.pw_uid < 65534 or u.pw_shell not in ("/bin/false", "/usr/sbin/nologin"):
+    if not 1000 <= u.pw_uid < 65534 or u.pw_shell not in TUNNEL_SHELLS:
         return False
     groups = {g.gr_name for g in grp.getgrall() if name in g.gr_mem}
     return not groups & {"sudo", "admin", "root"}
