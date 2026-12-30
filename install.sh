@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v36"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v37"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -280,7 +280,12 @@ host_cache_write() {   # <local ip> : uses SERVER_IP / SERVER_ISP / SERVER_CITY
     mkdir -p "${HOST_CACHE%/*}" "$APP_DIR" 2>/dev/null
     printf 'IP=%s\nISP=%s\nCITY=%s\nLOCAL_IP=%s\nTS=%s\n' "$SERVER_IP" "$SERVER_ISP" "$SERVER_CITY" "$1" "${EPOCHSECONDS:-0}" \
         > "$HOST_CACHE.$BASHPID" 2>/dev/null && mv -f "$HOST_CACHE.$BASHPID" "$HOST_CACHE"
-    printf '%s\n%s\n%s\n' "$SERVER_IP" "$SERVER_ISP" "$SERVER_CITY" > "$INFO_FILE" 2>/dev/null   # read by the bot + shutdown hook
+    # lines 1-3 are read by the bot + shutdown hook; the DOMAIN_SSH= / DOMAIN_V2RAY= lines must survive
+    local tmp; tmp="$(mktemp "$APP_DIR/.server_info.XXXXXX" 2>/dev/null)" || return 1
+    {
+        printf '%s\n%s\n%s\n' "$SERVER_IP" "$SERVER_ISP" "$SERVER_CITY" &&
+        { [[ ! -f "$INFO_FILE" ]] || awk '/^DOMAIN_(SSH|V2RAY)=/' "$INFO_FILE"; }
+    } > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$INFO_FILE" || { rm -f "$tmp"; return 1; }
 }
 
 host_cache_refresh() {   # <local ip> : online lookup; old values are kept if it fails
@@ -402,7 +407,12 @@ domain_info_migrate() {   # existing servers: copy the domain into server_info o
     local d; d="$(get_domain)"
     [[ -n "$d" ]] || return 0
     [[ -n "$(info_get DOMAIN_SSH)" ]] || info_set DOMAIN_SSH "$d"
-    [[ -n "$(info_get DOMAIN_V2RAY)" ]] || info_set DOMAIN_V2RAY "$d"
+    if [[ -z "$(info_get DOMAIN_V2RAY)" ]]; then
+        local v=""                  # an older build may have wiped it: the V2Ray certificate remembers the name
+        [[ -r "$V2_DIR/acme_domain" ]] && read -r v < "$V2_DIR/acme_domain"
+        valid_domain "$v" || v="$d"
+        info_set DOMAIN_V2RAY "$v"
+    fi
     return 0
 }
 
@@ -1967,6 +1977,11 @@ xray_get_secret() {   # tag email
     jq -r --arg t "$1" --arg e "$2" '.inbounds[] | select(.tag==$t) | .settings.clients[] | select(.email==$e) | (.id // .password)' "$XRAY_CONF" 2>/dev/null
 }
 
+xray_get_any_secret() {   # proto name : the live client, else the parked (expired / suspended) one
+    local s; s="$(xray_get_secret "${1}-ws" "${2}@${1}")"
+    [[ -n "$s" ]] || s="$(jq -r --arg k "${1}:${2}" '.[$k] | .id // .password // empty' "$APP_DIR/suspended_xray.json" 2>/dev/null)"
+    printf '%s' "$s"
+}
 
 xray_provision() {   # xray_provision <proto> <name> <days> <devices> <GB>  -> XRAY_NEW_ID XRAY_NEW_EXP XRAY_NEW_DEV XRAY_NEW_CAP
     save_on_change_backup
@@ -2079,8 +2094,8 @@ print_account_card() {   # print_account_card <proto> <user> <secret> <expires> 
     ui_row "${W}READY-TO-COPY LINKS${N}"
     COPY_L=(); COPY_V=()
     case "$proto" in
-        ssh) ssh_copy_lines "$u" "$s" ;;
-        *)   print_links "$proto" "$s" "$u"; print_eyad_uri "$proto" "$u" "$s" ;;
+        ssh) ui_copyline "USERNAME" "$u"; ui_copyline "PASSWORD" "$s"; ssh_copy_lines "$u" "$s" ;;
+        *)   ui_copyline "$slabel" "$s"; print_links "$proto" "$s" "$u"; print_eyad_uri "$proto" "$u" "$s" ;;
     esac
     echo
     ui_accent
@@ -2177,14 +2192,15 @@ xray_list_inline() {  # proto
 
 
 xray_show() {
-    local proto="$1" tag="${1}-ws" name id exp dev
+    local proto="$1" name id exp dev
     ui_page "${2^^} › SHOW LINK"
-    xray_list_inline "$proto"
+    xray_status_list "$proto" "$2" all
     ui_in "Number or username" name; ui_pick_user name
     [[ -n "$name" ]] && info "Selected: $name"
     valid_name "$name" || { err "Invalid name."; pause; return; }
-    id="$(xray_get_secret "$tag" "${name}@${proto}")"
+    id="$(xray_get_any_secret "$proto" "$name")"
     [[ -z "$id" ]] && { err "User not found."; pause; return; }
+    xray_user_exists "${proto}-ws" "${name}@${proto}" || warn "Account is expired or suspended: these links connect only after it is restored."
     exp="$(awk -F'|' -v p="$proto" -v n="$name" '$1==p && $2==n{print $3; exit}' "$DB_FILE")"
     dev="$(eg limit-get "$proto" "$name" 2>/dev/null)"; [[ "$dev" =~ ^[1-9][0-9]*$ ]] || dev="unlimited"
     pick_host
@@ -3341,13 +3357,17 @@ xray_traffic() {     # proto label
 xray_export_account() {   # proto label
     local proto="$1" tag="${1}-ws" name id txt f link
     ui_page "${2^^} › EXPORT"
-    xray_list_inline "$proto"
+    xray_status_list "$proto" "$2" all
     ui_in "Number or username" name; ui_pick_user name
     [[ -n "$name" ]] && info "Selected: $name"
     valid_name "$name" || { err "Invalid name."; pause; return; }
-    id="$(xray_get_secret "$tag" "${name}@${proto}")"
+    id="$(xray_get_any_secret "$proto" "$name")"
     [[ -z "$id" ]] && { err "User not found."; pause; return; }
     txt="$(xray_account_text "$proto" "$id" "$name")"
+    if ! xray_user_exists "$tag" "${name}@${proto}"; then
+        warn "Account is expired or suspended: these links connect only after it is restored."
+        txt="NOTE: expired or suspended: these links connect only after it is restored."$'\n'"$txt"
+    fi
     f="$EXPORT_DIR/${proto}-${name}-$(date +%F).txt"
     save_export "$f" "$txt"
     ui_copyline "SECRET" "$id"
@@ -3362,7 +3382,7 @@ xray_export_account() {   # proto label
 }
 
 xray_export_all() {   # proto label
-    local proto="$1" tag="${1}-ws" email name id out="" f n=0
+    local proto="$1" tag="${1}-ws" email name id out="" f n=0 parked=0
     ui_page "${2^^} › EXPORT ALL"
     while read -r email; do
         [[ -z "$email" ]] && continue
@@ -3370,8 +3390,19 @@ xray_export_all() {   # proto label
         out+="$(xray_account_text "$proto" "$id" "$name")"$'\n'"----------------------------------------"$'\n'
         n=$((n+1))
     done < <(jq -r --arg t "$tag" '.inbounds[] | select(.tag==$t) | .settings.clients[].email' "$XRAY_CONF")
+    # parked (expired / suspended) clients are no longer in config.json
+    while read -r name; do
+        [[ -z "$name" ]] && continue
+        xray_user_exists "$tag" "${name}@${proto}" && continue
+        id="$(xray_get_any_secret "$proto" "$name")"
+        [[ -z "$id" ]] && continue
+        out+="NOTE: expired or suspended: these links connect only after it is restored."$'\n'
+        out+="$(xray_account_text "$proto" "$id" "$name")"$'\n'"----------------------------------------"$'\n'
+        n=$((n+1)); parked=$((parked+1))
+    done < <(jq -r --arg p "${proto}:" 'keys[] | select(startswith($p)) | ltrimstr($p)' "$APP_DIR/suspended_xray.json" 2>/dev/null)
     ui_title "EXPORT"
     ui_kv "Accounts" "$n"
+    (( parked )) && ui_kv "Parked" "$parked (expired / suspended)"
     if (( n )); then
         f="$EXPORT_DIR/${proto}-all-$(date +%F-%H%M).txt"
         save_export "$f" "$out"
@@ -4575,6 +4606,7 @@ ssh_copy_lines() {   # <user> <password>
         ui_copyline "SlowDNS NS" "$(sdns_ns)"
         ui_copyline "SlowDNS KEY" "$(sdns_pub)"
     fi
+    hy_installed && ui_copyline "HYSTERIA (shared)" "$(hy_uri)"
     print_eyad_uri ssh "$u" "$p"
 }
 log_box() {   # log_box "TITLE" <command...>
@@ -5245,7 +5277,7 @@ v2_forget() {   # stop renewing the V2Ray certificate and remove it (back to a s
 
 # ------------------------------ SELF-TEST -----------------------------------
 ws_probe() {   # ws_probe <host> <port> <tls|plain> <sni/host> <path>
-    python3 - "$@" <<'PYEOF'
+    ${PROBE_TIMEOUT:+timeout "$PROBE_TIMEOUT"} python3 - "$@" <<'PYEOF'
 import sys, socket, ssl
 host, port, mode, sni, path = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 try:
@@ -5283,7 +5315,7 @@ PYEOF
 }
 
 ssl_ssh_probe() {   # ssl_ssh_probe <host> <port> <sni> <send|wait>   (SSH directly inside TLS)
-    python3 - "$@" <<'PYEOF'
+    ${PROBE_TIMEOUT:+timeout "$PROBE_TIMEOUT"} python3 - "$@" <<'PYEOF'
 import sys, socket, ssl
 host, port, sni, how = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 try:
@@ -5458,24 +5490,25 @@ ssh_account_details() {
     ui_kv "Devices" "${lim:-unlimited}"
     ui_kv "Online" "$(ssh_online "$u")"
     [[ -n "$p" ]] || { ui_bot; pause; return; }
-    host="$(get_host)"
-    ui_sec "PATHS"
-    if [[ "$(ws_probe 127.0.0.1 80 plain "$host" /)" == OK* ]]; then ui_check ok "SSH WS · 80"; else ui_check fail "SSH WS · 80"; fi
-    if [[ "$(ssl_ssh_probe 127.0.0.1 443 "$host" send)" == OK* ]]; then ui_check ok "SSL · 443"; else ui_check fail "SSL · 443"; fi
-    pem_cert_active && ui_kv "TLS cert" "not publicly trusted"
     ui_bot
     pick_host
     card="$(client_card "$u" "$p")"
     printf '\033]52;c;%s\a' "$(printf '%s' "$card" | base64 -w0)"   # clipboard, where supported
     print_account_card ssh "$u" "$p" "$(ssh_exp_text "$u")" "${lim:-unlimited}" "see Traffic usage"
     CARD_HOST=""
-    hy_installed && ui_copyline "HYSTERIA (shared)" "$(hy_uri)"
     if ovpn_installed; then
         echo; ui_title "OPENVPN"
         ui_kv "Ports" "$(ovpn_port udp)/udp · $(ovpn_port tcp)/tcp"
         ui_kv "Scramble" "$(ovpn_scramble_line | sed 's/^scramble //' | grep . || echo off)"
         ui_bot
     fi
+    # probes come last and are capped at 2 s each: copying an account never waits for them
+    host="$(get_host)"
+    ui_title "PATHS"
+    if [[ "$(PROBE_TIMEOUT=2 ws_probe 127.0.0.1 80 plain "$host" /)" == OK* ]]; then ui_check ok "SSH WS · 80"; else ui_check fail "SSH WS · 80"; fi
+    if [[ "$(PROBE_TIMEOUT=2 ssl_ssh_probe 127.0.0.1 443 "$host" send)" == OK* ]]; then ui_check ok "SSL · 443"; else ui_check fail "SSL · 443"; fi
+    pem_cert_active && ui_kv "TLS cert" "not publicly trusted"
+    ui_bot
     pause
 }
 
@@ -7947,7 +7980,7 @@ pro_install_ssl_cron() {   # daily safety net: acme.sh has its own renewal cron,
     return 0
 }
 
-pro_renew_ssl() {       # CLI: menu --renew-ssl
+pro_renew_ssl_main() {   # SSH / SSL certificate
     origin_active && return 0
     [[ -n "$(get_domain)" ]] || return 0
     ssl_migrate
@@ -7957,6 +7990,24 @@ pro_renew_ssl() {       # CLI: menu --renew-ssl
         pro_tg_message "⚠️ <b>SSL renewal failed</b> on <code>$(get_ip)</code>. Check DNS (grey cloud) and port 80." || true
         return 1
     fi
+}
+
+pro_renew_ssl_v2() {     # V2Ray / Xray certificate (dual mode only), independent of the SSH one
+    domain_is_dual || return 0
+    openssl x509 -checkend $((20 * 86400)) -noout -in "$V2_FULLCHAIN" >/dev/null 2>&1 && return 0
+    local d; d="$(get_domain_v2)"
+    # SSL_FORCE: without it acme.sh may skip the order and redeploy the old certificate
+    if ! SSL_FORCE=1 issue_v2_ssl "$d" >>"$LOG_FILE" 2>&1; then
+        pro_tg_message "⚠️ <b>V2Ray SSL renewal failed</b> for <code>$d</code> on <code>$(get_ip)</code>. Check DNS (grey cloud) and port 80." || true
+        return 1
+    fi
+}
+
+pro_renew_ssl() {       # CLI: menu --renew-ssl
+    local rc=0
+    pro_renew_ssl_main || rc=1
+    pro_renew_ssl_v2 || rc=1       # tried even when the SSH renewal failed
+    return $rc
 }
 
 pro_selfsigned() {
@@ -8004,7 +8055,7 @@ pro_services() {    # installed AND wanted (enabled or running); a disabled serv
     local s
     pro_ssh_unit
     for s in eyad-ws-ssh nginx haproxy xray udp-custom eyad-slowdns stunnel4 eyadtech-limiter eyad-tgbot \
-             eyad-udpgw eyad-hysteria eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp; do
+             eyad-udpgw eyad-hysteria eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp tlsp-server; do
         pro_has_unit "$s" || continue
         [[ "$s" == stunnel4 ]] && ! compgen -G "/etc/stunnel/*.conf" >/dev/null && continue
         systemctl is-enabled --quiet "$s" 2>/dev/null || systemctl is-active --quiet "$s" || continue
@@ -8023,6 +8074,7 @@ pro_ports() {       # pro_ports <service>  -> "tcp:22" / "udp:5300" lines
         udp-custom)   p="$(udpc_port)"; [[ -n "$p" ]] && echo "udp:$p" ;;
         eyad-slowdns) echo "udp:$SDNS_PORT" ;;
         eyad-udpgw)   echo "tcp:7300" ;;
+        tlsp-server)  echo "tcp:$(tlsp_get TLSP_PORT 8885)" ;;
         eyad-hysteria) echo "udp:$(hy_port)" ;;
         eyad-openvpn@udp|openvpn-server@eyad-udp) p="$(ovpn_port udp)"; [[ -n "$p" ]] && echo "udp:$p" ;;
         eyad-openvpn@tcp|openvpn-server@eyad-tcp) p="$(ovpn_port tcp)"; [[ -n "$p" ]] && echo "tcp:$p" ;;
@@ -8167,12 +8219,12 @@ pro_path_one() {    # <key> <label> <units> <url> [curl args]
     fi
 }
 pro_path_check() {  # test what a client uses: port -> web server -> VPN service
-    local d; d="$(get_domain)"
+    local d d2; d="$(get_domain)"; d2="$(get_domain_v2)"
     mkdir -p "$EG_STATE"
     pro_choked && return 0                      # busy server: slow answers prove nothing
     pro_path_one ws80 "VLESS · 80" "xray nginx" "http://127.0.0.1:80/vless" -H "Host: ${d:-localhost}"
     pro_path_one ssh80 "SSH WS · 80" "eyad-ws-ssh nginx" "http://127.0.0.1:80/" -H "Host: ${d:-localhost}"
-    [[ -n "$d" ]] && pro_path_one ws443 "VLESS · 443" "xray nginx haproxy" "https://$d/vless" --resolve "$d:443:127.0.0.1"
+    [[ -n "$d2" ]] && pro_path_one ws443 "VLESS · 443" "xray nginx haproxy" "https://$d2/vless" --resolve "$d2:443:127.0.0.1"
     return 0
 }
 
@@ -8254,13 +8306,20 @@ pro_firewall_guard() {  # SSH, 80 and 443 must stay open; an explicit DENY is re
     done
 }
 pro_ssl_guard() {   # under 10 days left means the normal renewal failed: try again, once a day
-    [[ -s "${SSL_FULLCHAIN:-}" ]] || return 0
-    openssl x509 -checkend $((10 * 86400)) -noout -in "$SSL_FULLCHAIN" >/dev/null 2>&1 && return 0
+    local main=0 v2=0 left=$((10 * 86400))
+    [[ -s "${SSL_FULLCHAIN:-}" ]] && ! openssl x509 -checkend "$left" -noout -in "$SSL_FULLCHAIN" >/dev/null 2>&1 && main=1
+    domain_is_dual && ! openssl x509 -checkend "$left" -noout -in "$V2_FULLCHAIN" >/dev/null 2>&1 && v2=1
+    (( main || v2 )) || return 0
     pro_due ssl 1440 || return 0
-    pro_wd_log "ssl: certificate expires within 10 days, renewing"
+    pro_wd_log "ssl: certificate missing or expiring within 10 days (ssh=$main v2ray=$v2), renewing"
     pro_renew_ssl 9>&- >/dev/null 2>&1
-    openssl x509 -checkend $((10 * 86400)) -noout -in "$SSL_FULLCHAIN" >/dev/null 2>&1 && return 0
-    pro_wd_alert ssl "🔒 Certificate on <code>$(get_ip)</code> expires within 10 days and was not renewed. Check DNS and port 80."
+    if (( main )) && ! openssl x509 -checkend "$left" -noout -in "$SSL_FULLCHAIN" >/dev/null 2>&1; then
+        pro_wd_alert ssl "🔒 Certificate on <code>$(get_ip)</code> expires within 10 days and was not renewed. Check DNS and port 80."
+    fi
+    if (( v2 )) && ! openssl x509 -checkend "$left" -noout -in "$V2_FULLCHAIN" >/dev/null 2>&1; then
+        pro_wd_alert ssl-v2 "🔒 V2Ray certificate (<code>$(get_domain_v2)</code>) on <code>$(get_ip)</code> is missing or expires within 10 days and was not renewed. Check DNS and port 80."
+    fi
+    return 0
 }
 pro_ram_guard() {   # under 7 % free twice in a row: restart the heaviest VPN service
     local free mark="$EG_STATE/ram_low" u m top="" max=0
