@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v30"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v32"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -351,13 +351,72 @@ check_domain_dns() {
     return 1
 }
 
-get_domain() { [[ -s "$DOMAIN_FILE" ]] && tr -d '[:space:]' < "$DOMAIN_FILE"; }
+info_get() {   # KEY -> value ("" when unset)
+    [[ -s "$SERVER_INFO" ]] || return 0
+    awk -F= -v k="$1" '$1 == k { print substr($0, length(k) + 2); exit }' "$SERVER_INFO" | tr -d '[:space:]'
+    return 0
+}
+
+info_set() {   # KEY VALUE : replaces that key only; the cached IP on line 1 is kept
+    mkdir -p "$APP_DIR" || return 1
+    local tmp; tmp="$(mktemp "$APP_DIR/.server_info.XXXXXX")" || return 1
+    {
+        if [[ -s "$SERVER_INFO" ]]; then awk -F= -v k="$1" '$1 != k' "$SERVER_INFO"
+        else echo; fi                                   # empty IP line: the Python side looks the IP up
+        printf '%s=%s\n' "$1" "$2"
+    } > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$SERVER_INFO" || { rm -f "$tmp"; return 1; }
+}
+
+get_domain() {   # SSH / SSL domain (DOMAIN_SSH; DOMAIN_FILE is the fallback for older installs)
+    local d; d="$(info_get DOMAIN_SSH)"
+    [[ -n "$d" ]] || { [[ -s "$DOMAIN_FILE" ]] && d="$(tr -d '[:space:]' < "$DOMAIN_FILE")"; }
+    printf '%s' "$d"
+}
+
+get_domain_v2() {   # V2Ray / Xray domain: the SSH domain in single mode
+    local d; d="$(info_get DOMAIN_V2RAY)"
+    if [[ -n "$d" ]]; then printf '%s' "$d"; else get_domain; fi
+}
+
+domain_is_dual() {   # true when the V2Ray domain differs from the SSH domain
+    local a b; a="$(get_domain)"; b="$(info_get DOMAIN_V2RAY)"
+    [[ -n "$a" && -n "$b" && "$a" != "$b" ]]
+}
+
+set_domain_ssh() {   # <domain> : the SSH / SSL domain; in single mode the V2Ray domain follows it
+    local d="$1" single=1
+    domain_is_dual && single=0
+    mkdir -p "$APP_DIR" && echo "$d" > "$DOMAIN_FILE" || return 1
+    info_set DOMAIN_SSH "$d" || return 1
+    (( single )) && info_set DOMAIN_V2RAY "$d"
+    return 0
+}
+
+set_domain_pair() {   # <ssh> [v2ray] : install-time choice; no second argument = single domain
+    local s="$1" v="${2:-$1}"
+    set_domain_ssh "$s" || return 1
+    info_set DOMAIN_V2RAY "$v"
+}
+
+domain_info_migrate() {   # existing servers: copy the domain into server_info once; never overwrites
+    local d; d="$(get_domain)"
+    [[ -n "$d" ]] || return 0
+    [[ -n "$(info_get DOMAIN_SSH)" ]] || info_set DOMAIN_SSH "$d"
+    [[ -n "$(info_get DOMAIN_V2RAY)" ]] || info_set DOMAIN_V2RAY "$d"
+    return 0
+}
 
 get_brand() { [[ -s "$BRAND_FILE" ]] && head -1 "$BRAND_FILE" | tr -d '\r\n'; }
 
 SSL_DIR="/etc/eyadtech/ssl"                      # the one place every TLS service reads from
 SSL_FULLCHAIN="$SSL_DIR/fullchain.pem"
 SSL_KEY="$SSL_DIR/privkey.pem"
+SERVER_INFO="$APP_DIR/server_info"           # line 1 = cached IP (Python keeps it); DOMAIN_SSH= / DOMAIN_V2RAY= lines follow
+V2_DIR="$SSL_DIR/v2ray"                      # V2Ray / Xray certificate (dual mode), isolated from the SSH one
+V2_FULLCHAIN="$V2_DIR/fullchain.pem"
+V2_KEY="$V2_DIR/privkey.pem"
+V2_HAP_PEM="$V2_DIR/haproxy.pem"
+V2_DEPLOY="/usr/local/sbin/eyad-v2-ssl-deploy"
 SSL_MODE_FILE="/var/lib/eyadtech/ssl_mode"       # letsencrypt | zerossl | origin | fallback
 SSL_DEPLOY="/usr/local/sbin/eyad-ssl-deploy"
 ACME_HOME="/root/.acme.sh"
@@ -367,6 +426,12 @@ ACME_WEBROOT="/var/www/html"
 origin_active() { [[ -f "$APP_DIR/.origin_cert" ]]; }   # existing Cloudflare Origin certificate: no Certbot, no PEM rebuild
 
 has_tls() { [[ -n "$(get_domain)" && -s "$HAP_PEM" && -s "$SSL_FULLCHAIN" && -s "$SSL_KEY" ]]; }
+
+get_host_v2() {   # host for V2Ray / Xray links: the V2Ray domain, or the server IP
+    [[ -n "$CARD_HOST" ]] && { echo "$CARD_HOST"; return; }
+    local d; d="$(get_domain_v2)"
+    if [[ -n "$d" ]]; then echo "$d"; else get_ip; fi
+}
 
 get_host() {
     [[ -n "$CARD_HOST" ]] && { echo "$CARD_HOST"; return; }   # host chosen for the current card
@@ -658,7 +723,11 @@ nginx_apply() {   # reload keeps live connections; restart only when 443 moves b
 
 write_nginx_conf() {
     save_on_change_backup
-    local sn="${1:-_}" p x
+    local sn="${1:-_}" p x v2
+    v2="$(get_domain_v2)"
+    if [[ -n "$v2" && "$v2" != "$(get_domain)" && " $sn " != *" $v2 "* ]]; then
+        if [[ "$sn" == "_" ]]; then sn="$v2"; else sn="$sn $v2"; fi
+    fi
     rm -f /etc/nginx/sites-enabled/default
     mkdir -p /var/www/html
     {
@@ -884,6 +953,7 @@ upgrade_ssh_ws() {
     ovpn_installed && STEP_T=16
     cleanup_legacy_scripts >>"$LOG_FILE" 2>&1 || true     # legacy badvpn/udpgw units and banners, before eyad-udpgw is rebuilt
     xray_db_sync >>"$LOG_FILE" 2>&1
+    domain_info_migrate >>"$LOG_FILE" 2>&1 || true
     run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
     run_step "Disabling unused daemons"        disable_bloat_services || true
     run_step "Updating Xray-core"              install_xray upgrade || warn "Xray update failed: previous core kept."
@@ -1001,7 +1071,7 @@ pre_install_deps() {
 }
 
 ask_install_domain() {
-    local d cur
+    local d cur mode v
     cur="$(get_domain)"
     echo
     while true; do
@@ -1017,8 +1087,26 @@ ask_install_domain() {
             ui_in "Domain" d || { err "No input."; exit 1; }
         fi
         d="$(clean_domain "$d")"
-        if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; mkdir -p "$APP_DIR" && echo "$d" > "$DOMAIN_FILE"; break; fi
+        if check_domain_dns "$d"; then INSTALL_DOMAIN="$d"; break; fi
     done
+    echo
+    ui_title "DOMAIN MODE"
+    ui_kv "1" "Single domain: SSH / SSL and V2Ray / Xray share one domain"
+    ui_kv "2" "Dual domain: SSH / SSL and V2Ray / Xray on separate domains, separate certificates"
+    ui_in "Choose [1]" mode || { err "No input."; exit 1; }
+    INSTALL_DOMAIN_V2=""
+    if [[ "${mode:-1}" == 2 ]]; then
+        while true; do
+            echo
+            ui_title "V2RAY DOMAIN (Xray / V2Ray)"
+            ui_kv "A record" "$(get_ip)"
+            ui_in "V2Ray domain" v || { err "No input."; exit 1; }
+            v="$(clean_domain "$v")"
+            if [[ -z "$v" || "$v" == "$INSTALL_DOMAIN" ]]; then err "Enter a second, different domain (or choose single domain)."; continue; fi
+            if check_domain_dns "$v"; then INSTALL_DOMAIN_V2="$v"; break; fi
+        done
+    fi
+    set_domain_pair "$INSTALL_DOMAIN" "${INSTALL_DOMAIN_V2:-$INSTALL_DOMAIN}" || { err "Cannot save the domain settings."; exit 1; }
     INSTALL_EMAIL=""
     echo
 }
@@ -1548,6 +1636,9 @@ full_install() {
     if ! run_step "Nginx + SSL certificate" issue_ssl "$INSTALL_DOMAIN" "$INSTALL_EMAIL"; then
         if ! ssl_fail_hint; then warn "SSL step failed. Last log lines:"; tail -8 "$LOG_FILE" | sed "s/^/$M/"; fi
     fi
+    if domain_is_dual; then
+        run_step "V2Ray SSL certificate" issue_v2_ssl "$(get_domain_v2)" || warn "V2Ray certificate not issued: SSH works; retry from Domain & SSL > Domain mode."
+    fi
     if fallback_active; then                       # emergency certificate: bring the front end up, retry once, re-sync
         haproxy_apply >>"$LOG_FILE" 2>&1
         ssl_ports_listening && ssl_retry_run >>"$LOG_FILE" 2>&1
@@ -1764,7 +1855,7 @@ _ui_meter() {   # <percent> <width>
 # make_link <proto> <secret> <name> <tls|none>
 make_link() {
     local proto="$1" id="$2" name="$3" mode="$4" host port sec tlsq="" ui tlsflag=""
-    host="$(get_host)"
+    host="$(get_host_v2)"
     if [[ "$mode" == "tls" ]]; then port=443; sec=tls; tlsq="&sni=${host}"; tlsflag="tls"
     else port=80; sec=none; fi
     case "$proto" in
@@ -1949,7 +2040,8 @@ print_account_card() {   # print_account_card <proto> <user> <secret> <expires> 
     local proto="$1" u="$2" s="$3" exp="$4" dev="$5" cap="$6"
     local UI_KV_W=17
     local h ip ports title rgb devtxt slabel
-    h="$(get_host)"; ip="$(get_ip)"
+    case "$proto" in vless|vmess|trojan|ss) h="$(get_host_v2)" ;; *) h="$(get_host)" ;; esac
+    ip="$(get_ip)"
     case "$proto" in
         ssh)    title="SSH";         rgb="0;131;143";  slabel="PASS" ;;
         vless)  title="VLESS";       rgb="40;53;147";  slabel="UUID" ;;
@@ -2099,30 +2191,129 @@ cleanup_expired() {   # locks / parks expired accounts - it never deletes
 # ============================================================================
 #  DOMAIN + SSL
 # ============================================================================
-domain_setup() {
+# Domain mode: single (one domain for everything) or dual (SSH and V2Ray each have their own
+# domain and certificate). The SSH and V2Ray domains are changed independently.
+dm_ask() {   # dm_ask <label> <current> : sets DM_IN (cleaned, DNS-checked); returns 1 when unusable
+    local dm_in
+    ui_in "$1 [${2:-none}]" dm_in
+    dm_in="$(clean_domain "${dm_in:-$2}")"
+    [[ -n "$dm_in" ]] || return 1
+    check_domain_dns "$dm_in" || return 1
+    DM_IN="$dm_in"
+}
+
+domain_to_single() {   # one domain for SSH, SSL and V2Ray; the V2Ray certificate is removed once the new one works
+    local cur old_v2 d
     save_on_change_backup
-    local d email cur
-    ui_page "DOMAIN & SSL › SET MAIN DOMAIN"
-    cur="$(get_domain)"
-    [[ -n "$cur" ]] && ui_note "Current domain: $cur (press ENTER to keep it, nothing changes)"
-    ui_in "Domain" d
-    if [[ -z "$d" ]]; then
-        [[ -n "$cur" ]] && ok "Keeping the current domain: $cur"
-        pause; return
-    fi
-    d="$(clean_domain "$d")"
-    check_domain_dns "$d" || { pause; return; }
-    email=""
-    info "Requesting certificate..."
-    if issue_ssl "$d" "$email" >>"$LOG_FILE" 2>&1; then
-        if fallback_active; then warn "Emergency certificate active (retried hourly)."
-        else ok "SSL installed for $d"; fi
+    ui_page "DOMAIN & SSL › SINGLE DOMAIN"
+    cur="$(get_domain)"; old_v2="$(get_domain_v2)"
+    ui_note "One domain for SSH, SSL and V2Ray / Xray. The separate V2Ray certificate is removed."
+    dm_ask "Domain" "$cur" || { pause; return; }
+    d="$DM_IN"
+    info "Requesting the certificate..."
+    if issue_ssl "$d" "" >>"$LOG_FILE" 2>&1; then
+        info_set DOMAIN_V2RAY "$d"
+        v2_forget
+        haproxy_apply >>"$LOG_FILE" 2>&1
+        nginx_apply >/dev/null 2>&1
+        ok "Single domain: $d"
     else
-        if ! ssl_fail_hint; then
-            err "Certificate request failed."; tail -8 "$LOG_FILE" | ui_block "LOG"
-        fi
+        err "Certificate request failed: the current domain is still in place."
     fi
     pause
+}
+
+domain_to_dual() {   # separate SSH and V2Ray domains; each keeps its own certificate
+    local cur_s cur_v new_s new_v
+    save_on_change_backup
+    ui_page "DOMAIN & SSL › DUAL DOMAIN"
+    cur_s="$(get_domain)"; cur_v="$(get_domain_v2)"
+    ui_note "SSH / SSL / WebSocket / Stunnel keep their domain. V2Ray / Xray get a second domain and certificate."
+    dm_ask "SSH / SSL domain" "$cur_s" || { pause; return; }; new_s="$DM_IN"
+    ui_in "V2Ray / Xray domain" new_v; new_v="$(clean_domain "$new_v")"
+    if [[ -z "$new_v" || "$new_v" == "$new_s" ]]; then err "Enter a second, different domain."; pause; return; fi
+    check_domain_dns "$new_v" || { pause; return; }
+    if [[ "$new_s" != "$cur_s" ]]; then
+        info "Requesting the SSH / SSL certificate..."
+        issue_ssl "$new_s" "" >>"$LOG_FILE" 2>&1 || { err "SSH / SSL certificate failed: nothing was changed."; pause; return; }
+    fi
+    info "Requesting the V2Ray / Xray certificate..."
+    info_set DOMAIN_V2RAY "$new_v"                         # stored first: its name must be served for the challenge
+    if issue_v2_ssl "$new_v" >>"$LOG_FILE" 2>&1; then
+        nginx_apply >/dev/null 2>&1
+        ok "Dual domain: SSH / SSL $new_s, V2Ray / Xray $new_v"
+    else
+        info_set DOMAIN_V2RAY "$new_s"                     # back to single: V2Ray keeps working on the SSH certificate
+        write_nginx_conf "$new_s" >/dev/null 2>&1; nginx_apply >/dev/null 2>&1; haproxy_apply >>"$LOG_FILE" 2>&1
+        err "V2Ray / Xray certificate failed: staying in single-domain mode."
+    fi
+    pause
+}
+
+domain_update_ssh() {   # SSH / SSL domain only: SSH-side services are restarted, V2Ray / Xray are not
+    local cur d
+    save_on_change_backup
+    ui_page "DOMAIN & SSL › SSH / SSL DOMAIN"
+    cur="$(get_domain)"
+    if domain_is_dual; then ui_note "Dual mode: the V2Ray / Xray domain and its certificate are not touched."
+    else ui_note "Single mode: the V2Ray / Xray domain is the same domain and follows this change."; fi
+    dm_ask "SSH / SSL domain" "$cur" || { pause; return; }; d="$DM_IN"
+    if [[ "$d" == "$cur" ]]; then ok "No change."; pause; return; fi
+    info "Requesting the SSH / SSL certificate..."
+    if issue_ssl "$d" "" >>"$LOG_FILE" 2>&1; then
+        nginx_apply >/dev/null 2>&1
+        for s in eyad-ws-ssh stunnel4; do systemctl is-active --quiet "$s" && systemctl try-restart "$s"; done
+        ok "SSH / SSL domain: $d"
+    else
+        err "Certificate request failed: the previous SSH / SSL domain is still in place."
+    fi
+    pause
+}
+
+domain_update_v2() {   # V2Ray / Xray domain only: HAProxy is reloaded gracefully, SSH / SSL sessions stay up
+    local cur d
+    save_on_change_backup
+    ui_page "DOMAIN & SSL › V2RAY / XRAY DOMAIN"
+    if ! domain_is_dual; then
+        ui_note "Single mode: V2Ray / Xray use the SSH domain. Choose 'Dual domain' to give them their own."
+        pause; return
+    fi
+    cur="$(get_domain_v2)"
+    dm_ask "V2Ray / Xray domain" "$cur" || { pause; return; }; d="$DM_IN"
+    if [[ "$d" == "$cur" ]]; then ok "No change."; pause; return; fi
+    if [[ "$d" == "$(get_domain)" ]]; then err "That is the SSH domain: choose 'Single domain' instead."; pause; return; fi
+    info "Requesting the V2Ray / Xray certificate..."
+    info_set DOMAIN_V2RAY "$d" || { pause; return; }
+    if issue_v2_ssl "$d" >>"$LOG_FILE" 2>&1; then
+        nginx_apply >/dev/null 2>&1
+        ok "V2Ray / Xray domain: $d"
+    else
+        info_set DOMAIN_V2RAY "$cur"
+        write_nginx_conf "$(get_domain)" >/dev/null 2>&1; nginx_apply >/dev/null 2>&1; haproxy_apply >>"$LOG_FILE" 2>&1
+        err "Certificate request failed: the previous V2Ray / Xray domain is still in place."
+    fi
+    pause
+}
+
+domain_mode_menu() {
+    local c
+    while true; do
+        ui_menu_page "DOMAIN & SSL › DOMAIN MODE"
+        if domain_is_dual; then ui_kv "Mode" "DUAL (separate domains)"; else ui_kv "Mode" "SINGLE (one domain)"; fi
+        ui_kv "SSH / SSL" "$(get_domain)"
+        ui_kv "V2Ray / Xray" "$(get_domain_v2)"
+        ui_opts "1:Single domain (one domain for everything)" "2:Dual domain (separate domains)" \
+                "3:Change SSH / SSL domain only" "4:Change V2Ray / Xray domain only"
+        ui_select c
+        case "$c" in
+            1) domain_to_single ;;
+            2) domain_to_dual ;;
+            3) domain_update_ssh ;;
+            4) domain_update_v2 ;;
+            menu) return ;;
+            *) warn "Invalid option"; sleep 1 ;;
+        esac
+    done
 }
 
 # ============================================================================
@@ -2916,7 +3107,7 @@ xray_account_text() {  # proto secret name
     echo "EYAD TECH - ${proto^^} account"
     echo "Username : $name"
     echo "Secret   : $id"
-    echo "Host     : $(get_host)"
+    echo "Host     : $(get_host_v2)"
     if [[ "$proto" == vless ]]; then echo; vless_links_text "$id" "$name"
     else
         if tls_up; then echo; echo "TLS (443):"; make_link "$proto" "$id" "$name" tls; fi
@@ -2928,7 +3119,7 @@ xray_account_text() {  # proto secret name
 xray_conn_info() {   # proto label
     local proto="$1" path host
     case "$proto" in vless) path=/vless ;; vmess) path=/vmess ;; trojan) path=/trojan ;; ss) path=/ss ;; esac
-    host="$(get_host)"
+    host="$(get_host_v2)"
     ui_page "${2^^} › CONNECTION"
     ui_title "WEBSOCKET"
     ui_kv "Address" "$host"
@@ -3217,21 +3408,33 @@ ssl_precheck() {   # DNS + HTTP-01 path, without spending a CA request
     rm -f "$ACME_WEBROOT/.well-known/acme-challenge/$t"
 }
 
+dm_cert_row() {   # dm_cert_row <fullchain> <domain> <label prefix> : one certificate block; returns 1 when absent
+    local c="$1" d="$2" pre="$3" end left
+    [[ -f "$c" ]] || return 1
+    end="$(openssl x509 -enddate -noout -in "$c" | cut -d= -f2)"
+    left=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
+    if (( left < 15 )); then ui_row "${Y}▲ ${pre}$d${N}"; else ui_row "${G}● ${pre}$d${N}"; fi
+    ui_kv "Expires" "$(date -d "$end" +%F)"
+    ui_kv "Days left" "$left"
+    ui_kv "Names" "$(openssl x509 -noout -ext subjectAltName -in "$c" 2>/dev/null | tail -1 | sed 's/DNS://g; s/^ *//')"
+    return 0
+}
+
 dm_expiry() {
-    local c d end left n=0
+    local n=0 ssh_pre="" v2_pre=""
     ui_page "DOMAIN & SSL › CERTIFICATES"
     ui_title "CERTIFICATES"
-    for c in "$SSL_FULLCHAIN"; do
-        [[ -f "$c" ]] || continue
-        (( n )) && ui_blank; n=$((n+1))
-        d="$(get_domain)"
-        end="$(openssl x509 -enddate -noout -in "$c" | cut -d= -f2)"
-        left=$(( ( $(date -d "$end" +%s) - $(date +%s) ) / 86400 ))
-        if (( left < 15 )); then ui_row "${Y}▲ $d${N}"; else ui_row "${G}● $d${N}"; fi
-        ui_kv "Expires" "$(date -d "$end" +%F)"
-        ui_kv "Days left" "$left"
-        ui_kv "Names" "$(openssl x509 -noout -ext subjectAltName -in "$c" 2>/dev/null | tail -1 | sed 's/DNS://g; s/^ *//')"
-    done
+    if domain_is_dual || [[ -f "$V2_FULLCHAIN" ]]; then ssh_pre="SSH / SSL · "; v2_pre="V2Ray / Xray · "; fi
+    if dm_cert_row "$SSL_FULLCHAIN" "$(get_domain)" "$ssh_pre"; then n=$((n+1)); fi
+    if domain_is_dual || [[ -f "$V2_FULLCHAIN" ]]; then
+        (( n )) && ui_blank
+        if dm_cert_row "$V2_FULLCHAIN" "$(get_domain_v2)" "$v2_pre"; then
+            n=$((n+1))
+        else
+            ui_row "${Y}▲ ${v2_pre}$(get_domain_v2)${N}"; ui_kv "Status" "not issued yet (use Domain mode to request it)"
+            n=$((n+1))
+        fi
+    fi
     (( n )) || ui_row "${D}none${N}"
     ui_bot
     pause
@@ -3524,6 +3727,7 @@ backup_staging() {   # <dir> <full|db>
     [[ "$mode" == "full" ]] || return 0
     [[ -f "$NGINX_CONF"  ]] && cp -a "$NGINX_CONF"  "$st/nginx/eyadtech.conf"
     [[ -f "$DOMAIN_FILE" ]] && cp -a "$DOMAIN_FILE" "$st/misc/eyadtech_domain"
+    [[ -s "$SERVER_INFO" ]] && grep -E '^DOMAIN_(SSH|V2RAY)=' "$SERVER_INFO" > "$st/misc/domain_info" 2>/dev/null
     [[ -f "$BANNER_CONF" ]] && cp -a "$BANNER_CONF" "$st/ssh/"
     [[ -d /etc/letsencrypt ]] && cp -a /etc/letsencrypt "$st/letsencrypt"
     : > "$st/ssh/accounts.passwd"; : > "$st/ssh/accounts.shadow"
@@ -3618,6 +3822,14 @@ backup_restore() {
     if [[ "$scope" == 1 ]]; then
         [[ -d "$st/x/letsencrypt" ]] && { mkdir -p /etc/letsencrypt; cp -a "$st/x/letsencrypt/." /etc/letsencrypt/; ok "SSL certificates restored."; }
         [[ -f "$st/x/misc/eyadtech_domain" ]] && cp -a "$st/x/misc/eyadtech_domain" "$DOMAIN_FILE"
+        if [[ -s "$DOMAIN_FILE" ]]; then                  # older backups: one domain for both, unless domain_info says otherwise
+            rd="$(tr -d '[:space:]' < "$DOMAIN_FILE")"; info_set DOMAIN_SSH "$rd"; info_set DOMAIN_V2RAY "$rd"
+        fi
+        if [[ -s "$st/x/misc/domain_info" ]]; then
+            while IFS='=' read -r k v; do
+                case "$k" in DOMAIN_SSH|DOMAIN_V2RAY) info_set "$k" "$v" ;; esac
+            done < "$st/x/misc/domain_info"
+        fi
         if [[ -f "$st/x/nginx/eyadtech.conf" ]]; then
             cp -a "$NGINX_CONF" "$NGINX_CONF.pre-restore" 2>/dev/null
             cp "$st/x/nginx/eyadtech.conf" "$NGINX_CONF"
@@ -4786,7 +4998,8 @@ write_haproxy_cfg() {   # -> $HAP_CFG.new
         echo "backend bk_tls"
         echo "    server local 127.0.0.1:$HAP_INNER_PORT send-proxy-v2"
         echo "frontend ft_tls"
-        echo "    bind 127.0.0.1:$HAP_INNER_PORT ssl crt $HAP_PEM accept-proxy"
+        v2crt=""; if domain_is_dual && [[ -s "$V2_HAP_PEM" ]]; then v2crt=" crt $V2_HAP_PEM"; fi
+        echo "    bind 127.0.0.1:$HAP_INNER_PORT ssl crt $HAP_PEM$v2crt accept-proxy"
         echo "    tcp-request inspect-delay 2s"
         echo "    tcp-request content accept if { req.payload(0,4) -m str SSH- }"
         echo "    tcp-request content accept if HTTP"
@@ -4831,7 +5044,7 @@ issue_ssl() {   # issue_ssl <domain> [email]
         [[ -n "$prev" ]] && { write_nginx_conf "$prev"; haproxy_apply; }
         return 1                 # a working trusted certificate stays in place
     fi
-    echo "$d" > "$DOMAIN_FILE"
+    set_domain_ssh "$d"
     haproxy_apply
 }
 
@@ -4847,6 +5060,71 @@ reissue_all() {   # Nginx server_name + one certificate for main + extra domains
     install_ssl_with_fallback "${names[@]}" >>"$LOG_FILE" 2>&1 || return 1
     haproxy_apply >>"$LOG_FILE" 2>&1
     for d in "${names[@]}"; do ssl_trusted_valid "$d" || return 1; done
+}
+
+# ------------------------- V2Ray / Xray certificate ---------------------------
+# Dual mode only. Lives in $V2_DIR and is renewed by acme.sh on its own schedule;
+# its deploy script never touches the SSH certificate and reloads HAProxy gracefully.
+write_v2_deploy() {
+    mkdir -p "$V2_DIR/incoming" "${V2_DEPLOY%/*}" || return 1
+    chmod 700 "$V2_DIR" "$V2_DIR/incoming"
+    cat > "$V2_DEPLOY.new" <<'V2DEPLOY'
+#!/bin/bash
+# generated by EYAD TECH: eyad-v2-ssl-deploy [fullchain key]   (V2Ray / Xray certificate only)
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+D=/etc/eyadtech/ssl/v2ray
+crt="${1:-$D/incoming/fullchain.pem}"; key="${2:-$D/incoming/privkey.pem}"
+umask 077
+exec 9>"$D/.lock"; flock -w 60 9 || exit 1
+a="$(openssl x509 -in "$crt" -noout -pubkey 2>/dev/null)"
+b="$(openssl pkey -in "$key" -pubout 2>/dev/null)"
+[[ -n "$a" && "$a" == "$b" ]] || { echo "eyad-v2-ssl-deploy: certificate and key do not match"; exit 1; }
+cat "$crt" > "$D/.fullchain.new" && cat "$key" > "$D/.privkey.new" &&
+    { cat "$crt"; echo; cat "$key"; } | sed '/^$/d' > "$D/.haproxy.new" || exit 1
+mv -f "$D/.fullchain.new" "$D/fullchain.pem" && mv -f "$D/.privkey.new" "$D/privkey.pem" &&
+    mv -f "$D/.haproxy.new" "$D/haproxy.pem" || exit 1
+chmod 600 "$D/privkey.pem" "$D/haproxy.pem"
+# graceful reload: live SSH and V2Ray sessions survive; Xray and the SSH services are not touched
+systemctl is-active --quiet haproxy && systemctl reload haproxy
+exit 0
+V2DEPLOY
+    chmod 700 "$V2_DEPLOY.new" && mv -f "$V2_DEPLOY.new" "$V2_DEPLOY"
+}
+
+acme_deploy_v2() {   # <domain> : install the V2Ray certificate; automatic renewals reuse --reloadcmd
+    local d="$1" old=""
+    acme --install-cert -d "$d" --ecc \
+        --key-file "$V2_DIR/incoming/privkey.pem" --fullchain-file "$V2_DIR/incoming/fullchain.pem" \
+        --reloadcmd "$V2_DEPLOY" || return 1
+    "$V2_DEPLOY" || return 1
+    [[ -r "$V2_DIR/acme_domain" ]] && read -r old < "$V2_DIR/acme_domain"
+    [[ -n "$old" && "$old" != "$d" ]] && acme --remove -d "$old" --ecc >/dev/null 2>&1
+    echo "$d" > "$V2_DIR/acme_domain"
+    openssl x509 -checkend 0 -noout -in "$V2_FULLCHAIN" >/dev/null 2>&1 &&
+        openssl x509 -noout -checkhost "$d" -in "$V2_FULLCHAIN" 2>/dev/null | grep -q 'does match'
+}
+
+issue_v2_ssl() {   # issue_v2_ssl <domain> : the caller stores DOMAIN_V2RAY first; an old certificate stays if this fails
+    local d="$1" server ok=0
+    [[ -n "$d" ]] || return 1
+    mkdir -p "$ACME_WEBROOT" || return 1
+    write_v2_deploy || return 1
+    write_nginx_conf "$(get_domain)" && nginx_apply >>"${LOG_FILE:-/dev/null}" 2>&1   # the name must be served before the challenge
+    acme_install || return 1
+    for server in letsencrypt zerossl; do
+        [[ "$server" == zerossl ]] && acme --register-account -m "admin@${d}" --server zerossl
+        if acme_issue "$server" "$d" && acme_deploy_v2 "$d"; then ok=1; break; fi
+    done
+    (( ok )) || return 1
+    haproxy_apply
+}
+
+v2_forget() {   # stop renewing the V2Ray certificate and remove it (back to a single domain)
+    local old=""
+    [[ -r "$V2_DIR/acme_domain" ]] && read -r old < "$V2_DIR/acme_domain"
+    [[ -n "$old" && -x "$ACME_HOME/acme.sh" ]] && acme --remove -d "$old" --ecc >/dev/null 2>&1
+    rm -f "$V2_DIR/acme_domain" "$V2_FULLCHAIN" "$V2_KEY" "$V2_HAP_PEM" "$V2_DIR/incoming/"*.pem 2>/dev/null
+    return 0
 }
 
 # ------------------------------ SELF-TEST -----------------------------------
@@ -5388,10 +5666,10 @@ domain_menu() {
     local c
     while true; do
         ui_menu_page "DOMAIN & SSL"
-        ui_opts "1:Set main domain + SSL" "2:Add extra domain" "3:Remove extra domain" "4:List domains" "5:Check DNS records" "6:Verify domain → server" "7:Install / re-issue SSL" "8:Renew SSL now" "9:Auto-renew" "10:Certificate expiry" "11:Check HTTPS"
+        ui_opts "1:Domain mode (single / dual) + SSL" "2:Add extra domain" "3:Remove extra domain" "4:List domains" "5:Check DNS records" "6:Verify domain → server" "7:Install / re-issue SSL" "8:Renew SSL now" "9:Auto-renew" "10:Certificate expiry" "11:Check HTTPS"
         ui_select c
         case "$c" in
-            1) domain_setup ;; 2) dm_add ;; 3) dm_remove ;; 4) dm_list ;;
+            1) domain_mode_menu ;; 2) dm_add ;; 3) dm_remove ;; 4) dm_list ;;
             5) dm_dns ;; 6) dm_verify ;; 7) dm_install ;; 8) dm_renew ;;
             9) dm_auto ;; 10) dm_expiry ;; 11) dm_https ;;
             menu) return ;;
@@ -5755,7 +6033,11 @@ _haproxy_try_once() {
     if ! haproxy -c -q -f "$HAP_CFG.new"; then rm -f "$HAP_CFG.new"; return 1; fi
     mv -f "$HAP_CFG.new" "$HAP_CFG"
     systemctl enable haproxy >/dev/null 2>&1
-    systemctl restart haproxy || return 1
+    if systemctl is-active --quiet haproxy; then
+        systemctl reload haproxy || systemctl restart haproxy || return 1   # graceful: live connections stay up
+    else
+        systemctl restart haproxy || return 1
+    fi
     sleep 1
     systemctl is-active --quiet haproxy && ss -Htln "( sport = :443 )" 2>/dev/null | grep -q .
 }
@@ -5835,8 +6117,7 @@ ssl_retry_on() {   # hourly: stays below the CA's failed-validation limit
 ssl_fallback_cert() {   # <domain> : keep 443 open and keep trying for a trusted certificate
     local d="$1"
     ssl_selfsigned_pem "$d" || return 1
-    mkdir -p "$APP_DIR"
-    echo "$d" > "$DOMAIN_FILE"
+    set_domain_ssh "$d" || return 1
     ssl_retry_on
 }
 
@@ -8326,9 +8607,10 @@ quota_hint() {   # <proto> <name>
 }
 
 make_eyad_uri() {   # make_eyad_uri <proto> <user> <secret>  -> eyad://<base64 JSON>
-    local proto="$1" json ws xh
+    local proto="$1" json ws xh ehost
+    case "$proto" in vless|vmess|trojan|ss) ehost="$(get_host_v2)" ;; *) ehost="$(get_host)" ;; esac
     command -v python3 >/dev/null 2>&1 || return 1
-    json="$(E_PROTO="$proto" E_USER="$2" E_SECRET="$3" E_HOST="$(get_host)" E_IP="$(get_ip)" \
+    json="$(E_PROTO="$proto" E_USER="$2" E_SECRET="$3" E_HOST="$ehost" E_IP="$(get_ip)" \
         E_UDPC="$(udpc_port)" E_HY="$(hy_port)" E_OVPN="$OVPN_PORT" \
         E_LISTEN="$(ss -Htuln 2>/dev/null | awk '{print $1":"$5}' | sed -E 's/^([a-z]+):.*:([0-9]+)$/\1:\2/' | tr '\n' ' ')" \
         E_PBK="$(reality_get REALITY_PUBLIC_KEY)" E_SNI="$(reality_get REALITY_SNI)" E_SID="$(reality_get REALITY_SHORT_ID)" \
@@ -8362,7 +8644,7 @@ print_eyad_uri() {   # <proto> <user> <secret>
 hy_uri() {   # server-wide Hysteria v1 URI (empty when Hysteria is not installed)
     local sni insecure=0
     hy_installed || return 0
-    if [[ "$(jq -r .cert "$HY_CONF" 2>/dev/null)" == "$HY_DIR/self.crt" ]]; then sni="www.bing.com"; insecure=1; else sni="$(get_domain)"; fi
+    if [[ "$(jq -r .cert "$HY_CONF" 2>/dev/null)" == "$HY_DIR/self.crt" ]]; then sni="www.bing.com"; insecure=1; else sni="$(get_domain_v2)"; fi
     echo "hysteria://$(get_ip):$(hy_port)?protocol=udp&peer=${sni}&insecure=${insecure}&upmbps=20&downmbps=50&obfs=xplus&obfsParam=$(hy_obfs)#EYAD-Hysteria1"
 }
 
@@ -11065,7 +11347,7 @@ link_reality() {   # id name   (always the server IP: Reality cannot pass a CDN)
     echo "vless://$1@$(get_ip):443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$(reality_get REALITY_SNI)&fp=chrome&pbk=$(reality_get REALITY_PUBLIC_KEY)&sid=$(reality_get REALITY_SHORT_ID)&type=tcp&headerType=none#$2-reality"
 }
 link_xhttp() {     # id name tls|none
-    local h; h="$(get_host)"
+    local h; h="$(get_host_v2)"
     if [[ "$3" == tls ]]; then
         echo "vless://$1@${h}:443?encryption=none&security=tls&sni=${h}&alpn=http%2F1.1&type=xhttp&host=${h}&path=%2Fxhttp&mode=auto#$2-xhttp"
     else
@@ -11123,6 +11405,10 @@ hy_obfs() { jq -r '.obfs // empty' "$HY_CONF" 2>/dev/null; }
 
 hy_cert() {   # -> HY_CERT HY_KEY
     local m; m="$(ssl_mode)"
+    if domain_is_dual; then                              # V2Ray domain: its own certificate
+        if [[ -s "$V2_FULLCHAIN" && -s "$V2_KEY" ]]; then HY_CERT="$V2_FULLCHAIN"; HY_KEY="$V2_KEY"; return 0; fi
+        m=none                                           # not issued yet: self-signed below
+    fi
     if [[ ( "$m" == letsencrypt || "$m" == zerossl ) && -s "$SSL_FULLCHAIN" && -s "$SSL_KEY" ]]; then
         HY_CERT="$SSL_FULLCHAIN"; HY_KEY="$SSL_KEY"; return 0
     fi
@@ -11198,7 +11484,7 @@ hy_auto() { [[ -f "$APP_DIR/.no_hysteria" ]] && return 0; hy_setup; }
 hy_show() {
     local ip d sni insecure=0 p o
     hy_installed || { warn "Hysteria is not installed."; return; }
-    ip="$(get_ip)"; p="$(hy_port)"; o="$(hy_obfs)"; d="$(get_domain)"
+    ip="$(get_ip)"; p="$(hy_port)"; o="$(hy_obfs)"; d="$(get_domain_v2)"
     if [[ "$(jq -r .cert "$HY_CONF")" == "$HY_DIR/self.crt" ]]; then sni="www.bing.com"; insecure=1; else sni="$d"; fi
     ui_copyline "HYSTERIA v1 URI" "hysteria://${ip}:${p}?protocol=udp&peer=${sni}&insecure=${insecure}&upmbps=20&downmbps=50&obfs=xplus&obfsParam=${o}#EYAD-Hysteria1"
     echo; ui_head "CLIENT JSON"
