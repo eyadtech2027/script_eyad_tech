@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v29"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v30"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -882,6 +882,7 @@ upgrade_ssh_ws() {
     ui_phase "UPDATE"
     : >> "$LOG_FILE"; STEP_N=0; STEP_T=15
     ovpn_installed && STEP_T=16
+    cleanup_legacy_scripts >>"$LOG_FILE" 2>&1 || true     # legacy badvpn/udpgw units and banners, before eyad-udpgw is rebuilt
     xray_db_sync >>"$LOG_FILE" 2>&1
     run_step "Network tuning (BBR, limits)"    setup_network_tuning || true
     run_step "Disabling unused daemons"        disable_bloat_services || true
@@ -2864,22 +2865,28 @@ xray_enable_stats() {    # idempotent: traffic counters + live user management
     restart_xray
 }
 
-xray_db_sync() {   # add Xray users missing from the database; never changes existing rows, never fails
+xray_db_sync() {   # list every Xray client of config.json (and every parked one) in the database; existing rows are never changed; never fails
     local proto email name susp="$APP_DIR/suspended_xray.json" exp
     command -v jq >/dev/null 2>&1 || return 0
     exp="$(date -d '+30 days' +%F)" || return 0
     (
         flock -w 10 8 || exit 0     # same lock as the account engine
-        add() {     # email-or-name status
+        add() {     # email-or-name status : adds one row unless proto|name is already listed
             name="${1%@"$proto"}"
-            valid_name "$name" || return 0
+            valid_name "$name" || return 0          # no email / name the menu cannot manage: not listed
             awk -F'|' -v p="$proto" -v n="$name" '$1==p && $2==n{f=1} END{exit !f}' "$DB_FILE" 2>/dev/null && return 0
             [[ -s "$DB_FILE" && -n "$(tail -c1 "$DB_FILE")" ]] && echo >> "$DB_FILE"
             printf '%s|%s|%s|%s\n' "$proto" "$name" "$exp" "$2" >> "$DB_FILE"
         }
+        # every client of every VLESS / VMess / Trojan / Shadowsocks inbound, whatever its tag
+        while IFS=$'\t' read -r proto email; do
+            add "$email" active
+        done < <(jq -r '.inbounds[]?
+            | select(.protocol == "vless" or .protocol == "vmess" or .protocol == "trojan" or .protocol == "shadowsocks")
+            | (if .protocol == "shadowsocks" then "ss" else .protocol end) as $p
+            | .settings.clients[]? | "\($p)\t\(.email // "")"' "$XRAY_CONF" 2>/dev/null)
+        # parked (suspended) clients are no longer in config.json
         for proto in vless vmess trojan ss; do
-            while read -r email; do add "$email" active; done < <(jq -r --arg t "${proto}-ws" \
-                '.inbounds[] | select(.tag==$t) | .settings.clients[]?.email // empty' "$XRAY_CONF" 2>/dev/null)
             while read -r email; do add "$email" suspended; done < <(jq -r --arg p "${proto}:" \
                 'keys[] | select(startswith($p)) | ltrimstr($p)' "$susp" 2>/dev/null)
         done
