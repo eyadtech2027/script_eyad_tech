@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v39"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v43"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -674,6 +674,24 @@ ddos_menu() {
     done
 }
 
+conntrack_max_for_ram() {   # nf_conntrack_max by installed RAM: every tracked entry costs kernel memory
+    local mb
+    mb="$(awk '/^MemTotal:/{print int($2/1024); exit}' /proc/meminfo 2>/dev/null)"
+    [[ "$mb" =~ ^[0-9]+$ ]] || mb=4096
+    if (( mb <= 1024 )); then echo 65536; elif (( mb <= 2048 )); then echo 131072; else echo 262144; fi
+}
+
+setup_fd_limits() {   # open-file limit: login sessions (limits.d) and services (systemd default)
+    local lim=/etc/security/limits.d/99-eyadtech.conf drop=/etc/systemd/system.conf.d/99-eyadtech-nofile.conf
+    mkdir -p "${lim%/*}" "${drop%/*}" || return 1
+    printf '# EYAD TECH - managed by the script\n' > "$lim" || return 1
+    printf '%-6s %-4s nofile 65535\n' '*' soft '*' hard root soft root hard >> "$lim"
+    printf '# EYAD TECH - managed by the script\n[Manager]\nDefaultLimitNOFILE=65535\n' > "$drop" || return 1
+    chmod 644 "$lim" "$drop"
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    return 0
+}
+
 setup_network_tuning() {
     local f="/etc/sysctl.d/99-eyadtech.conf" bbr=0 kv k
     modprobe tcp_bbr >/dev/null 2>&1 || true
@@ -682,7 +700,8 @@ setup_network_tuning() {
     local -a keys=(
         net.core.somaxconn=65535 net.ipv4.tcp_max_syn_backlog=8192 net.ipv4.tcp_tw_reuse=1
         net.ipv4.tcp_keepalive_time=30 net.ipv4.tcp_keepalive_intvl=10 net.ipv4.tcp_keepalive_probes=6
-        net.ipv4.tcp_fastopen=3 net.ipv4.tcp_mtu_probing=1 net.ipv4.tcp_slow_start_after_idle=0 net.netfilter.nf_conntrack_max=262144
+        net.ipv4.tcp_fastopen=3 net.ipv4.tcp_mtu_probing=1 net.ipv4.tcp_slow_start_after_idle=0 "net.netfilter.nf_conntrack_max=$(conntrack_max_for_ram)"
+        "net.ipv4.ip_local_port_range=10240 65535" net.netfilter.nf_conntrack_tcp_timeout_established=1800
         net.core.rmem_max=16777216 net.core.wmem_max=16777216
         "net.ipv4.tcp_rmem=4096 87380 16777216" "net.ipv4.tcp_wmem=4096 65536 16777216"
         net.ipv4.udp_rmem_min=16384 net.ipv4.udp_wmem_min=16384 net.core.netdev_max_backlog=16384
@@ -704,6 +723,7 @@ setup_network_tuning() {
     (( bbr )) && echo "tcp_bbr" > /etc/modules-load.d/eyad-bbr.conf
     [[ -e /proc/sys/net/netfilter/nf_conntrack_max ]] && echo "nf_conntrack" > /etc/modules-load.d/eyad-conntrack.conf
     sysctl --system >/dev/null 2>&1 || true     # a refused key must not stop the install
+    setup_fd_limits || echo "Open-file limits not written."
     return 0
 }
 
@@ -899,6 +919,7 @@ nginx_apply() {   # reload keeps live connections; restart only when 443 moves b
 }
 
 WS_SECRET_FILE="/etc/eyadtech/ws_secret"   # shared with Nginx (X-Eyad-WS-Secret); root-only
+WS_USER="eyadws"
 ws_secret_ensure() {   # prints the secret, creating it once if missing; Nginx injects it, eyad-ws-ssh.py checks it
     local f="$WS_SECRET_FILE" s=""
     s="$(tr -d '[:space:]' 2>/dev/null < "$f")"
@@ -908,6 +929,9 @@ ws_secret_ensure() {   # prints the secret, creating it once if missing; Nginx i
         s="$(tr -d '[:space:]' < "$f")"
     fi
     [[ "$s" =~ ^[0-9a-f]{32,}$ ]] || return 1
+    if getent group "$WS_USER" >/dev/null 2>&1; then   # a new secret is root-only: let the bridge read it
+        chgrp "$WS_USER" "$(dirname "$f")" "$f" && chmod 710 "$(dirname "$f")" && chmod 640 "$f"
+    fi
     printf '%s' "$s"
 }
 write_nginx_conf() {
@@ -1272,22 +1296,60 @@ with open(path, "w", encoding="utf-8") as f:
     f.write(src.replace('DEFAULT_BRAND = ""', "DEFAULT_BRAND = " + repr(brand), 1))
 PYEOF
     chmod +x /usr/local/bin/eyad-ws-ssh.py
+    local user=""
+    ws_user_ensure && user="$WS_USER"
+    ws_unit_write "$user" && systemctl daemon-reload && systemctl enable eyad-ws-ssh && systemctl restart eyad-ws-ssh || return 1
+    if [[ -n "$user" ]]; then
+        sleep 2
+        if ! systemctl is-active --quiet eyad-ws-ssh || ! runuser -u "$user" -- test -r "$WS_SECRET_FILE"; then
+            echo "SSH-WS cannot run as $user: falling back to root (sandbox kept)"
+            ws_unit_write "" && systemctl daemon-reload && systemctl reset-failed eyad-ws-ssh 2>/dev/null
+            systemctl restart eyad-ws-ssh || return 1
+        fi
+    fi
+    mkdir -p "$APP_DIR" && touch "$APP_DIR/.ssh_ws"
+}
+
+ws_user_ensure() {   # unprivileged account for the bridge
+    id -u "$WS_USER" >/dev/null 2>&1 && getent group "$WS_USER" >/dev/null && return 0
+    if getent group "$WS_USER" >/dev/null; then useradd -r -M -g "$WS_USER" -s /usr/sbin/nologin "$WS_USER"
+    else useradd -r -M -U -s /usr/sbin/nologin "$WS_USER"; fi
+}
+
+ws_unit_write() {   # <user, or empty for root>
+    local who="" pre=""
+    if [[ -n "$1" ]]; then
+        who="User=$1
+Group=$1"
+        # "+" runs as root: repairs access to the secret on every start (after restores or a chmod)
+        pre="ExecStartPre=-+/bin/sh -c 'chgrp $1 $APP_DIR $WS_SECRET_FILE && chmod 710 $APP_DIR && chmod 640 $WS_SECRET_FILE; [ ! -f $BRAND_FILE ] || { chgrp $1 $BRAND_FILE && chmod 640 $BRAND_FILE; }'"
+    fi
     cat > /etc/systemd/system/eyad-ws-ssh.service <<EOF
 [Unit]
 Description=EYAD TECH SSH WebSocket bridge
 After=network.target
 
 [Service]
+$who
+$pre
 ExecStart=/usr/bin/python3 /usr/local/bin/eyad-ws-ssh.py
 Restart=always
 RestartSec=2
 LimitNOFILE=1048576
+RuntimeDirectory=eyad-ws-ssh
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload && systemctl enable eyad-ws-ssh && systemctl restart eyad-ws-ssh \
-        && mkdir -p "$APP_DIR" && touch "$APP_DIR/.ssh_ws"
 }
 
 # re-write Nginx (new routes) and re-attach the existing SSL certificate
@@ -1310,6 +1372,7 @@ upgrade_ssh_ws() {
     run_step "Opening ports (UFW)"             setup_firewall || true
     run_step "SSH TCP forwarding"              ssh_allow_forwarding || true
     run_step "Xray log permissions"            xray_log_perms || warn "Xray log permissions not set."
+    if xray_config_ok >>"$LOG_FILE" 2>&1; then systemctl try-restart xray >>"$LOG_FILE" 2>&1 || warn "Xray did not restart (see journalctl -u xray)."; fi
     run_step "VLESS Reality + XHTTP"           xray_upgrade_inbounds || warn "VLESS inbounds not added (see $LOG_FILE)."
     run_step "Unified SSL + auto-renewal"      ssl_upgrade || warn "SSL auto-renewal not set up (see $LOG_FILE)."
     run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE" | sed "s/^/$M/"; sleep 4; return 1; }
@@ -2335,6 +2398,14 @@ _xray_edit() {   # xray_edit <jq args...> <filter>
     fi
 }
 
+xray_home_mode() {   # "read-only" when the config uses files under /root or /home, so certificates stay readable
+    local p
+    while read -r p; do
+        case "$p $(readlink -f "$p" 2>/dev/null)" in *" /root/"*|*" /home/"*|/root/*|/home/*) echo read-only; return ;; esac
+    done < <(grep -oE '"/[^"]+"' "$XRAY_CONF" 2>/dev/null | tr -d '"')
+    echo yes
+}
+
 xray_log_perms() {   # Xray runs as root: root-owned log + service drop-in, then daemon-reload
     local d=/etc/systemd/system/xray.service.d f
     mkdir -p /var/log/xray "$d"
@@ -2343,11 +2414,14 @@ xray_log_perms() {   # Xray runs as root: root-owned log + service drop-in, then
         touch "$f"; chown root:root "$f"; chmod 640 "$f"
     done
     chown root:root /var/log/xray; chmod 755 /var/log/xray
-    cat > "$d/eyad-log.conf" <<'EOF'
+    cat > "$d/eyad-log.conf" <<EOF
 [Service]
 User=root
 Group=root
 ReadWritePaths=/var/log/xray
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=$(xray_home_mode)
 EOF
     chmod 644 "$d/eyad-log.conf"
     systemctl daemon-reload
@@ -3321,12 +3395,16 @@ ssh_limit_set() { eg limit-set ssh "$1" "$2"; }    # user n   (0 = no limit)
 
 ssh_table() {        # ssh_table <all|active|expired|online> [search]
     local mode="$1" q="${2,,}" u n=0 st on lim mark
+    local -A vpn=()
+    if ovpn_installed; then
+        while IFS='|' read -r u _; do [[ -n "$u" ]] && vpn[$u]=$(( ${vpn[$u]:-0} + 1 )); done < <(eg ovpn-sessions 2>/dev/null)
+    fi
     ui_thead "#" "Username" "Status"
     while read -r u; do
         [[ -z "$u" ]] && continue
         [[ -n "$q" && "${u,,}" != *"$q"* ]] && continue
         if ssh_is_expired "$u"; then st="expired"; elif [[ "$(passwd -S "$u" 2>/dev/null | awk '{print $2}')" == L* ]]; then st="locked"; else st="active"; fi
-        on="$(ssh_online "$u")"
+        on=$(( $(ssh_online "$u") + ${vpn[$u]:-0} ))
         case "$mode" in
             active)  [[ "$st" == "active"  ]] || continue ;;
             expired) [[ "$st" == "expired" ]] || continue ;;
@@ -3512,6 +3590,36 @@ ssh_renew() {
         ok "New expiry: $(ssh_exp_text "$u") - account active, same password."
     else err "Renewal failed."; quota_hint ssh "$u"; fi
     pause
+}
+
+expired_renew_menu() {   # <proto> <label> : retained (locked / parked) accounts, renew one by number
+    local proto="$1" label="$2" v n r name exp msg
+    local -a rows=()
+    while true; do
+        mapfile -t rows < <(eg expired-list "$proto" 2>/dev/null)
+        ui_page "${label^^} › EXPIRED - READY TO RENEW"
+        if (( ${#rows[@]} == 0 )); then info "No expired $label accounts."; pause; return; fi
+        ui_thead "#" "Username" "Status"
+        n=0
+        for r in "${rows[@]}"; do
+            IFS='|' read -r _ name exp <<< "$r"
+            n=$((n+1)); ui_trow "$n" "$name" "expired" "expired on $exp"
+        done
+        ui_tend
+        ui_in "Number to renew (0 = back)" v
+        case "${v,,}" in ""|0|menu) return ;; esac
+        [[ "$v" =~ ^[0-9]{1,4}$ ]] && (( 10#$v >= 1 && 10#$v <= n )) || { err "Invalid number."; sleep 1; continue; }
+        IFS='|' read -r _ name exp <<< "${rows[$((10#$v - 1))]}"
+        info "Selected: $name"
+        ask_num "Add days" 30 1 3650 || { pause; continue; }
+        save_on_change_backup
+        if msg="$(eg renew "$proto" "$name" "$NUM" 2>&1)"; then
+            ok "$name: ${msg##*$'\n'} - same credentials and config."
+        else
+            err "$name: ${msg##*$'\n'}"; quota_hint "$proto" "$name"
+        fi
+        pause
+    done
 }
 
 ssh_search() {
@@ -3947,7 +4055,7 @@ dm_auto() {
     acme_install >>"$LOG_FILE" 2>&1 && pro_install_ssl_cron
     ui_title "AUTO-RENEW"
     ui_kv "acme.sh" "$([[ -x "$ACME_HOME/acme.sh" ]] && echo installed || echo missing)"
-    ui_kv "Daily check" "$([[ -f "$SSL_CRON" ]] && echo "03:00" || echo off)"
+    ui_kv "Daily check" "$([[ -f "$SSL_CRON" ]] && echo "02:45" || echo off)"
     ui_bot
     confirm "Run a renewal pre-check?" && ssl_precheck
     pause
@@ -4264,6 +4372,48 @@ sec_users() {
 # ============================================================================
 
 # ---------------------------- BACKUP & RESTORE ------------------------------
+eb_crypt() {   # <seal|open> <in> <out>, password on stdin ; rc 2 = corrupted or tampered (or, new format, wrong password)
+    local pw=""
+    IFS= read -r pw
+    EB_PW="$pw" python3 - "$@" <<'PYEOF'
+# file = "EYADBK2 100000\n" + hex HMAC-SHA256(header + ciphertext) + "\n" + openssl ciphertext
+import hashlib, hmac, os, subprocess, sys
+mode, src, dst = sys.argv[1:4]
+pw = os.environb.get(b"EB_PW", b"")
+if not pw:
+    sys.exit(1)
+HEAD = b"EYADBK2 100000\n"
+
+def tag(body):
+    key = hashlib.pbkdf2_hmac("sha256", pw, b"eyad-mac-v2" + body[8:16], 100000)
+    return hmac.new(key, HEAD + body, hashlib.sha256).hexdigest().encode()
+
+def openssl(data, *args):
+    r = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-pass", "env:EB_PW", *args],
+                       input=data, capture_output=True)
+    if r.returncode != 0:
+        sys.exit(1)
+    return r.stdout
+
+with open(src, "rb") as f:
+    data = f.read()
+if mode == "seal":
+    body = openssl(data, "-salt", "-iter", "100000")
+    out = HEAD + tag(body) + b"\n" + body
+elif data.startswith(b"Salted__"):                # made before v42: no tag, openssl's default iterations
+    out = openssl(data, "-d")
+else:
+    parts = data.split(b"\n", 2)
+    if (len(parts) != 3 or parts[0] + b"\n" != HEAD or not parts[2].startswith(b"Salted__")
+            or not hmac.compare_digest(parts[1], tag(parts[2]))):
+        sys.exit(2)
+    out = openssl(parts[2], "-d", "-iter", "100000")
+with os.fdopen(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f:
+    f.write(out)
+PYEOF
+}
+EB_BAD="Corrupted or tampered backup (or wrong password): nothing was restored."
+
 backup_keep() {
     local k; k="$(awk -F= '/^KEEP=/{print $2}' "$APP_DIR/backup.conf" 2>/dev/null)"
     [[ "$k" =~ ^[0-9]+$ ]] && echo "$k" || echo 7
@@ -4305,8 +4455,8 @@ create_backup() {    # create_backup [full|db] [passphrase]  -> BACKUP_LAST
     ( umask 077; tar -czf "$out" -C "$st" . ) || { rm -rf "$st"; return 1; }
     rm -rf "$st"
     if [[ -n "$pw" ]]; then
-        printf '%s' "$pw" | openssl enc -aes-256-cbc -pbkdf2 -salt -in "$out" -out "$out.enc" -pass stdin \
-            && rm -f "$out" && out="$out.enc"
+        if printf '%s' "$pw" | eb_crypt seal "$out" "$out.enc"; then rm -f "$out"; out="$out.enc"
+        else rm -f "$out" "$out.enc"; return 1; fi    # never leave an unencrypted copy behind
     fi
     chmod 600 "$out"; BACKUP_LAST="$out"
     backup_prune
@@ -4353,8 +4503,8 @@ backup_restore() {
     if [[ "$f" == *.enc ]]; then
         if [[ -n "${EYAD_RESTORE_PASS:-}" ]]; then pw="$EYAD_RESTORE_PASS"; else ui_secret "Passphrase" pw; fi
         plain="$st/dec.tar.gz"
-        printf '%s' "$pw" | openssl enc -d -aes-256-cbc -pbkdf2 -in "$f" -out "$plain" -pass stdin 2>/dev/null \
-            || { err "Wrong passphrase / corrupt file."; rm -rf "$st"; pause; return; }
+        printf '%s' "$pw" | eb_crypt open "$f" "$plain" 2>/dev/null \
+            || { case $? in 2) err "$EB_BAD" ;; *) err "Wrong passphrase / corrupt file." ;; esac; rm -rf "$st"; pause; return; }
     fi
     archive_safe "$plain" || { err "Unsafe or damaged archive: nothing restored."; rm -rf "$st"; pause; return; }
     mkdir -p "$st/x"
@@ -4481,11 +4631,11 @@ backup_schedule() {
     ui_kv "Cron" "$(awk '!/^#/ && NF{print $1,$2,$3,$4,$5}' /etc/cron.d/eyadtech-backup 2>/dev/null | grep . || echo off)"
     ui_kv "Keep" "$(backup_keep)"
     ui_bot
-    ui_opts "1:Daily 03:00 (unencrypted)" "2:Weekly Sun 03:00 (unencrypted)" "3:Off" "4:Copies to keep"
+    ui_opts "1:Daily 02:30 (unencrypted)" "2:Weekly Sun 02:30 (unencrypted)" "3:Off" "4:Copies to keep"
     ui_select c
     case "$c" in
-        1) echo '0 3 * * * root /usr/local/bin/menu --backup >/dev/null 2>&1' > /etc/cron.d/eyadtech-backup; ok "Daily backup enabled." ;;
-        2) echo '0 3 * * 0 root /usr/local/bin/menu --backup >/dev/null 2>&1' > /etc/cron.d/eyadtech-backup; ok "Weekly backup enabled." ;;
+        1) echo '30 2 * * * root /usr/local/bin/menu --backup >/dev/null 2>&1' > /etc/cron.d/eyadtech-backup; ok "Daily backup enabled." ;;
+        2) echo '30 2 * * 0 root /usr/local/bin/menu --backup >/dev/null 2>&1' > /etc/cron.d/eyadtech-backup; ok "Weekly backup enabled." ;;
         3) rm -f /etc/cron.d/eyadtech-backup; ok "Scheduled backups off." ;;
         4) ask_num "Copies" 7 1 100 || { pause; return; }; k="$NUM"
            mkdir -p "$APP_DIR"; echo "KEEP=$k" > "$APP_DIR/backup.conf"; backup_prune; ok "Keeping the newest $k backups." ;;
@@ -6193,7 +6343,7 @@ ssh_menu() {
     local c
     while true; do
         ui_menu_page "SSH"
-        ui_opts "1:Create user" "2:Bulk create" "3:Delete user" "4:Edit user" "5:Renew user" "6:List all" "7:Active" "8:Expired" "9:Online now" "10:Search" "11:Connection info" "12:Account details" "13:UDP / UDPGW" "14:Delete all expired" "15:Delete ALL users (active + expired)"
+        ui_opts "1:Create user" "2:Bulk create" "3:Delete user" "4:Edit user" "5:Renew user" "6:List all" "7:Active" "8:Expired" "9:Online now" "10:Search" "11:Connection info" "12:Account details" "13:UDP / UDPGW" "14:Delete all expired" "15:Delete ALL users (active + expired)" "16:Expired - Ready to Renew"
         ui_select c
         case "$c" in
             1) ssh_create ;;
@@ -6211,6 +6361,7 @@ ssh_menu() {
             13) udp_menu ;;
             14) ssh_bulk_delete expired ;;
             15) ssh_bulk_delete all ;;
+            16) expired_renew_menu ssh SSH ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -6224,7 +6375,7 @@ xray_menu() {   # proto label
         ui_menu_page "$T MANAGER"
         local -a extra=()
         [[ "$proto" == vless ]] && extra=("12:Reality SNI / keys")
-        ui_opts "1:Create user" "2:Delete user" "3:List users" "4:Active / Expired" "5:Edit (renew / secret)" "6:Suspend / Resume" "7:Show link" "8:Export account" "9:Export all" "10:Connection settings" "11:Traffic usage" "${extra[@]}" "13:Delete all expired" "14:Delete ALL users (active + expired)"
+        ui_opts "1:Create user" "2:Delete user" "3:List users" "4:Active / Expired" "5:Edit (renew / secret)" "6:Suspend / Resume" "7:Show link" "8:Export account" "9:Export all" "10:Connection settings" "11:Traffic usage" "${extra[@]}" "13:Delete all expired" "14:Delete ALL users (active + expired)" "15:Expired - Ready to Renew"
         ui_select c
         case "$c" in
             1) xray_create "$proto" "$label" ;;
@@ -6242,6 +6393,7 @@ xray_menu() {   # proto label
             12) if [[ "$proto" == vless ]]; then reality_menu; else warn "Invalid option"; sleep 1; fi ;;
             13) xray_bulk_delete "$proto" "$label" expired ;;
             14) xray_bulk_delete "$proto" "$label" all ;;
+            15) expired_renew_menu "$proto" "$label" ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -6424,8 +6576,12 @@ live_kick_xray() {  # live_kick_xray <name@proto>
 
 live_online_menu() {
     local v n i pid user ip email
-    local -a ssh_rows=() x_rows=()
+    local -a ssh_rows=() x_rows=() v_rows=()
+    local hy vu vip vrx vtx vp
     while true; do
+        v_rows=()
+        ovpn_installed && mapfile -t v_rows < <(eg ovpn-sessions 2>/dev/null)
+        hy="$(eg hy-status 2>/dev/null)"
         mapfile -t ssh_rows < <(live_ssh_list)
         mapfile -t x_rows < <(live_xray_list)
         ui_page "SERVER & SECURITY  ›  LIVE ONLINE"
@@ -6444,6 +6600,15 @@ live_online_menu() {
             ui_row "${C_NUM}${n}.${N} ${BD}▸${N} ${C_ITEM}${email}${N}  ${D}${ip}${N}"
         done
         (( ${#x_rows[@]} )) || ui_row "${D}none${N}"
+        if ovpn_installed; then
+            ui_sec "OPENVPN SESSIONS (${#v_rows[@]})"
+            for i in "${!v_rows[@]}"; do
+                IFS='|' read -r vu vip vrx vtx vp <<< "${v_rows[$i]}"
+                ui_row "${BD}▸${N} ${C_ITEM}${vu}${N}  ${D}${vp} · ${vip:-unknown} · up $(mb "$vrx") · down $(mb "$vtx")${N}"
+            done
+            (( ${#v_rows[@]} )) || ui_row "${D}none${N}"
+        fi
+        if [[ -n "$hy" ]]; then ui_sec "HYSTERIA"; ui_row "${D}${hy}${N}"; fi
         ui_sep; ui_row "${D}  0 ▸ Back${N}"; ui_bot
         ui_in "Kick # [refresh]" v
         [[ "${v,,}" == menu || "$v" == 0 ]] && return
@@ -7537,6 +7702,8 @@ user nobody
 group nogroup
 persist-key
 persist-tun
+status /run/eyad-openvpn-$proto.status 10
+status-version 2
 verb 3
 EOF
     [[ "$proto" == udp ]] && printf 'explicit-exit-notify 1\nfast-io\n' >> "$out"
@@ -7552,6 +7719,7 @@ ovpn_tune_confs() {   # upgrade: add the new options to existing configs; port, 
         bak="$(mktemp)" && cp -a "$f" "$bak" || return 1
         local -a want=('tun-mtu 1420' 'mssfix 1360' 'sndbuf 393216' 'rcvbuf 393216' 'push "sndbuf 393216"' 'push "rcvbuf 393216"')
         [[ "$p" == udp ]] && want+=('fast-io')
+        want+=("status /run/eyad-openvpn-$p.status 10" 'status-version 2')   # live sessions, no management socket
         for line in "${want[@]}"; do
             grep -qxF -- "$line" "$f" && continue
             [[ -z "$(tail -c1 "$f")" ]] || echo >> "$f"
@@ -7582,7 +7750,8 @@ ovpn_write_unit() {
 Description=EYAD TECH OpenVPN XOR (%i $OVPN_PORT)
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=0
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 WorkingDirectory=$OVPN_DIR
@@ -8096,8 +8265,7 @@ pro_backup() {      # -> PRO_LAST
     st="$(mktemp -d)" || return 1
     out="$PRO_DIR/eyadtech-backup-$(date +%Y%m%d-%H%M%S).enc"
     if pro_stage "$st/data" && ( umask 077; tar -czf "$st/backup.tar.gz" -C "$st/data" . ) \
-       && ( umask 077; printf '%s\n' "$BACKUP_PASS" | openssl enc -aes-256-cbc -pbkdf2 -salt \
-                -in "$st/backup.tar.gz" -out "$out.part" -pass stdin ) \
+       && printf '%s\n' "$BACKUP_PASS" | eb_crypt seal "$st/backup.tar.gz" "$out.part" \
        && mv -f "$out.part" "$out"; then
         chmod 600 "$out"; PRO_LAST="$out"; rm -rf "$st"
         ls -1t "$PRO_DIR"/eyadtech-backup-*.enc 2>/dev/null | tail -n +$((PRO_KEEP+1)) | xargs -r rm -f
@@ -8172,7 +8340,7 @@ pro_auto_backup() {     # CLI: menu --auto-backup  (cron every 48 h): silent unl
 
 pro_schedule_write() {  # the 48-hour cron job: written when the bot settings are saved
     ensure_pkg cron crontab || return 1
-    printf 'PATH=%s\n0 3 */2 * * root /usr/local/bin/menu --auto-backup >/dev/null 2>&1\n' "$PATH" > "$AB_CRON"
+    printf 'PATH=%s\n30 2 */2 * * root /usr/local/bin/menu --auto-backup >/dev/null 2>&1\n' "$PATH" > "$AB_CRON"
     chmod 644 "$AB_CRON"; echo 48 > "$APP_DIR/auto_backup_hours"
     systemctl enable --now cron >/dev/null 2>&1
     return 0
@@ -8202,8 +8370,8 @@ pro_backup_menu() {
 
 # ------------------------------- MIGRATION ----------------------------------
 pro_decrypt() {     # pro_decrypt <file.enc> <out.tar.gz> <pass>
-    printf '%s\n' "$3" | openssl enc -d -aes-256-cbc -pbkdf2 -salt -in "$1" -out "$2" -pass stdin 2>/dev/null \
-        && tar -tzf "$2" >/dev/null 2>&1
+    printf '%s\n' "$3" | eb_crypt open "$1" "$2" 2>/dev/null || return
+    tar -tzf "$2" >/dev/null 2>&1
 }
 
 pro_restore_accounts() {    # pro_restore_accounts <dir with passwd + shadow>
@@ -8324,6 +8492,7 @@ pro_restore_services() {
     udpgw_setup >>"$LOG_FILE" 2>&1 || true
     hy_auto >>"$LOG_FILE" 2>&1 || warn "Hysteria did not start (menu → 9)."
     for s in $(pro_services); do
+        [[ -n "${EYAD_KEEP_BOT:-}" && "$s" == eyad-tgbot ]] && continue
         if systemctl restart "$s" 2>>"$LOG_FILE"; then ok "$s restarted"; else err "$s failed to restart"; fi
     done
     h="$(cat "$APP_DIR/auto_backup_hours" 2>/dev/null)"
@@ -8351,7 +8520,7 @@ pro_restore() {     # pro_restore [file]
     pro_load_env; pass="${PRO_RESTORE_PASS:-$BACKUP_PASS}"
     if [[ -z "$pass" ]] || ! pro_decrypt "$f" "$st/b.tar.gz" "$pass"; then
         ui_secret "Backup password" pass
-        pro_decrypt "$f" "$st/b.tar.gz" "$pass" || { err "Wrong password or damaged file."; rm -rf "$st"; pause; return 1; }
+        pro_decrypt "$f" "$st/b.tar.gz" "$pass" || { case $? in 2) err "$EB_BAD" ;; *) err "Wrong password or damaged file." ;; esac; rm -rf "$st"; pause; return 1; }
     fi
     if ! archive_safe "$st/b.tar.gz"; then err "Unsafe paths or links in archive."; rm -rf "$st"; pause; return 1; fi
     mkdir "$st/x" && tar -xzf "$st/b.tar.gz" -C "$st/x" || { err "Cannot unpack."; rm -rf "$st"; pause; return 1; }
@@ -8410,7 +8579,7 @@ pro_dns_reminder() {
 pro_install_ssl_cron() {   # daily safety net: acme.sh has its own renewal cron, this adds the ZeroSSL failover
     ensure_pkg cron crontab || return 1
     install_cert_hook
-    printf 'PATH=%s\n0 3 * * * root /usr/local/bin/menu --renew-ssl >/dev/null 2>&1\n' "$PATH" > "$SSL_CRON"
+    printf 'PATH=%s\n45 2 * * * root /usr/local/bin/menu --renew-ssl >/dev/null 2>&1\n' "$PATH" > "$SSL_CRON"
     chmod 644 "$SSL_CRON"
     systemctl enable --now cron >/dev/null 2>&1
     return 0
@@ -8465,14 +8634,14 @@ pro_ssl_menu() {
     while true; do
         ui_menu_page "PRO TOOLS › LONG-TERM SSL"
         ui_title "STATUS"
-        ui_kv "Auto-renew" "$([[ -f "$SSL_CRON" ]] && echo "on (03:00)" || echo off)"
+        ui_kv "Auto-renew" "$([[ -f "$SSL_CRON" ]] && echo "on (02:45)" || echo off)"
         ui_kv "Stunnel" "$([[ -f "$STUNNEL_PEM" ]] && openssl x509 -enddate -noout -in "$STUNNEL_PEM" 2>/dev/null | cut -d= -f2 || echo none)"
         origin_active && ui_kv "Mode" "Origin CA"
         ui_bot
         ui_opts "1:Enable daily auto-renew" "2:Renewal pre-check" "3:10-year self-signed cert"
         ui_select c
         case "$c" in
-            1) if pro_install_ssl_cron; then ok "Daily renewal at 03:00."; else err "Could not install."; fi
+            1) if pro_install_ssl_cron; then ok "Daily renewal at 02:45."; else err "Could not install."; fi
                has_tls || warn "No certificate yet: menu → 10 → 1."; pause ;;
             2) ssl_precheck; pause ;;
             3) if [[ -f "$STUNNEL_PEM" ]] && ! confirm "Replace the current stunnel.pem?"; then continue; fi
@@ -8637,7 +8806,7 @@ pro_path_one() {    # <key> <label> <units> <url> [curl args]
     if pro_ws_ok "$@"; then touch "$mark"; rm -f "$mark.tried"; return 0; fi
     [[ -f "$mark" ]] || return 0              # never worked here: not ours to fix
     sleep 3; pro_ws_ok "$@" && return 0
-    pro_strike "path_$key" || return 0          # three minutes in a row before touching it
+    pro_strike "path_$key" 15 || return 0       # three failed checks in a row before touching it
     # one repair attempt per 30 minutes: never a restart loop
     [[ -n "$(find "$mark.tried" -mmin -30 2>/dev/null)" ]] && return 0
     touch "$mark.tried"
@@ -8772,10 +8941,10 @@ pro_ram_guard() {   # under 7 % free twice in a row: restart the heaviest VPN se
     pro_wd_log "ram: ${free}% free, restarted ${top:-nothing}"
     pro_wd_alert ram "🧠 Memory low on <code>$(get_ip)</code> (${free}% free). Restarted: ${top:-nothing}."
 }
-pro_strike() {      # <key>: true on the third failed check in a row (checks run every minute)
+pro_strike() {      # <key>: true on the third failed check in a row; <minutes> = longest gap between checks
     local f="$EG_STATE/strike_$1" n
     mkdir -p "$EG_STATE"
-    [[ -n "$(find "$f" -mmin -5 2>/dev/null)" ]] || rm -f "$f"
+    [[ -n "$(find "$f" -mmin "-${2:-5}" 2>/dev/null)" ]] || rm -f "$f"
     n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$f"
     (( n >= 3 ))
 }
@@ -8797,9 +8966,12 @@ pro_night_report() {    # services, resources and what each account used today
     usage="$(sort -t'|' -k4,4nr "$APP_DIR/user_quotas.db" 2>/dev/null \
         | awk -F'|' '$4 > 0 { t += $4; if (++c <= 15) printf "%s (%s): %.2f GB\n", $2, $1, $4/1073741824 }
                      END { printf "Total: %.2f GB, %d accounts", t/1073741824, c }')"
+    local day_gb hours month_gb
+    read -r day_gb hours month_gb < <(eg bw 2>/dev/null)
     pro_tg_message "📋 <b>Night report</b> <code>$(get_ip)</code>
 Services: $state
 Events since yesterday: ${n:-0}
+Server traffic: ${day_gb:-?} GB (last ${hours:-?}h) · ${month_gb:-?} GB this month
 Disk used: $disk · RAM free: $ram
 $usage"
 }
@@ -8815,10 +8987,41 @@ pro_usage_reset() {     # consumed GB back to 0; a copy of the old counters is k
     done < "$d/$(date +%F).db"
     pro_wd_log "usage: counters reset"
 }
+# ---------------------------- REBOOT BUDGET ----------------------------------
+REBOOT_COUNT="/var/lib/eyadtech/reboot_count"   # "YYYY-MM-DD N" on disk, so the daily cap survives the reboots it counts
+MAX_REBOOTS_PER_DAY=2
+
+pro_reboot_today() {   # -> overload reboots already made today (0 on a new day or an unreadable file)
+    local d="" c=0
+    if [[ -r "$REBOOT_COUNT" ]]; then read -r d c < "$REBOOT_COUNT"; fi
+    [[ "$d" == "$(date +%F)" && "$c" =~ ^[0-9]+$ ]] || c=0
+    echo "$c"
+}
+
+pro_reboot_budget_ok() { (( $(pro_reboot_today) < MAX_REBOOTS_PER_DAY )); }
+
+pro_reboot_count_bump() {   # written before the reboot (and synced by the caller), so the reboot is counted
+    local c; c="$(pro_reboot_today)"
+    mkdir -p /var/lib/eyadtech
+    printf '%s %d\n' "$(date +%F)" $((c + 1)) > "$REBOOT_COUNT.tmp" && mv -f "$REBOOT_COUNT.tmp" "$REBOOT_COUNT"
+}
+
+pro_reboot_guard() {    # 0 = safe to reboot now. The watchdog already holds PRO_LOCK, so no restore can run.
+    # Waits up to 60 s for a backup sender, and refuses while an SSL renewal or a backup is still running.
+    exec 6>"$BK_LOCK" 8>/run/eyadtech-ssl-retry.lock || return 1
+    if flock -w 60 6 && flock -n 8 \
+       && ! pgrep -f 'menu --(renew-ssl|ssl-retry|auto-backup|tg-backup|backup)' >/dev/null 2>&1 \
+       && ! pgrep -f 'acme\.sh' >/dev/null 2>&1; then
+        return 0
+    fi
+    exec 6>&- 8>&-
+    return 1
+}
+
 pro_night() {       # 03:00 Morocco time, once a day: report, reset usage, reboot
-    local hour day mark="$EG_STATE/night_day" up s
-    hour="$(TZ=Africa/Casablanca date +%H)"; day="$(TZ=Africa/Casablanca date +%F)"
-    [[ "$hour" == 03 ]] || return 0
+    local hour minute day mark="$EG_STATE/night_day" up s
+    hour="$(TZ=Africa/Casablanca date +%H)"; minute="$(TZ=Africa/Casablanca date +%M)"; day="$(TZ=Africa/Casablanca date +%F)"
+    [[ "$hour" == 03 ]] && (( 10#$minute <= 5 )) || return 0
     [[ "$(cat "$mark" 2>/dev/null)" == "$day" ]] && return 0
     mkdir -p "$EG_STATE"; echo "$day" > "$mark" || return 0     # written first: never twice a night
     pro_night_report || pro_wd_log "night: report not sent"
@@ -8835,6 +9038,7 @@ pro_night() {       # 03:00 Morocco time, once a day: report, reset usage, reboo
             return 0
         fi
     done
+    pro_reboot_guard || { pro_wd_log "night: reboot skipped, a backup or SSL renewal is running"; return 0; }
     touch "$REBOOT_PENDING"; pro_wd_log "night: rebooting"
     eg bw >/dev/null 2>&1; sync
     reboot
@@ -8891,7 +9095,7 @@ pro_watchdog_run() {    # CLI: menu --watchdog
             pro_wd_alert "$s-down" "🚨 <b>$s</b> on <code>$host</code> is still down: $WD_WHY"
         fi
     done
-    pro_path_check
+    pro_due path_check 5 && pro_path_check
     # SlowDNS also needs its 53 -> 5300 redirect (a firewall reload can drop it)
     if systemctl is-enabled --quiet eyad-slowdns-nat 2>/dev/null \
        && ! iptables -t nat -C PREROUTING -p udp --dport 53 -j REDIRECT --to-ports "$SDNS_PORT" 2>/dev/null; then
@@ -8909,7 +9113,7 @@ pro_dropins() {
     local s d
     for s in $(pro_services); do
         d="/etc/systemd/system/$s.service.d"; mkdir -p "$d" || return 1
-        printf '# EYAD TECH auto-heal\n[Unit]\nStartLimitIntervalSec=0\n\n[Service]\nRestart=always\nRestartSec=3\n' > "$d/eyad-autoheal.conf"
+        printf '# EYAD TECH auto-heal\n[Unit]\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nRestart=always\nRestartSec=3\n' > "$d/eyad-autoheal.conf"
     done
     systemctl daemon-reload
 }
@@ -8920,7 +9124,7 @@ pro_watchdog_install() {
     mkdir -p "$APP_DIR"
     printf '#!/bin/sh\nm=/usr/local/bin/menu\n[ -s "$m" ] || cp -p %s/files"$m" "$m"\nexec "$m" --watchdog\n' "$EG_STATE" > "$WD_SCRIPT"; chmod 700 "$WD_SCRIPT"
     pro_dropins || return 1
-    printf 'PATH=%s\n* * * * * root %s >/dev/null 2>&1\n' "$PATH" "$WD_SCRIPT" > "$WD_CRON"; chmod 644 "$WD_CRON"
+    printf 'PATH=%s\n*/2 * * * * root %s >/dev/null 2>&1\n' "$PATH" "$WD_SCRIPT" > "$WD_CRON"; chmod 644 "$WD_CRON"
     printf '%s {\n    weekly\n    rotate 4\n    compress\n    missingok\n    notifempty\n}\n' "$WD_LOG" > /etc/logrotate.d/eyadtech-watchdog
     systemctl enable --now cron >/dev/null 2>&1
     rm -f "$WD_PAUSE" "$APP_DIR/.watchdog_off"; touch "$APP_DIR/.watchdog_on"
@@ -8939,7 +9143,7 @@ pro_watchdog_menu() {
         ui_title "STATUS"
         if [[ ! -f "$WD_CRON" ]]; then ui_check skip "not installed"
         elif [[ -f "$WD_PAUSE" ]]; then ui_check warn "paused"
-        else ui_check ok "active · every minute"; fi
+        else ui_check ok "active · every 2 minutes"; fi
         ui_sec "SERVICES"
         for s in $(pro_services); do
             if pro_healthy "$s"; then ui_check ok "$s"; else ui_check fail "$s · $WD_WHY"; fi
@@ -9046,9 +9250,9 @@ mig_token() {           # mig_token <file_id>  -> prints the token, rc 1 on fail
         printf 'CHAT_ID=%s\n' "$CHAT_ID"
         printf 'FILE_ID=%s\n' "$fid"
     } > "$pl"
-    if printf '%s\n' "$BACKUP_PASS" | openssl enc -aes-256-cbc -pbkdf2 -salt -in "$pl" -out "$enc" -pass stdin 2>/dev/null; then
+    if printf '%s\n' "$BACKUP_PASS" | eb_crypt seal "$pl" "$enc" 2>/dev/null; then
         out="$(base64 -w0 "$enc" | tr '+/' '-_' | tr -d '=')"
-        printf 'eyad-migrate://v2.%s\n' "$out"; rc=0
+        printf 'eyad-migrate://v3.%s\n' "$out"; rc=0
     fi
     rm -f "$pl" "$enc"
     return $rc
@@ -9096,8 +9300,8 @@ tg_restore_token() {    # "Restore via eyad-migrate:// token" (also accepts the 
     local code b64 enc pl pass line k v bot="" chat="" fid=""
     ui_in "Migration token" code
     code="${code//[[:space:]]/}"; code="${code#eyad-migrate://}"
-    if [[ "$code" != v2.* ]]; then tg_restore_legacy "$code"; return; fi
-    b64="${code#v2.}"
+    if [[ "$code" != v[23].* ]]; then tg_restore_legacy "$code"; return; fi
+    b64="${code#v?.}"
     [[ "$b64" =~ ^[A-Za-z0-9_-]{20,}$ ]] || { err "That is not a migration token."; pause; return 1; }
     enc="$(mktemp)" && pl="$(mktemp)" || return 1
     chmod 600 "$enc" "$pl"
@@ -9108,7 +9312,7 @@ tg_restore_token() {    # "Restore via eyad-migrate:// token" (also accepts the 
     fi
     ui_secret "Backup password" pass
     if [[ -z "$pass" ]]; then err "The backup password is required."; rm -f "$enc" "$pl"; pause; return 1; fi
-    if ! printf '%s\n' "$pass" | openssl enc -d -aes-256-cbc -pbkdf2 -in "$enc" -out "$pl" -pass stdin 2>/dev/null; then
+    if ! printf '%s\n' "$pass" | eb_crypt open "$enc" "$pl" 2>/dev/null; then
         err "Wrong backup password, or the token is damaged."; rm -f "$enc" "$pl"; pause; return 1
     fi
     rm -f "$enc"
@@ -9254,7 +9458,32 @@ ssh_permitopen_apply() {   # opt-in: non-root SSH users may forward to UDPGW onl
     ssh_reload
 }
 
+log_hygiene_setup() {   # idempotent: logrotate for our own logs + journald disk cap
+    command -v logrotate >/dev/null 2>&1 || apt-get install -y logrotate >/dev/null 2>&1 || echo "logrotate not installed"
+    mkdir -p /etc/logrotate.d /etc/cron.d /var/lib/eyadtech /etc/systemd/journald.conf.d
+    local opts='    weekly
+    maxsize 10M
+    rotate 4
+    compress
+    missingok
+    notifempty
+    copytruncate'
+    printf '%s {\n%s\n}\n' "$LOG_FILE" "$opts" > /etc/logrotate.d/eyadtech-logs
+    # not in logrotate.d: the system logrotate.service mounts /etc read-only, so our own cron rotates this one
+    printf '%s/account-events.log {\n%s\n}\n' "$APP_DIR" "$opts" > /var/lib/eyadtech/audit.logrotate
+    chmod 644 /etc/logrotate.d/eyadtech-logs /var/lib/eyadtech/audit.logrotate
+    printf 'PATH=/usr/sbin:/usr/bin:/sbin:/bin\n*/10 * * * * root logrotate -s /var/lib/eyadtech/audit-logrotate.state /var/lib/eyadtech/audit.logrotate >/dev/null 2>&1\n' > /etc/cron.d/eyadtech-logs
+    chmod 644 /etc/cron.d/eyadtech-logs
+    local j=/etc/systemd/journald.conf.d/99-eyadtech.conf want=$'[Journal]\nSystemMaxUse=150M\nMaxRetentionSec=14day'
+    if [[ "$(cat "$j" 2>/dev/null)" != "$want" ]]; then
+        printf '%s\n' "$want" > "$j" && chmod 644 "$j"
+        systemctl restart systemd-journald >/dev/null 2>&1 || echo "journald not restarted: the cap applies after a reboot"
+    fi
+    return 0
+}
+
 v38_hardening() {        # install, upgrade and restore
+    log_hygiene_setup || echo "Log limits not fully applied"
     quota_mode_default
     if [[ -f "$XRAY_CONF" ]]; then xray_log_perms; xray_private_perms; fi   # root drop-in first
     [[ -f /etc/cron.d/eyadtech ]] && eyad_cron_write
@@ -9449,8 +9678,6 @@ def audit(action, proto, name, reason, detail=""):
                                                  (" " + detail) if detail else "")
     print(line, file=sys.stderr, flush=True)
     with contextlib.suppress(OSError):
-        if os.path.exists(AUDIT_LOG) and os.path.getsize(AUDIT_LOG) > 2 * 1024 * 1024:
-            os.replace(AUDIT_LOG, AUDIT_LOG + ".1")
         with open(AUDIT_LOG, "a", encoding="utf-8") as f:
             f.write(line + "\n")
 TUNNEL_SHELLS = ("/bin/false", "/usr/bin/false", "/sbin/nologin", "/usr/sbin/nologin")
@@ -9473,7 +9700,33 @@ def run(*cmd, stdin=None):
 def locked():
     with open(LOCK, "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
+        replay_journal()            # finish an interrupted commit before anyone reads or writes
         yield
+
+
+def journal_path():
+    return os.environ.get("EG_STATE", "/var/lib/eyadtech") + "/quota_journal.json"
+
+
+def replay_journal():
+    """the journal holds the full new content of several files, so applying it twice is harmless"""
+    try:
+        with open(journal_path(), encoding="utf-8") as f:
+            files = json.load(f)
+    except FileNotFoundError:
+        return
+    except ValueError:              # written atomically, so only a damaged disk gets here
+        os.remove(journal_path())
+        return
+    for path, text in files.items():
+        write_file(path, text)
+    os.remove(journal_path())
+
+
+def commit_files(files):
+    """all of these files change, or none does (call inside locked())"""
+    write_file(journal_path(), json.dumps(files))
+    replay_journal()
 
 
 def read_lines(path):
@@ -9489,6 +9742,8 @@ def write_file(path, text, mode=0o600):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     os.chmod(tmp, mode)
     os.replace(tmp, path)
 
@@ -9994,7 +10249,19 @@ def migrate():
 
 
 DROPIN = os.environ.get("EG_DROPIN", "/etc/systemd/system/xray.service.d/eyad-log.conf")
-DROPIN_TEXT = '[Service]\nUser=root\nGroup=root\nReadWritePaths=/var/log/xray\n'
+DROPIN_TEXT = ('[Service]\nUser=root\nGroup=root\nReadWritePaths=/var/log/xray\n'
+               'NoNewPrivileges=yes\nPrivateTmp=yes\nProtectHome=%s\n')
+
+
+def xray_home_mode():
+    """"read-only" when the config uses files under /root or /home, so certificates stay readable"""
+    try:
+        with open(XRAY_CONF, encoding="utf-8") as f:
+            found = re.findall(r'"(/[^"]+)"', f.read())
+    except (OSError, UnicodeDecodeError):
+        return "yes"
+    homes = ("/root/", "/home/")
+    return "read-only" if any(p.startswith(homes) or os.path.realpath(p).startswith(homes) for p in found) else "yes"
 
 
 def fix_log_perms():
@@ -10011,7 +10278,7 @@ def fix_log_perms():
     with contextlib.suppress(Exception):
         shutil.chown(folder, "root", "root")
     os.chmod(folder, 0o755)
-    write_file(DROPIN, DROPIN_TEXT, 0o644)
+    write_file(DROPIN, DROPIN_TEXT % xray_home_mode(), 0o644)
     run("systemctl", "daemon-reload")
     run("systemctl", "reset-failed", "xray")
 
@@ -10062,20 +10329,32 @@ def bw_tick(reset=False):
             tx = int(open(base + "tx_bytes").read())
         except (OSError, ValueError):
             return st.get("acc", 0), st.get("since", time.time())
+        month = time.strftime("%Y-%m")
         try:
             boot = open("/proc/sys/kernel/random/boot_id").read().strip()
         except OSError:
             boot = ""
         acc, since = st.get("acc", 0), st.get("since", time.time())
+        # old state files have neither field: the month starts from the current period
+        monthly = st.get("monthly_acc", acc) if st.get("month_key", month) == month else 0
         if st.get("iface") == iface:
             same = st.get("boot") == boot
             for cur, last in ((rx, st.get("rx", 0)), (tx, st.get("tx", 0))):
-                acc += cur - last if same and cur >= last else cur
+                delta = cur - last if same and cur >= last else cur
+                acc += delta
+                monthly += delta
         total, start = acc, since
         if reset:
             acc, since = 0, time.time()
-        write_file(path, json.dumps({"iface": iface, "rx": rx, "tx": tx, "boot": boot, "acc": acc, "since": since}))
+        write_file(path, json.dumps({"iface": iface, "rx": rx, "tx": tx, "boot": boot, "acc": acc, "since": since,
+                                     "monthly_acc": monthly, "month_key": month}))
     return total, start
+
+
+def bw_month():
+    """bytes counted in the current calendar month (as of the last bw_tick)"""
+    st = load_json(APP + "/bw_state", {})
+    return st.get("monthly_acc", 0) if st.get("month_key") == time.strftime("%Y-%m") else 0
 
 
 # -------------------------------- Telegram ----------------------------------
@@ -10181,6 +10460,27 @@ def own_ips():
     return set(run("hostname", "-I").stdout.split()) | {server_ip()}
 
 
+SSHD_CONF = "/etc/ssh/sshd_config"
+_SSHD = {"key": None, "at": 0.0, "ports": []}
+
+
+def sshd_ports():
+    """ports from "sshd -T", re-run only every 300 s or when an sshd config file changes"""
+    paths = [SSHD_CONF, SSHD_CONF + ".d"]
+    with contextlib.suppress(OSError):
+        paths += sorted(os.path.join(paths[1], n) for n in os.listdir(paths[1]) if n.endswith(".conf"))
+    key = []
+    for p in paths:
+        with contextlib.suppress(OSError):
+            key.append((p, os.stat(p).st_mtime_ns))
+    now = time.monotonic()
+    if not _SSHD["ports"] or key != _SSHD["key"] or now - _SSHD["at"] >= 300:
+        ports = re.findall(r"(?m)^port (\d+)$", run("sshd", "-T").stdout)
+        if ports:                      # a failed run keeps the last good answer
+            _SSHD.update(key=key, at=now, ports=ports)
+    return list(_SSHD["ports"])
+
+
 SSH_IDLE = 20   # seconds without any new byte: a dead or idle session
 
 
@@ -10194,7 +10494,7 @@ def ssh_sessions(traffic=None, now=None):
         if m:
             pids[m.group(1)] = m.group(2)
     # only connections INTO sshd are clients; the tunnel's own outgoing ones are websites
-    ports = set(re.findall(r"(?m)^port (\d+)$", run("sshd", "-T").stdout)) or {"22"}
+    ports = set(sshd_ports()) or {"22"}
     peers, own = {}, own_ips()
     totals, owners = {}, []
     for line in run("ss", "-Htinp", "state", "established").stdout.split("\n"):
@@ -10247,6 +10547,149 @@ def ssh_sessions(traffic=None, now=None):
     # one address = one device. Connections with no visible address are never proof of a second one
     return {u: (len({device_key(ip) for ip in ips}) or min(unknown, 1), sorted(ips))
             for u, (unknown, ips) in out.items()}
+
+
+OVPN_STATUS = os.environ.get("EG_OVPN_STATUS",
+                             "/run/eyad-openvpn-udp.status:/run/eyad-openvpn-tcp.status").split(":")
+OVPN_STALE = 35   # seconds: the files are rewritten every 10 s, an older one belongs to a stopped server
+OVPN_IDLE = 35    # seconds without a byte FROM the client (it pings every 10 s): gone, not yet timed out
+
+
+def ovpn_ip(addr):
+    """client IP out of "1.2.3.4:5", "[v6]:5", "v6:5" or "udp4:1.2.3.4:5" """
+    addr = re.sub(r"^(?:udp|tcp)[46]?(?:-server)?:", "", addr)
+    if addr.startswith("["):
+        addr = addr[1:].split("]")[0]
+    elif ":" in addr:
+        addr = addr.rsplit(":", 1)[0]
+    return addr.replace("::ffff:", "")
+
+
+def ovpn_parse(text):
+    """clients in one status-version 2 file; None when it was caught half written"""
+    lines = [x.strip() for x in text.split("\n")]
+    if "END" not in lines:
+        return None
+    head, rows = {}, []
+    for line in lines:
+        f = line.split(",")
+        if f[:2] == ["HEADER", "CLIENT_LIST"]:
+            head = {n: i for i, n in enumerate(f[2:], 1)}
+        elif f[0] == "CLIENT_LIST" and head:
+            col = {n: f[i] if i < len(f) else "" for n, i in head.items()}
+            user = col.get("Username", "")
+            if user in ("", "UNDEF"):
+                user = col.get("Common Name", "")
+            if user == "UNDEF" or not NAME_RE.match(user):
+                continue                        # still logging in
+            rx, tx = col.get("Bytes Received", ""), col.get("Bytes Sent", "")
+            rows.append({"user": user, "ip": ovpn_ip(col.get("Real Address", "")),
+                         "real": col.get("Real Address", ""), "since": col.get("Connected Since (time_t)", ""),
+                         "rx": int(rx) if rx.isdigit() else 0, "tx": int(tx) if tx.isdigit() else 0})
+    return rows
+
+
+def ovpn_sessions(traffic=None, now=None):
+    """connected OpenVPN clients; [] when OpenVPN is absent or stopped
+    traffic: {session: (bytes received, last time they grew)}; when given, silent sessions are left out"""
+    now = now or time.time()
+    out, seen = [], set()
+    for path in OVPN_STATUS:
+        rows = None
+        for _ in range(2):
+            try:
+                if now - os.stat(path).st_mtime > OVPN_STALE:
+                    break
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    rows = ovpn_parse(f.read(4 * 1024 * 1024))
+            except OSError:
+                break
+            if rows is not None:
+                break
+            time.sleep(0.2)
+        for r in rows or []:
+            r["via"] = "tcp" if "tcp" in os.path.basename(path) else "udp"
+            if traffic is not None:
+                key = (path, r["user"], r["real"], r["since"])
+                seen.add(key)
+                last, active = traffic.get(key, (None, now))
+                if last is None or r["rx"] > last:
+                    active = now
+                traffic[key] = (r["rx"], active)
+                if now - active >= OVPN_IDLE:
+                    continue
+            out.append(r)
+    if traffic is not None:
+        for key in set(traffic) - seen:
+            del traffic[key]
+    return out
+
+
+def account_sessions(traffic=None, now=None, ovpn_traffic=None):
+    """ssh_sessions plus OpenVPN (same accounts, through PAM): {user: (device count, sorted IPs)}
+    one address = one device, whichever protocol it uses"""
+    out = ssh_sessions(traffic, now)
+    extra = {}
+    for r in ovpn_sessions(ovpn_traffic, now):
+        extra.setdefault(r["user"], set()).add(r["ip"])
+    own = own_ips() if extra else set()
+    for user, found in extra.items():
+        count, ips = out.get(user, (0, []))
+        known = set(ips) | {ip for ip in found
+                            if ip and not ip.startswith("127.") and ip != "::1" and ip not in own}
+        out[user] = (len({device_key(ip) for ip in known}) or max(count, 1), sorted(known))
+    return out
+
+
+def online_ovpn():
+    """OpenVPN devices not already counted as an SSH connection of the same account from the same address"""
+    found = {(r["user"], device_key(r["ip"])) for r in ovpn_sessions()}
+    if not found:
+        return 0
+    ssh = ssh_sessions()
+    return sum(1 for user, key in found if key not in {device_key(ip) for ip in ssh.get(user, (0, []))[1]})
+
+
+# ------------------------------- Hysteria -----------------------------------
+HY_DIR = APP + "/hysteria"
+
+
+def udp_clients(port):
+    """distinct client IPs with a UDP flow to <port>; None when this kernel gives no way to tell.
+    Hysteria v1 serves everyone from one unconnected socket, so ss alone shows no peers: conntrack does"""
+    found = set()
+    for line in run("ss", "-Hun", "state", "connected", "( sport = :%d )" % port).stdout.split("\n"):
+        f = line.split()
+        if f:
+            found.add(f[-1].rsplit(":", 1)[0].strip("[]").replace("::ffff:", ""))
+    try:
+        with open("/proc/net/nf_conntrack") as fh:
+            table = fh.read()
+    except OSError:
+        r = run("conntrack", "-L", "-p", "udp")
+        table = r.stdout if r.returncode == 0 else None
+    if table is None:
+        return len(found) or None
+    flow = re.compile(r"\bsrc=(\S+) dst=\S+ sport=\d+ dport=(\d+)")
+    for line in table.split("\n"):
+        m = flow.search(line)                   # the first match is the client -> server direction
+        if m and int(m.group(2)) == port and "[ASSURED]" in line and "udp" in line:
+            found.add(m.group(1))
+    return len(found)
+
+
+def hy_status():
+    """one line for the status screens; "" when Hysteria is not installed (read only, config untouched)"""
+    if not all(os.path.exists(p) for p in (HY_DIR + "/hysteria", HY_DIR + "/config.json")):
+        return ""
+    try:
+        port = int(str(load_json(HY_DIR + "/config.json", {}).get("listen", "")).rsplit(":", 1)[-1])
+    except (OSError, ValueError, AttributeError):
+        port = 5667
+    if run("systemctl", "is-active", "--quiet", "eyad-hysteria").returncode != 0:
+        return "stopped · UDP %d" % port
+    n = udp_clients(port)
+    return "running · UDP %d · client IPs: %s" % (port, "n/a" if n is None else n)
 
 
 LOG_RE = re.compile(r"from (?:(?:tcp|udp):)?(\[[0-9A-Fa-f:.]+\]|[0-9A-Fa-f:.]+):\d+ accepted .*email: (\S+)")
@@ -10327,25 +10770,63 @@ class Limiter:
 
     def __init__(self):
         self.seen, self.over, self.pos, self.inode = {}, {}, 0, None
+        self.mark = b""      # last bytes consumed: proves the file is still the one we were reading
         self.last = {}       # key -> last time it was over the limit
-        self.pending, self.heavy = [], 0   # pending: [(key, alert params)]
+        self.pending, self.heavy = self.load_pending(), 0   # pending: [(key, alert params, queued at)]
         self.hits = {}       # key -> violating checks in a row (cleared with its timer)
         self.traffic = {}    # sshd pid -> (bytes so far, last time they grew)
+        self.vpn = {}        # OpenVPN session -> (bytes received, last time they grew)
+
+    PENDING_TTL = 86400
+
+    def pending_path(self):
+        return os.environ.get("EG_STATE", "/var/lib/eyadtech") + "/limiter_pending.json"
+
+    def load_pending(self):
+        """unsent alerts from before a restart; old ones and accounts no longer locked are dropped"""
+        try:
+            saved = load_json(self.pending_path(), [])
+            table = limits() if saved else {}
+            return [(tuple(k), p, at) for k, p, at in saved
+                    if time.time() - at < self.PENDING_TTL
+                    and table.get(tuple(k), [0, ""])[1] in ("limit", "quota")]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def save_pending(self):
+        try:
+            write_file(self.pending_path(), json.dumps(self.pending))
+        except OSError as e:
+            print("pending alerts not saved: %s" % e, flush=True)
+
+    def queue(self, key, params):
+        self.pending.append((key, params, time.time()))
+        self.save_pending()
 
     def read_log(self, now):
         try:
-            st = os.stat(ACCESS)
+            f = open(ACCESS, "rb")
         except OSError:
             return
-        if self.inode is None:
-            self.inode, self.pos = st.st_ino, st.st_size
-        if st.st_ino != self.inode or st.st_size < self.pos:
-            self.inode, self.pos = st.st_ino, 0
-        with open(ACCESS, "rb") as f:
+        with f:
+            st = os.fstat(f.fileno())
+            if self.inode is None:
+                self.inode, self.pos = st.st_ino, st.st_size
+                f.seek(max(0, self.pos - 64))
+                self.mark = f.read(self.pos - f.tell())
+            old = b""
+            f.seek(max(0, self.pos - len(self.mark)))
+            # rotated (new inode), truncated (smaller), or truncated and already regrown (other bytes)
+            if st.st_ino != self.inode or st.st_size < self.pos or f.read(len(self.mark)) != self.mark:
+                old = self.rotated_tail()
+                self.inode, self.pos, self.mark = st.st_ino, 0, b""
             f.seek(self.pos)
             chunk = f.read(8 * 1024 * 1024)
         end = chunk.rfind(b"\n") + 1
         self.pos += end
+        if end:
+            self.mark = (self.mark + chunk[:end])[-64:]
+        chunk, end = old + chunk[:end], len(old) + end
         own = own_ips() if end else set()
         for line in chunk[:end].decode("utf-8", "replace").split("\n"):
             m = LOG_RE.search(line)
@@ -10355,9 +10836,18 @@ class Limiter:
             if ip.startswith("127.") or ip == "::1" or ip in own:
                 continue
             self.seen.setdefault(m.group(2), []).append((log_time(line, now), ip))
-        if st.st_size > 50 * 1024 * 1024:
-            os.truncate(ACCESS, 0)
-            self.pos = 0
+
+    def rotated_tail(self):
+        """lines written after our last read that copytruncate moved to access.log.1"""
+        try:
+            with open(ACCESS + ".1", "rb") as f:
+                f.seek(max(0, self.pos - len(self.mark)))
+                if f.read(len(self.mark)) != self.mark:
+                    return b""
+                tail = f.read(8 * 1024 * 1024)
+        except OSError:
+            return b""
+        return tail[:tail.rfind(b"\n") + 1]
 
     def consume_resets(self):
         """the admin restored accounts: drop their timers, strikes and pending alerts before judging them again"""
@@ -10373,6 +10863,7 @@ class Limiter:
             self.hits.pop(key, None)
             self.seen.pop("%s@%s" % (name, proto), None)
             self.pending = [p for p in self.pending if p[0] != key]
+            self.save_pending()
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(LIMIT_RESET_DIR, fn))
             audit("RESET", proto, name, "restored", "timers, strikes and pending alerts cleared")
@@ -10393,7 +10884,7 @@ class Limiter:
             except Exception as e:
                 print("quota suspend %s %s failed: %s" % (proto, name, e), flush=True)
                 continue
-            self.pending.append(((proto, name), quota_alert(proto, name, max_gb, used)))
+            self.queue((proto, name), quota_alert(proto, name, max_gb, used))
         conf = env()
         g, x = conf.get("LIMIT_GRACE", ""), conf.get("XRAY_GRACE", "")
         ssh_grace = int(g) if g.isdigit() else 150
@@ -10415,7 +10906,7 @@ class Limiter:
                     if key in self.over:
                         watched.add(key)
                     continue
-                ssh = ssh_sessions(self.traffic, now) if ssh is None else ssh
+                ssh = account_sessions(self.traffic, now, self.vpn) if ssh is None else ssh
                 count, ips = ssh.get(name, (0, []))
                 grace = ssh_grace
             else:
@@ -10438,7 +10929,7 @@ class Limiter:
                 except Exception as e:
                     print("suspend %s %s failed: %s" % (proto, name, e), flush=True)
                     continue
-                self.pending.append(((proto, name), alert_params(proto, name, alert_text(proto, name, maxdev, count, ips))))
+                self.queue((proto, name), alert_params(proto, name, alert_text(proto, name, maxdev, count, ips)))
                 self.seen.pop("%s@%s" % (name, proto), None)
                 self.over.pop(key, None)
                 self.hits.pop(key, None)
@@ -10452,8 +10943,11 @@ class Limiter:
                 api("sendMessage", self.pending[0][1])
             except Exception as e:
                 print("alert not sent yet: %s" % type(e).__name__, flush=True)
-                return
+                # a rejected message (400) would block the queue for ever
+                if getattr(e, "code", None) != 400 and time.time() - self.pending[0][2] < self.PENDING_TTL:
+                    return
             self.pending.pop(0)
+            self.save_pending()
 
 
 def limiter_daemon():
@@ -10473,7 +10967,7 @@ def limiter_daemon():
 # ---------------------------------- bot -------------------------------------
 # ------------------------------ data quota ----------------------------------
 QDB = APP + "/user_quotas.db"               # proto|name|max_gb|used_bytes   (0 = unlimited)
-TRAFFIC = APP + "/xray_traffic.json"        # cumulative up/down, because the poll resets Xray
+TRAFFIC = APP + "/xray_traffic.json"        # cumulative up/down, survives Xray restarts
 TRIALS = APP + "/trials.json"               # {"proto:name": [end_epoch, expiry_marker]}
 STATE = os.environ.get("EG_STATE", "/var/lib/eyadtech")
 SSH_BYTES = STATE + "/ssh_bytes.json"
@@ -10491,8 +10985,12 @@ def quotas():
     return out
 
 
+def quota_lines(d):
+    return ["%s|%s|%d|%d" % (k[0], k[1], v[0], v[1]) for k, v in sorted(d.items())]
+
+
 def save_quotas(d):
-    write_lines(QDB, ["%s|%s|%d|%d" % (k[0], k[1], v[0], v[1]) for k, v in sorted(d.items())])
+    write_lines(QDB, quota_lines(d))
 
 
 def over_quota(proto, name):
@@ -10518,29 +11016,48 @@ def quota_set(proto, name, max_gb=None, reset=False):
         restore(proto, name)
 
 
+XRAY_BYTES = STATE + "/xray_bytes.json"     # {"run": id of the Xray process, "stats": {counter: bytes}}
+
+
+def xray_run_id():
+    """changes whenever Xray restarts, which is when its counters start again from 0"""
+    boot = "".join(read_lines("/proc/sys/kernel/random/boot_id"))
+    return boot + ":" + run("systemctl", "show", "-p", "ActiveEnterTimestampMonotonic", "--value", "xray").stdout.strip()
+
+
 def xray_poll():
-    """{(proto, name): [up, down]} since the previous poll"""
-    r = run("xray", "api", "statsquery", "-s", XRAY_API, "-pattern", "user>>>", "-reset")
+    """({(proto, name): [up, down]} since the last commit, new snapshot or None)
+    Xray's counters are never reset: the caller commits the snapshot together with the totals"""
+    rid = xray_run_id()
+    r = run("xray", "api", "statsquery", "-s", XRAY_API, "-pattern", "user>>>")
     if r.returncode != 0 or not r.stdout.strip():
-        return {}
+        return {}, None
     try:
         stats = json.loads(r.stdout).get("stat") or []
     except ValueError:
-        return {}
-    out = {}
+        return {}, None
+    try:
+        last = load_json(XRAY_BYTES, {})
+    except ValueError:
+        last = {}
+    prev = last.get("stats", {}) if last.get("run") == rid else {}
+    seen, out = dict(prev), {}
     for s in stats:
-        p = str(s.get("name", "")).split(">>>")
+        counter = str(s.get("name", ""))
+        p = counter.split(">>>")
         if len(p) != 4 or p[0] != "user" or "@" not in p[1]:
             continue
         name, proto = p[1].rsplit("@", 1)
         if proto in PROTOS and NAME_RE.match(name):
-            out.setdefault((proto, name), [0, 0])[0 if p[3] == "uplink" else 1] += int(s.get("value") or 0)
-    return out
+            cur, old = int(s.get("value") or 0), prev.get(counter, 0)
+            seen[counter] = cur
+            out.setdefault((proto, name), [0, 0])[0 if p[3] == "uplink" else 1] += cur - old if cur >= old else cur
+    return out, {"run": rid, "stats": seen}
 
 
 def ssh_ports():
     """every port sshd listens on, drop-in files included (same source as ssh_sessions)"""
-    return re.findall(r"(?m)^port (\d+)$", run("sshd", "-T").stdout) or ["22"]
+    return sshd_ports() or ["22"]
 
 
 def ssh_port():
@@ -10548,7 +11065,7 @@ def ssh_port():
 
 
 def ssh_bytes():
-    """{(proto, name): new bytes} from the kernel counters of each sshd client socket"""
+    """({(proto, name): new bytes} from the kernel counters of each sshd client socket, new snapshot or None)"""
     pids = {}
     for line in run("ps", "-eo", "pid=,args=").stdout.split("\n"):
         m = re.match(r"\s*(\d+)\s+sshd(?:-session)?: ([A-Za-z0-9_-]+)(?:@\S+)?\s*$", line)
@@ -10556,7 +11073,7 @@ def ssh_bytes():
             pids[m.group(1)] = m.group(2)
     r = run("ss", "-Htinp", "state", "established", "( %s )" % " or ".join("sport = :%s" % p for p in ssh_ports()))
     if r.returncode != 0:
-        return {}
+        return {}, None
     socks, cur = {}, None
     for line in r.stdout.split("\n"):
         if line and not line[0].isspace():
@@ -10570,34 +11087,41 @@ def ssh_bytes():
             cur = None
     first = not os.path.exists(SSH_BYTES)        # first run ever: only take a baseline
     prev = load_json(SSH_BYTES, {})
-    write_file(SSH_BYTES, json.dumps(socks))
     out = {}
     for key, total in socks.items():
         old = prev.get(key, 0)
         delta = 0 if first else (total - old if total >= old else total)
         k = ("ssh", key.split("|", 1)[0])
         out[k] = out.get(k, 0) + delta
-    return out
+    return out, socks
 
 
 def quota_tick():
     """add the new traffic to every account; returns [(proto, name, max_gb, used)] now over the cap"""
     with locked():
-        xr, sh = xray_poll(), ssh_bytes()
+        (xr, xsnap), (sh, ssnap) = xray_poll(), ssh_bytes()
+        files = {}
         if xr:
             t = load_json(TRAFFIC, {})
             for (proto, name), (up, down) in xr.items():
-                e = t.setdefault("%s@%s" % (name, proto), [0, 0])
-                e[0] += up
-                e[1] += down
-            write_file(TRAFFIC, json.dumps(t))
+                if up or down:
+                    e = t.setdefault("%s@%s" % (name, proto), [0, 0])
+                    e[0] += up
+                    e[1] += down
+            files[TRAFFIC] = json.dumps(t)
         d, changed = quotas(), False
         for k, n in [(k, v[0] + v[1]) for k, v in xr.items()] + list(sh.items()):
             if n > 0:
                 d.setdefault(k, [0, 0])[1] += n
                 changed = True
         if changed:
-            save_quotas(d)
+            files[QDB] = "".join(x + "\n" for x in quota_lines(d))
+        if xsnap is not None:
+            files[XRAY_BYTES] = json.dumps(xsnap)
+        if ssnap is not None:
+            files[SSH_BYTES] = json.dumps(ssnap)
+        if files:
+            commit_files(files)
     lim = limits()
     return [(k[0], k[1], v[0], v[1]) for k, v in d.items()
             if v[0] > 0 and v[1] >= v[0] * GIB and lim.get(k, [0, "active"])[1] == "active"]
@@ -10772,6 +11296,27 @@ def renew_list(page):
     send("🔄 <b>تجديد حساب</b> (%d)" % len(rows), kb + ([nav] if nav else []))
 
 
+def expiry_date(proto, name):
+    """the real expiry date, also while our lock has set the shadow field to 0"""
+    if proto == "ssh":
+        d = ssh_effective_day(name)
+        return "never" if d is None else time.strftime("%Y-%m-%d", time.gmtime(d * 86400))
+    return xusers().get((proto, name), ["-"])[0]
+
+
+def is_retained_expired(proto, name, status):
+    return status == "expired" or is_expired(proto, name)
+
+
+def expired_accounts(proto=None):
+    """[(proto, name, expiry date)] of the locked / parked expired accounts, most recently expired first"""
+    rows = [(p, n, expiry_date(p, n)) for p, n, _, st in all_accounts()
+            if proto in (None, p) and NAME_RE.match(n) and is_retained_expired(p, n, st)]
+    rows.sort(key=lambda r: r[1].lower())
+    rows.sort(key=lambda r: r[2], reverse=True)
+    return rows
+
+
 def cpu_percent():
     def sample():
         with open("/proc/stat") as f:
@@ -10940,9 +11485,29 @@ def main(a):
         ensure_log()
     elif cmd == "bw":
         total, since = bw_tick(reset="--reset" in a)
-        print("%.2f %.1f" % (total / 1e9, (time.time() - since) / 3600))
+        print("%.2f %.1f %.2f" % (total / 1e9, (time.time() - since) / 3600, bw_month() / 1e9))
     elif cmd == "online-xray":
         print(online_xray())
+    elif cmd == "online-ovpn":
+        print(online_ovpn())
+    elif cmd == "ovpn-sessions":
+        for r in ovpn_sessions():
+            print("%s|%s|%d|%d|%s" % (r["user"], r["ip"], r["rx"], r["tx"], r["via"]))
+    elif cmd == "hy-status":
+        line = hy_status()
+        if not line:
+            sys.exit(1)
+        print(line)
+    elif cmd == "expired-list":
+        for row in expired_accounts(a[1] if len(a) > 1 else None):
+            print("%s|%s|%s" % row)
+    elif cmd == "renew":
+        if not 1 <= int(a[3]) <= 3650:
+            raise Fail("days must be 1-3650")
+        msg = renew(a[1], a[2], int(a[3]))
+        print(msg)
+        if msg.startswith("Expiry "):       # saved, but the data quota still blocks the account
+            sys.exit(2)
     elif cmd == "limiter":
         limiter_daemon()
     else:
@@ -11105,6 +11670,88 @@ bot_restart() {  # <service> : never restarts into a config that fails its test
     systemctl restart "$u" 2>/dev/null && sleep 1 && systemctl is-active --quiet "$u" || { echo "$u failed to restart."; return 1; }
 }
 
+bot_restore_xray_test() {   # <unpacked rootfs> <workdir> : test the backup's Xray config before anything changes
+    [[ -f "$1$XRAY_CONF" ]] || return 0
+    python3 - "$1" "$1$XRAY_CONF" "$2/xray-test.json" <<'PYEOF' || return 1
+import json, os, sys
+root, src, dst = sys.argv[1:4]
+def walk(v):
+    if isinstance(v, dict):
+        return {k: (root + x if k in ("certificateFile", "keyFile") and isinstance(x, str)
+                    and os.path.isfile(root + x) else walk(x)) for k, x in v.items()}
+    return [walk(x) for x in v] if isinstance(v, list) else v
+with open(src, encoding="utf-8") as f:
+    cfg = walk(json.load(f))
+with os.fdopen(os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+    json.dump(cfg, f)
+PYEOF
+    xray run -test -c "$2/xray-test.json" >>"$LOG_FILE" 2>&1
+}
+
+bot_restore() {   # <check|apply> <file.enc> : no prompts ; stdout is shown to the admin
+    local st rc=0
+    pro_load_env
+    [[ -n "$BACKUP_PASS" ]] || { echo "No backup password is set (menu: PRO TOOLS -> 1)."; return 1; }
+    st="$(mktemp -d)" || return 1
+    _bot_restore "$1" "$2" "$st" || rc=1
+    rm -rf "$st"
+    return $rc
+}
+
+_bot_restore() {   # <check|apply> <file.enc> <workdir>
+    local mode="$1" f="$2" st="$3" rc old=0 had_xray=0 failed="" note="" p n m state a=0 e=0 o=0
+    [[ -f "$f" ]] || { echo "File not found."; return 1; }
+    pro_decrypt "$f" "$st/b.tar.gz" "$BACKUP_PASS"; rc=$?
+    if (( rc == 2 )); then echo "$EB_BAD"; return 1; fi
+    (( rc == 0 )) || { echo "Cannot decrypt: wrong backup password or damaged file."; return 1; }
+    archive_safe "$st/b.tar.gz" || { echo "Unsafe or damaged archive: nothing was restored."; return 1; }
+    mkdir "$st/x" && tar -xzf "$st/b.tar.gz" -C "$st/x" || { echo "Cannot unpack."; return 1; }
+    [[ -f "$st/x/accounts/passwd" && -d "$st/x/rootfs" ]] || { echo "Not a PRO TOOLS backup (local menu backups are restored from the server menu)."; return 1; }
+    bot_restore_xray_test "$st/x/rootfs" "$st" || { echo "The backup's Xray config fails 'xray run -test': nothing was restored."; return 1; }
+    [[ "$(head -c7 "$f")" == EYADBK2 ]] || old=1
+    n="$(grep -c . "$st/x/accounts/passwd")"
+    if [[ "$mode" == check ]]; then
+        echo "Checks passed. SSH accounts in this backup: $n"
+        (( old )) && echo "Old format: it has no integrity tag, so tampering cannot be detected."
+        return 0
+    fi
+
+    exec 9>"$PRO_LOCK"; flock -w 120 9 || { echo "A backup or maintenance job is running. Try again."; return 1; }
+    export EG_NO_BACKUP=1 EYAD_KEEP_BOT=1
+    create_backup full "$BACKUP_PASS" >>"$LOG_FILE" 2>&1 || { echo "Safety backup failed: nothing was restored."; return 1; }
+    [[ -f "$XRAY_CONF" ]] && cp -p "$XRAY_CONF" "$st/xray.prev" && had_xray=1
+    cp -p "$PRO_ENV" "$st/pro.env"
+    systemctl stop eyadtech-limiter >>"$LOG_FILE" 2>&1       # it must not write over the restored databases
+    rm -f "$EG_STATE/quota_journal.json"
+    if [[ -d "$st/x/rootfs$APP_DIR" ]]; then rm -f "$APP_DIR/suspended_xray.json" "$APP_DIR/ssh_saved_expiry.json"; fi
+    pro_restore_accounts "$st/x/accounts" >>"$LOG_FILE" 2>&1
+    if ! pro_restore_files "$st/x/rootfs" >>"$LOG_FILE" 2>&1; then
+        (( had_xray )) && cp -p "$st/xray.prev" "$XRAY_CONF"
+        cp -p "$st/pro.env" "$PRO_ENV"
+        systemctl start eyadtech-limiter >>"$LOG_FILE" 2>&1
+        echo "Copying files failed, the restore is incomplete. Safety backup: $BACKUP_LAST"; return 1
+    fi
+    cp -p "$st/pro.env" "$PRO_ENV"              # keep this server's bot, admin and backup password
+    rm -f "$TGBOT_OFF"                          # the admin is restoring through the bot: keep it on
+    pro_restore_services >>"$LOG_FILE" 2>&1
+    if (( had_xray )) && ! { xray_config_ok >>"$LOG_FILE" 2>&1 && systemctl is-active --quiet xray; }; then
+        cp -p "$st/xray.prev" "$XRAY_CONF"; systemctl restart xray >>"$LOG_FILE" 2>&1
+        note="The restored Xray config did not run: the previous one is back. Xray accounts may not match the database."
+    fi
+    systemctl start eyadtech-limiter >>"$LOG_FILE" 2>&1
+    while IFS='|' read -r p n m state; do
+        case "$state" in active) a=$((a+1)) ;; expired) e=$((e+1)) ;; ?*) o=$((o+1)) ;; esac
+    done < <(eg list 2>/dev/null)
+    for p in $(pro_services); do systemctl is-active --quiet "$p" || failed+="$p "; done
+    echo "Accounts: $a active, $e expired, $o suspended or locked."
+    echo "Quotas and expiry dates restored."
+    echo "Services: ${failed:+check $failed}${failed:-all running}"
+    [[ -n "$note" ]] && echo "$note"
+    echo "Safety backup of the previous state: $BACKUP_LAST"
+    backup_mark_dirty
+    [[ -z "$note" ]]
+}
+
 bot_cli() {      # CLI: menu --bot <command> ...   (used only by the Telegram panel)
     local cmd="$1"; shift
     case "$cmd" in
@@ -11114,6 +11761,8 @@ bot_cli() {      # CLI: menu --bot <command> ...   (used only by the Telegram pa
         engine)      bot_engine "$@" ;;
         engine-info) bot_engine_info "$@" ;;
         restart)     bot_restart "$@" ;;
+        restore-check) bot_restore check "$1" ;;
+        restore-apply) bot_restore apply "$1" ;;
         *)           echo "Unknown command."; return 1 ;;
     esac
 }
@@ -11125,7 +11774,7 @@ tgbot_setup() {   # install / refresh the service; replaces the older button-onl
     rm -rf /etc/systemd/system/eyadtech-tgbot.service /etc/systemd/system/eyadtech-tgbot.service.d
     eg_unit eyad-tgbot "EYAD TECH Telegram Admin Control Panel" "/usr/bin/python3 $EG_TGBOT" $'Restart=on-failure\nRestartSec=3'
     systemctl daemon-reload
-    [[ -f "$TGBOT_OFF" ]] && return 0
+    [[ -f "$TGBOT_OFF" || -n "${EYAD_KEEP_BOT:-}" ]] && return 0
     systemctl enable eyad-tgbot >/dev/null 2>&1
     systemctl restart eyad-tgbot
 }
@@ -11197,7 +11846,9 @@ tgbot_write() {
 #!/usr/bin/env python3
 # EYAD TECH Telegram Admin Control Panel (standard library only).
 # Accounts, databases and alerts go through eyadtech-core.py and "menu --bot", the same code the Bash menu uses.
-import html, importlib.machinery, importlib.util, json, os, re, secrets, shutil, socket, subprocess, sys, time
+import contextlib, glob, html, importlib.machinery, importlib.util, json, os, re, secrets, shutil, socket, subprocess, sys, time
+import threading
+import urllib.request
 
 sys.dont_write_bytecode = True
 CORE_PATH = os.environ.get("EG_CORE", "/usr/local/bin/eyadtech-core.py")
@@ -11309,16 +11960,44 @@ def find(proto, name):
 
 
 def expiry_text(proto, name):
-    if proto == "ssh":
-        d = core.shadow_day(name)
-        return "never" if d is None else time.strftime("%Y-%m-%d", time.gmtime(d * 86400))
-    return core.xusers().get((proto, name), ["-"])[0]
+    return core.expiry_date(proto, name)
 
 
 def bucket(proto, name, status):
     if status == "expired" or core.is_expired(proto, name):
         return "e"
     return "a" if status == "active" else "s"
+
+
+# ----------------------------- background tasks -----------------------------
+BUSY = threading.Lock()         # one heavy task at a time
+BUSY_TEXT = "⏳ Another task is already running, please wait."
+
+
+def heavy(label, job):
+    """run job(status_screen) in a daemon thread, so the bot keeps answering"""
+    if not BUSY.acquire(blocking=False):
+        send(BUSY_TEXT)
+        return
+    status = Screen()
+
+    def work():
+        try:
+            job(status)
+        except Exception as e:
+            reason = str(e) if isinstance(e, core.Fail) else type(e).__name__
+            print("task failed: %s" % reason, flush=True)
+            with contextlib.suppress(Exception):
+                status.show("❌ %s" % esc(reason), [HOME])
+        finally:
+            BUSY.release()
+
+    try:
+        status.show("⏳ Running: %s…" % label, [])
+        threading.Thread(target=work, daemon=True).start()
+    except Exception:
+        BUSY.release()
+        raise
 
 
 # ------------------------------- account card -------------------------------
@@ -11359,6 +12038,7 @@ def main_menu(scr):
         [("⚡ Quick Create", "cm")],
         [("🔑 SSH", "p:ssh"), ("🟣 VMess", "p:vmess"), ("🔵 VLESS", "p:vless")],
         [("🐎 Trojan", "p:trojan"), ("🕶 Shadowsocks", "p:ss")],
+        [("♻️ Expired (Ready to Renew)", "x:all:0")],
         [("🌐 Tunnel & UDP Engines", "e")],
         [("🛠 Server & System", "s")]])
 
@@ -11416,18 +12096,27 @@ def dashboard(scr):
         exp = sum(1 for r in mine if bucket(r[0], r[1], r[3]) == "e")
         counts.append("%s: <b>%d</b>%s" % (LABEL[p], len(mine), " (%d expired)" % exp if exp else ""))
     eng = engine_status()
+    day_bytes = core.bw_tick()[0]
     live = [n for u, n in (("xray", "Xray"), ("nginx", "Nginx"), ("haproxy", "HAProxy"),
                            ("eyad-ws-ssh", "SSH-WS")) if active(u)]
     live += [ENGINES[k] for k in ENGINES if eng.get(k, (False, False))[1]]
+    hy = core.hy_status()
+    vpn = core.ovpn_sessions()
+    extra = "\n<b>Hysteria:</b> %s" % esc(hy) if hy else ""
+    if vpn:
+        extra += "\n<b>OpenVPN sessions</b> (%d)" % len(vpn) + "".join(
+            "\n• <code>%s</code> · %s · %s · %.1f MB" % (esc(r["user"]), r["via"], esc(r["ip"] or "?"),
+                                                     (r["rx"] + r["tx"]) / 1e6) for r in vpn[:10])
     scr.show(
         "📊 <b>Dashboard</b>  <i>%s</i>\n\n<b>OS:</b> %s\n<b>Uptime:</b> %dd %dh %dm\n<b>CPU:</b> %.0f%%\n"
         "<b>RAM:</b> %d / %d MB\n<b>Disk:</b> %.1f / %.1f GB\n<b>Load:</b> %.2f %.2f %.2f\n"
         "<b>IP:</b> <code>%s</code>\n<b>Domain:</b> <code>%s</code>\n<b>TLS:</b> %s\n"
-        "<b>Active engines:</b> %s\n<b>Online users:</b> %s\n\n<b>Accounts</b>\n%s" % (
+        "<b>Active engines:</b> %s\n<b>Online users:</b> %s%s\n<b>Traffic:</b> %.2f GB today, %.2f GB this month\n\n<b>Accounts</b>\n%s" % (
             time.strftime("%H:%M:%S"), esc(os_name()), up // 86400, up % 86400 // 3600, up % 3600 // 60,
             core.cpu_percent(), used, total, disk.used / core.GIB, disk.total / core.GIB, *os.getloadavg(),
             esc(core.server_ip()), esc(core.server_domain() or "none"), esc(cert_info()),
-            esc(", ".join(live) or "none"), esc(online), "\n".join(counts)),
+            esc(", ".join(live) or "none"), esc(online), extra,
+            day_bytes / 1e9, core.bw_month() / 1e9, "\n".join(counts)),
         [[("🔄 Refresh", "d")], HOME])
 
 
@@ -11451,6 +12140,7 @@ def manager(scr, proto):
                  [("📋 All Users", "l:%s:all:0" % proto)],
                  [("🟢 Active", "l:%s:a:0" % proto), ("🔴 Expired", "l:%s:e:0" % proto),
                   ("⏸ Paused", "l:%s:s:0" % proto)],
+                 [("♻️ Expired (Ready to Renew)", "x:%s:0" % proto)],
                  HOME])
 
 
@@ -11501,6 +12191,36 @@ def user_screen(scr, proto, name, note=""):
     scr.show("%s👤 <b>%s</b> · %s\n\n<b>Status:</b> %s\n<b>Expires:</b> %s\n<b>Devices:</b> %s\n"
              "<b>Data:</b> %.2f / %s GB" % (note, esc(name), LABEL[proto], status, expiry_text(proto, name),
                                             r[2] or "unlimited", q[1] / core.GIB, q[0] or "∞"), kb)
+
+
+EXPIRED_PAGE = 5
+
+
+def expired_screen(scr, flt, page, note=""):
+    STATE.clear()
+    rows = core.expired_accounts(None if flt == "all" else flt)
+    page = max(0, min(page, (len(rows) - 1) // EXPIRED_PAGE))
+    text = "%s♻️ <b>Expired — Ready to Renew</b> (%d)" % (note, len(rows))
+    kb = []
+    for proto, name, date in rows[page * EXPIRED_PAGE:(page + 1) * EXPIRED_PAGE]:
+        key = "%s:%s" % (proto, name)
+        text += "\n• <code>%s</code> · %s — expired %s" % (esc(name), LABEL[proto], date)
+        kb.append([("👤 %s · %s" % (LABEL[proto], name), "u:" + key)])
+        kb.append([("+%dd %s" % (d, name), "xr:%s:%d:%s:%d" % (key, d, flt, page)) for d in (7, 30)])
+    if not rows:
+        text += "\n\nNo expired accounts."
+    nav = ([("◀️", "x:%s:%d" % (flt, page - 1))] if page else []) + \
+          ([("▶️", "x:%s:%d" % (flt, page + 1))] if (page + 1) * EXPIRED_PAGE < len(rows) else [])
+    back = [] if flt == "all" else [("⬅️ Back", "p:%s" % flt)]
+    scr.show(text, kb + ([nav] if nav else []) + [back + HOME])
+
+
+def expired_renew(scr, proto, name, days, flt, page):
+    r = find(proto, name)
+    if not r or not core.is_retained_expired(proto, name, r[3]):    # a second tap adds no more days
+        return expired_screen(scr, flt, page, "ℹ️ %s is no longer expired: nothing changed.\n\n" % esc(name))
+    msg = core.renew(proto, name, days)
+    expired_screen(scr, flt, page, "✅ %s: %s\n\n" % (esc(name), esc(msg)))
 
 
 # -------------------------------- wizard ------------------------------------
@@ -11554,16 +12274,23 @@ def wizard_input(scr, value):
 
 
 def create(scr):
+    if BUSY.locked():
+        return send(BUSY_TEXT)            # the wizard stays, so the admin can tap again
     s = dict(STATE)
     STATE.clear()                         # a second tap does nothing
     proto, name = s["proto"], s["name"]
-    scr.show("⏳ Creating <code>%s</code>…" % esc(name), [HOME])
-    ok, out = menu("create", proto, name, str(s["days"]), str(s["devices"]), "0",
-                   stdin=s.get("password", "") + "\n")
-    if not ok:
-        return scr.show("❌ <b>Not created</b>\n<code>%s</code>" % esc(out), [[("⬅️ Back", "p:%s" % proto)] + HOME])
+
+    def job(status):
+        ok, out = menu("create", proto, name, str(s["days"]), str(s["devices"]), "0",
+                       stdin=s.get("password", "") + "\n")
+        if not ok:
+            return status.show("❌ <b>Not created</b>\n<code>%s</code>" % esc(out),
+                               [[("⬅️ Back", "p:%s" % proto)] + HOME])
+        delete_message(status.mid)
+        send_card(proto, name, "✅ <b>%s account created</b>" % LABEL[proto])
+
     delete_message(scr.mid)
-    send_card(proto, name, "✅ <b>%s account created</b>" % LABEL[proto])
+    heavy("creating <code>%s</code>" % esc(name), job)
 
 
 def do_renew(scr, proto, name, days):
@@ -11597,17 +12324,121 @@ def engine(scr, key, note=""):
 
 
 def engine_action(scr, key, action):
-    scr.show("⏳ %s: %s…" % (ENGINES[key], action), [HOME])
-    ok, out = menu("engine", key, action)
-    engine(scr, key, "✅ Done\n\n" if ok else "❌ Failed\n<code>%s</code>\n\n" % esc(out))
+    def job(status):
+        ok, out = menu("engine", key, action)
+        engine(status, key, "✅ Done\n\n" if ok else "❌ Failed\n<code>%s</code>\n\n" % esc(out))
+
+    heavy("%s: %s" % (ENGINES[key], action), job)
 
 
 def send_ovpn_files():
-    r = core.run(core.MENU, "--ovpn-export")
-    if r.returncode != 0:
-        raise core.Fail("OpenVPN export failed")
-    for path in r.stdout.split():
-        core.send_document(path, "OpenVPN XOR client (log in with an SSH account)")
+    def job(status):
+        r = core.run(core.MENU, "--ovpn-export")
+        if r.returncode != 0:
+            raise core.Fail("OpenVPN export failed")
+        for path in r.stdout.split():
+            core.send_document(path, "OpenVPN XOR client (log in with an SSH account)")
+        status.show("✅ Client files sent.", [HOME])
+
+    heavy("OpenVPN client files", job)
+
+
+def backup_now():
+    def job(status):
+        p = subprocess.Popen([core.MENU, "--backup-now"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        ok = p.wait() == 0
+        status.show("✅ Backup finished." if ok else "❌ Backup failed (see the watchdog log).", [HOME])
+
+    heavy("backup", job)
+
+
+# ------------------------------- restore ------------------------------------
+RESTORES = {}                    # button token -> file waiting for the admin's confirmation
+RESTORING = threading.Event()    # account changes are refused while a restore runs
+UPLOAD_MAX = 20 * 1000 * 1000    # Telegram bots cannot download more
+
+
+def restore_menu(scr):
+    scr.show("♻️ <b>Restore Backup</b>\n\nUse the newest backup on this server, or send a <code>.enc</code> "
+             "file to this chat (up to 20 MB).", [[("📦 Latest local backup", "bkl")], [("⬅️ Back", "s")] + HOME])
+
+
+def restore_offer(path):
+    """verify the file in the background, then ask for confirmation"""
+    def job(status):
+        ok, out = menu("restore-check", path, timeout=600)
+        if not ok:
+            return status.show("❌ %s" % esc(out), [HOME])
+        st = os.stat(path)
+        token = secrets.token_hex(4)
+        RESTORES.clear()
+        RESTORES[token] = path
+        confirm(status, "<b>Restore this backup?</b>\n\n<code>%s</code>\n%.1f MB · %s\n%s\n\nConfigs are "
+                "overwritten and users may disconnect. A safety backup is made first." % (
+                    esc(os.path.basename(path)), st.st_size / 1e6,
+                    time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)), esc(out)), "bky:" + token, "s")
+
+    heavy("checking the backup", job)
+
+
+def restore_latest():
+    files = glob.glob("/root/eyadtech-backup-*.enc")
+    if not files:
+        return send("No local backup found in <code>/root</code>.")
+    restore_offer(max(files, key=os.path.getmtime))
+
+
+def restore_upload(doc):
+    name = str(doc.get("file_name", ""))
+    if not name.endswith(".enc"):
+        return send("Send a <code>.enc</code> backup file.")
+    if int(doc.get("file_size") or 0) > UPLOAD_MAX:
+        return send("That file is over 20 MB. Copy it to the server and restore it from the menu.")
+    if BUSY.locked():
+        return send(BUSY_TEXT)
+    info = core.api("getFile", {"file_id": doc["file_id"]})
+    url = "https://api.telegram.org/file/bot%s/%s" % (core.env()["BOT_TOKEN"], info["file_path"])
+    path = "/root/eyadtech-upload-%s.enc" % secrets.token_hex(4)
+    with urllib.request.urlopen(url, timeout=120) as r:
+        data = r.read(UPLOAD_MAX + 1)
+    if len(data) > UPLOAD_MAX:
+        return send("That file is over 20 MB.")
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(data)
+    restore_offer(path)
+
+
+def restore_apply(scr, token):
+    if BUSY.locked():
+        return send(BUSY_TEXT)
+    path = RESTORES.pop(token, None)
+    if not path:
+        return scr.show("⌛ That restore button is no longer active.", [HOME])
+
+    def job(status):
+        # its own systemd unit: a bot restart cannot kill a half-finished restore
+        cmd = ["systemd-run", "--wait", "--pipe", "--collect", "--quiet", "--unit=eyad-tg-restore",
+               "--setenv=HOME=/root", "--setenv=TERM=dumb", "--setenv=LC_ALL=C.UTF-8",
+               core.MENU, "--bot", "restore-apply", path]
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            out = ANSI.sub("", r.stdout + ("" if r.returncode == 0 else r.stderr)).strip()[-1500:]
+            status.show("%s\n\n%s" % ("✅ <b>Restore finished</b>" if r.returncode == 0 else
+                                        "❌ <b>Restore needs attention</b>", esc(out)), [HOME])
+        finally:
+            RESTORING.clear()
+            if os.path.basename(path).startswith("eyadtech-upload-"):
+                with contextlib.suppress(OSError):
+                    os.remove(path)
+
+    delete_message(scr.mid)
+    RESTORING.set()
+    try:
+        heavy("restoring the backup (several minutes)", job)
+    except Exception:
+        RESTORING.clear()
+        raise
 
 
 # -------------------------------- server ------------------------------------
@@ -11615,7 +12446,8 @@ def server(scr, note=""):
     scr.show(note + "🛠 <b>Server & System</b>", [
         [("🔁 Restart a service", "sr")],
         [("🔒 Domain & SSL", "ssl"), ("📈 Bandwidth", "bw")],
-        [("🔐 Backup now", "bk"), ("⚠️ Reboot VPS", "rb")],
+        [("🔐 Backup now", "bk"), ("♻️ Restore Backup", "bkr")],
+        [("⚠️ Reboot VPS", "rb")],
         HOME])
 
 
@@ -11655,8 +12487,8 @@ def bandwidth(scr):
     top = sorted(core.quotas().items(), key=lambda kv: -kv[1][1])[:10]
     lines = "\n".join("• <code>%s</code> (%s): %.2f GB" % (esc(n), LABEL.get(p, p), v[1] / core.GIB)
                       for (p, n), v in top if v[1]) or "No per-user traffic recorded yet."
-    scr.show("📈 <b>Bandwidth</b>\n\n<b>Server:</b> %.2f GB in the last %.1f h\n\n<b>Top users</b>\n%s" % (
-        total / 1e9, (time.time() - since) / 3600, lines),
+    scr.show("📈 <b>Bandwidth</b>\n\n<b>Server:</b> %.2f GB in the last %.1f h\n<b>This month:</b> %.2f GB"
+             "\n\n<b>Top users</b>\n%s" % (total / 1e9, (time.time() - since) / 3600, core.bw_month() / 1e9, lines),
         [[("🔄 Refresh", "bw")], [("⬅️ Back", "s")] + HOME])
 
 
@@ -11681,6 +12513,8 @@ def route(scr, data):
     a, rest = p[0], p[1:]
     if a != "w" and a != "c":
         STATE.clear()
+    if RESTORING.is_set() and a not in ("m", "d", "s", "e", "bw", "p", "l", "u", "x"):
+        return send(BUSY_TEXT)
     if a == "m":
         return main_menu(scr)
     if a == "d":
@@ -11702,18 +12536,27 @@ def route(scr, data):
     if a == "rb":
         return confirm(scr, "<b>Reboot the VPS?</b> All users disconnect.", "ry", "s")
     if a == "ry" and len(rest) == 1:
-        return reboot(scr) if fresh(rest[0]) else server(scr, "⌛ Confirmation expired.\n\n")
+        if not fresh(rest[0]):
+            return server(scr, "⌛ Confirmation expired.\n\n")
+        return send(BUSY_TEXT) if BUSY.locked() else reboot(scr)
     if a == "bk":
-        subprocess.Popen([core.MENU, "--backup-now"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True)
-        return server(scr, "🔐 Backup started. The file arrives in this chat.\n\n")
+        return backup_now()
+    if a == "bkr":
+        return restore_menu(scr)
+    if a == "bkl":
+        return restore_latest()
+    if a == "bky" and len(rest) == 2:
+        return restore_apply(scr, rest[0]) if fresh(rest[1]) else server(scr, "⌛ Confirmation expired.\n\n")
     if a == "ovf":
         return send_ovpn_files()
     if a == "sx" and len(rest) == 1 and rest[0] in SERVICES:
-        scr.show("⏳ Restarting %s…" % SERVICES[rest[0]], [HOME])
-        ok, out = menu("restart", rest[0])
-        return restart_list(scr, ("✅ %s restarted\n\n" % SERVICES[rest[0]]) if ok else
-                            "❌ %s\n\n" % esc(out))
+        unit = rest[0]
+
+        def job(status):
+            ok, out = menu("restart", unit)
+            restart_list(status, ("✅ %s restarted\n\n" % SERVICES[unit]) if ok else "❌ %s\n\n" % esc(out))
+
+        return heavy("restarting %s" % SERVICES[unit], job)
     if a in ("en", "eq") and len(rest) == 1 and rest[0] in ENGINES:
         if a == "en":
             return engine(scr, rest[0])
@@ -11727,6 +12570,12 @@ def route(scr, data):
         if STATE.get("kind") != "create" or STATE.get("step") != rest[0] or STATE.get("mid") != scr.mid:
             return scr.show("This step is no longer active.", [HOME])
         return wizard_input(scr, rest[1])
+
+    if a == "x" and len(rest) == 2 and rest[0] in ("all",) + PROTOS and rest[1].isdecimal():
+        return expired_screen(scr, rest[0], int(rest[1]))
+    if (a == "xr" and len(rest) == 5 and rest[0] in PROTOS and core.NAME_RE.fullmatch(rest[1])
+            and rest[2] in ("7", "30") and rest[3] in ("all",) + PROTOS and rest[4].isdecimal()):
+        return expired_renew(scr, rest[0], rest[1], int(rest[2]), rest[3], int(rest[4]))
 
     # everything below is about one protocol
     if not rest or rest[0] not in PROTOS:
@@ -11782,6 +12631,8 @@ def on_callback(cq):
         return                                          # silent: no answer, no data
     data = str(cq.get("data", ""))
     if data.split(":")[0] in LEGACY:
+        if RESTORING.is_set():
+            return send(BUSY_TEXT)
         return core.handle(cq)
     try:
         core.api("answerCallbackQuery", {"callback_query_id": cq["id"]})
@@ -11806,6 +12657,11 @@ def on_callback(cq):
 def on_message(msg):
     if not is_admin(msg.get("from") or {}, msg.get("chat") or {}):
         return
+    if msg.get("document"):
+        try:
+            return restore_upload(msg["document"])
+        except Exception as e:
+            return report(Screen(), e)
     text = str(msg.get("text", "")).strip()
     if not text:
         return
@@ -11814,6 +12670,8 @@ def on_message(msg):
         return main_menu(Screen())
     if not STATE:
         return main_menu(Screen())
+    if RESTORING.is_set():
+        return send(BUSY_TEXT)
     delete_message(msg.get("message_id"))               # keeps the chat clean, passwords included
     scr = Screen(STATE.get("mid"))
     try:
@@ -11913,21 +12771,14 @@ eg_haproxy_sync() {     # Nginx:8081 expects the PROXY header, so HAProxy must s
 eg_state_label() { case "$1" in limit) echo "over-limit" ;; *) echo "$1" ;; esac; }
 
 # -------------------------- 03:00 VIP MAINTENANCE ---------------------------
-pro_daily_maintenance() {   # CLI: menu --daily-vip-maintenance
-    local gb hours newly s failed="" active=0 expired=0 susp=0 p n m st ram disk when
+pro_daily_maintenance() {   # CLI: menu --daily-vip-maintenance (housekeeping only: nothing is restarted, so no user is cut off)
+    local gb hours newly s failed="" active=0 expired=0 susp=0 p n m st ram disk
     exec 9>"$PRO_LOCK"; flock -w 300 9 || return 1
-    read -r gb hours < <(eg bw --reset)
+    local month
+    read -r gb hours month < <(eg bw --reset)
     newly="$(eg expire)" || pro_wd_log "maintenance: expiry check FAILED"
     [[ -n "$newly" ]] && save_on_change_backup
-    sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
     for s in $(pro_services); do
-        if ! pro_config_ok "$s"; then failed+="$s(config) "; continue; fi
-        systemctl restart "$s" 2>>"$WD_LOG" || failed+="$s "
-    done
-    ovpn_nat_refresh
-    sleep 5
-    for s in $(pro_services); do
-        [[ " $failed" == *" $s "* ]] && continue
         pro_healthy "$s" || failed+="$s "
     done
     exec 9>&-
@@ -11936,29 +12787,19 @@ pro_daily_maintenance() {   # CLI: menu --daily-vip-maintenance
     done < <(eg list)
     ram="$(free -m | awk '/^Mem:/{printf "%d/%d MB (%d%%)", $3, $2, $3*100/$2}')"
     disk="$(df -h / | awk 'NR==2{print $3"/"$2" ("$5")"}')"
-    when="$(date '+%F %H:%M %Z')"
     newly="$(printf '%s' "$newly" | grep -c .)"
-    pro_wd_log "maintenance: ${gb:-?} GB, newly expired $newly, failed: ${failed:-none}"
+    pro_wd_log "maintenance: ${gb:-?} GB, newly expired $newly, unhealthy: ${failed:-none}"
     pro_tg_message "📊 <b>Daily Server Report</b>
 <b>Server:</b> <code>$(get_ip)</code>
 <b>Traffic (RX+TX, last ${hours:-?}h):</b> ${gb:-unknown} GB
+<b>Traffic this month:</b> ${month:-unknown} GB
 <b>Active users:</b> $active
 <b>Expired:</b> $expired  (newly: $newly)
 <b>Suspended:</b> $susp
 <b>RAM:</b> $ram
 <b>Disk:</b> $disk
 <b>Services:</b> ${failed:+⚠️ check: $failed}${failed:-all running ✅}" || pro_wd_log "report not sent: $PRO_TG_ERR"
-
-    # the public notice goes out only when everything really came back
-    [[ -z "$failed" ]] || return 1
-    local notice="🛠 <b>VIP Maintenance &amp; Restart Notice</b>
-Our servers were refreshed and restarted at $when for maximum VIP speed and stability ⚡
-If your app disconnected, just reconnect. Your config is unchanged.
-
-تمت صيانة الخوادم وإعادة تشغيلها لضمان أفضل سرعة واستقرار لمشتركي VIP ✅"
-    pro_tg_message "$notice" || pro_wd_log "notice not sent: $PRO_TG_ERR"
-    if [[ -n "$CHANNEL_ID" ]]; then pro_tg_message "$notice" "$CHANNEL_ID" || pro_wd_log "channel notice not sent: $PRO_TG_ERR"; fi
-    return 0
+    [[ -z "$failed" ]]
 }
 
 # ------------------------------- ANTI-CHOKE ---------------------------------
@@ -11969,9 +12810,9 @@ REBOOT_PENDING="/var/lib/eyadtech/reboot.pending"
 pro_choked() {      # -> CHOKE_WHY
     local ram load cpus
     ram="$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{if (t) printf "%d", (t-a)*100/t; else print 0}' "${MEMINFO:-/proc/meminfo}")"
-    read -r load _ < "${LOADAVG:-/proc/loadavg}"
+    read -r _ load _ < "${LOADAVG:-/proc/loadavg}"     # 5-minute average: brief spikes are not overload
     cpus="$(nproc)"
-    CHOKE_WHY="RAM ${ram}%, load ${load} on ${cpus} CPU"
+    CHOKE_WHY="RAM ${ram}%, 5-min load ${load} on ${cpus} CPU"
     (( ram >= 92 )) || awk -v l="$load" -v c="$cpus" 'BEGIN{exit !(l >= 2*c)}'
 }
 
@@ -11991,7 +12832,8 @@ pro_choke_check() {
         touch "$CHOKE_MARK"; pro_wd_log "CHOKED ($CHOKE_WHY): soft recovery"
         sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
         for s in xray nginx haproxy eyad-ws-ssh; do
-            systemctl is-enabled --quiet "$s" 2>/dev/null && pro_config_ok "$s" && systemctl restart "$s" 2>>"$WD_LOG"
+            systemctl is-enabled --quiet "$s" 2>/dev/null && pro_config_ok "$s" \
+                && { systemctl reset-failed "$s" 2>/dev/null; systemctl restart "$s" 2>>"$WD_LOG"; }
         done
         pro_tg_message "⚠️ <b>VPS overloaded</b> <code>$host</code>: $CHOKE_WHY. Cache flushed and heavy services restarted." || true
         return 0
@@ -12002,8 +12844,15 @@ pro_choke_check() {
         return 0
     fi
     if pgrep -x 'apt-get|apt|dpkg' >/dev/null 2>&1; then pro_wd_log "reboot postponed: package install running"; return 0; fi
+    if ! pro_reboot_budget_ok; then
+        pro_wd_log "CHOKED ($CHOKE_WHY): auto-reboot suppressed, $MAX_REBOOTS_PER_DAY per day already done today"
+        pro_wd_alert choke-cap "⛔ <code>$host</code> is still overloaded ($CHOKE_WHY). Daily auto-reboot limit reached ($MAX_REBOOTS_PER_DAY per day): NOT rebooting. Please check the server."
+        return 0
+    fi
+    pro_reboot_guard || { pro_wd_log "CHOKED ($CHOKE_WHY): reboot skipped, a backup or SSL renewal is running"; return 0; }
+    pro_reboot_count_bump
     mkdir -p /var/lib/eyadtech; touch "$REBOOT_LOCK" "$REBOOT_PENDING"
-    pro_wd_log "CHOKED ($CHOKE_WHY): rebooting"
+    pro_wd_log "CHOKED ($CHOKE_WHY): rebooting ($(pro_reboot_today)/$MAX_REBOOTS_PER_DAY today)"
     pro_tg_message "🚨 <b>VPS Choked/Overloaded -&gt; Auto-Rebooting...</b>
 <code>$host</code>: $CHOKE_WHY" || true
     eg bw >/dev/null 2>&1; sync
@@ -12349,7 +13198,7 @@ hy_menu() {
     while true; do
         ui_menu_page "HYSTERIA v1.3.5"
         ui_title "STATUS"
-        if systemctl is-active --quiet eyad-hysteria 2>/dev/null; then ui_check ok "running · UDP $(hy_port)"
+        if systemctl is-active --quiet eyad-hysteria 2>/dev/null; then ui_check ok "$(eg hy-status 2>/dev/null || echo "running · UDP $(hy_port)")"
         elif hy_installed; then ui_check fail "installed, not running"
         else ui_check skip "not installed"; fi
         ui_bot
@@ -12376,12 +13225,14 @@ hy_menu() {
 }
 
 # ---------------------------- Telemetry -------------------------------------
-count_online() {   # SSH sessions + unique Xray accounts active during the last 60 seconds
-    local s x
+count_online() {   # SSH sessions + OpenVPN devices + unique Xray accounts active during the last 60 seconds
+    local s x o=0
+    ovpn_installed && o="$(eg online-ovpn 2>/dev/null)"
+    [[ "$o" =~ ^[0-9]+$ ]] || o=0
     s="$(ps -eo args= 2>/dev/null | grep -E '^sshd(-session)?: [A-Za-z0-9_-]+(@[^ ]+)? *$' | grep -cvE ': root(@| |$)')"
     x="$(eg online-xray 2>/dev/null)"
     [[ "$x" =~ ^[0-9]+$ ]] || x=0
-    echo $(( ${s:-0} + x ))
+    echo $(( ${s:-0} + o + x ))
 }
 
 main "$@"
