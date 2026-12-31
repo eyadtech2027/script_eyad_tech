@@ -162,10 +162,14 @@ pinned_sha() {   # <component> : the owner's pin file wins over the built-in val
     echo "${v,,}"
 }
 
-verify_pin() {   # <file> <component> : fails closed
+strict_pins() { [[ "${EYAD_STRICT_PINS:-0}" == 1 || -e "$APP_DIR/.strict_pins" ]]; }   # EYAD_STRICT_PINS=1 or touch /etc/eyadtech/.strict_pins
+
+verify_pin() {   # <file> <component> : a pin always fails closed; without a pin: a warning, or refusal in strict mode
     local want got
+    [[ -s "$1" ]] || { echo "$2: downloaded file is empty, not installed"; return 1; }
     want="$(pinned_sha "$2")"
     if [[ ! "$want" =~ ^[0-9a-f]{64}$ ]]; then
+        if strict_pins; then echo "$2: no SHA256 pinned and strict pin mode is on, not installed"; return 1; fi
         case "$2" in   # no pin yet: these still install, as before, with a warning
             hysteria|udp-custom|sdns) echo "${M}WARNING: $2 is not SHA256-verified (menu --pin $2 <sha256>)"; return 0 ;;
         esac
@@ -486,6 +490,7 @@ install_xray() {   # official installer: Xray-linux-64.zip / Xray-linux-arm64-v8
     trap 'rm -f "$tmp_sh"; trap - RETURN' RETURN    # one shot: must not fire again in a caller
     curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh -o "$tmp_sh" || return 1
     [[ -s "$tmp_sh" ]] || return 1
+    bash -n "$tmp_sh" || { echo "Xray installer is not valid shell: not run"; return 1; }
     systemctl is-active --quiet xray 2>/dev/null && was_active=1
     if [[ -x "$bin" ]]; then old="$(mktemp)" && cp -p "$bin" "$old"; fi
     for v in "$XRAY_VERSION" "$XRAY_FALLBACK" ""; do   # "" = latest official release
@@ -1234,7 +1239,22 @@ async def handle(cr, cw):
             await close(sw)
         await close(cw)
 
+def clear_stale_maps():
+    """map files left by a crashed or restarted bridge point at ports that may now belong to other connections"""
+    try:
+        names = os.listdir(MAP_DIR)
+    except OSError:
+        return
+    for n in names:
+        if n.isdigit():
+            try:
+                os.remove(os.path.join(MAP_DIR, n))
+            except OSError:
+                pass
+
+
 async def main():
+    clear_stale_maps()
     srv = await asyncio.start_server(handle, *LISTEN)
     async with srv:
         await srv.serve_forever()
@@ -3276,7 +3296,14 @@ ssh_is_managed() {   # tunnel-only account (never an admin / login user)
     return 0
 }
 
-ssh_exp_days() { getent shadow "$1" 2>/dev/null | cut -d: -f8; }
+ssh_exp_days() {   # expiry day of an SSH account (empty = never); while our lock (day 0) is on, the day saved before it
+    local d; d="$(getent shadow "$1" 2>/dev/null | cut -d: -f8)"
+    if [[ "$d" == "0" ]]; then
+        d="$(jq -r --arg u "$1" '.[$u] // empty' "$APP_DIR/ssh_saved_expiry.json" 2>/dev/null)"
+        [[ -n "$d" ]] || d=0
+    fi
+    echo "$d"
+}
 ssh_exp_text() {
     local d; d="$(ssh_exp_days "$1")"
     if [[ -z "$d" || "$d" == "-1" ]]; then echo "never"; else date -u -d "@$((d*86400))" +%F; fi
@@ -7368,11 +7395,13 @@ ovpn_patch_source() {   # ovpn_patch_source <series> [installed-version]  (run i
             for p in 02:a 03:b 04:c 05:d 06:e; do
                 curl -fsSL --connect-timeout 15 --max-time 60 -o "patches/${p%:*}.diff" \
                     "$base/${p%:*}-tunnelblick-openvpn_xorpatch-${p#*:}.diff" || { got=0; break; }
+                [[ -s "patches/${p%:*}.diff" ]] && grep -q '^+++ ' "patches/${p%:*}.diff" && grep -q '^@@ ' "patches/${p%:*}.diff" \
+                    || { got=0; break; }
             done
             (( got )) && break
         done
         (( got )) || { echo "OpenVPN $v: XOR patch set not available"; continue; }
-        ovpn_fetch_source "$v" src.tar.gz || { echo "OpenVPN $v: source not available"; continue; }
+        { ovpn_fetch_source "$v" src.tar.gz && [[ -s src.tar.gz ]]; } || { echo "OpenVPN $v: source not available"; continue; }
         tar -xzf src.tar.gz && [[ -d "openvpn-$v" ]] || { echo "OpenVPN $v: bad source archive"; continue; }
         for p in patches/*.diff; do
             patch -d "openvpn-$v" -p1 --forward --batch < "$p" || { echo "OpenVPN $v: patch does not apply"; continue 2; }
@@ -9408,6 +9437,22 @@ XDB = APP + "/xray_users.db"                # proto|name|expiry|status
 SUSP = APP + "/suspended_xray.json"         # {"proto:name": client}
 PROTOS = ("vless", "vmess", "trojan", "ss")
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{3,32}$")
+SSH_SAVED = APP + "/ssh_saved_expiry.json"      # {user: expiry day before our lock, -1 = never}; read back by restore()
+AUDIT_LOG = APP + "/account-events.log"          # one line per lock / unlock, with the reason
+LIMIT_RESET_DIR = "/run/eyadtech-limiter/reset"  # tmpfs: restore() drops a file here, the running limiter forgets that account
+LOCK_REASON = {"limit": "multi-login", "quota": "quota", "expired": "expired"}
+
+
+def audit(action, proto, name, reason, detail=""):
+    """one line per account state change: kept in account-events.log and written to stderr (the eyadtech-limiter journal)"""
+    line = "%s %s proto=%s user=%s reason=%s%s" % (time.strftime("%Y-%m-%d %H:%M:%S"), action, proto, name, reason,
+                                                 (" " + detail) if detail else "")
+    print(line, file=sys.stderr, flush=True)
+    with contextlib.suppress(OSError):
+        if os.path.exists(AUDIT_LOG) and os.path.getsize(AUDIT_LOG) > 2 * 1024 * 1024:
+            os.replace(AUDIT_LOG, AUDIT_LOG + ".1")
+        with open(AUDIT_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
 TUNNEL_SHELLS = ("/bin/false", "/usr/bin/false", "/sbin/nologin", "/usr/sbin/nologin")
 DIRTY = os.environ.get("EG_DIRTY", "/var/lib/eyadtech/backup.dirty")
 LABEL = {"ssh": "SSH", "vless": "VLESS", "vmess": "VMess", "trojan": "Trojan", "ss": "Shadowsocks"}
@@ -9538,16 +9583,50 @@ def ssh_users():
     return [u.pw_name for u in pwd.getpwall() if ssh_managed(u.pw_name)]
 
 
+def ssh_effective_day(name):
+    """expiry day that counts (None = never): while our lock (day 0) is on, the day saved before it"""
+    cur = shadow_day(name)
+    if cur == 0:
+        saved = load_json(SSH_SAVED, {}).get(name)
+        if saved is not None:
+            return None if saved < 0 else saved
+    return cur
+
+
 def ssh_expired(name):
-    r = run("getent", "shadow", name)
-    f = r.stdout.strip().split(":")
-    if len(f) < 8 or not f[7].isdigit():
-        return False
-    return int(f[7]) <= int(time.time() // 86400)
+    day = ssh_effective_day(name)
+    return day is not None and day <= int(time.time() // 86400)
 
 
 def ssh_kill(name):
     run("pkill", "-KILL", "-u", name)
+
+
+def ssh_lock(name):
+    """locked for good: expiry day 0 (blocks key logins too) plus the password lock; the real expiry is kept for restore"""
+    cur = shadow_day(name)
+    saved = load_json(SSH_SAVED, {})
+    if name not in saved and cur != 0:
+        saved[name] = -1 if cur is None else cur
+        write_file(SSH_SAVED, json.dumps(saved))
+    if run("chage", "-E", "0", name).returncode != 0:
+        raise Fail("chage failed")
+    if run("usermod", "-L", name).returncode != 0:
+        raise Fail("usermod -L failed")
+
+
+def ssh_unlock_expiry(name):
+    """undo ssh_lock: put the saved expiry back, unless a newer date was set since (renew, edit), which then stands"""
+    saved = load_json(SSH_SAVED, {})
+    if name not in saved:
+        return
+    if shadow_day(name) == 0:
+        day = saved[name]
+        arg = "-1" if day < 0 else time.strftime("%Y-%m-%d", time.gmtime(day * 86400))
+        if run("chage", "-E", arg, name).returncode != 0:
+            raise Fail("chage failed")
+    saved.pop(name, None)
+    write_file(SSH_SAVED, json.dumps(saved))
 
 
 # --------------------------------- Xray -------------------------------------
@@ -9718,14 +9797,20 @@ def is_expired(proto, name):
     return bool(rec) and rec[0] < time.strftime("%Y-%m-%d")
 
 
-def suspend(proto, name, reason):
+def limiter_reset(proto, name):
+    """ask the running limiter to forget this account's timers, strikes and pending alerts"""
+    with contextlib.suppress(OSError):
+        os.makedirs(LIMIT_RESET_DIR, 0o700, exist_ok=True)
+        open(os.path.join(LIMIT_RESET_DIR, "%s@%s" % (name, proto)), "w").close()
+
+
+def suspend(proto, name, reason, detail=""):
     valid(proto, name)
     with locked():
         if proto == "ssh":
             if not ssh_managed(name):
                 raise Fail("not a managed SSH account")
-            if run("usermod", "-L", name).returncode != 0:
-                raise Fail("usermod -L failed")
+            ssh_lock(name)
             set_limit(proto, name, status=reason)
             ssh_kill(name)
         else:
@@ -9736,6 +9821,7 @@ def suspend(proto, name, reason):
                 raise Fail("account not found")
             set_limit(proto, name, status=reason)
             xdb_status(proto, name, "expired" if reason == "expired" else "suspended")
+        audit("LOCK", proto, name, LOCK_REASON.get(reason, reason), detail)
 
 
 def restore(proto, name):
@@ -9748,6 +9834,7 @@ def restore(proto, name):
         if proto == "ssh":
             if not ssh_managed(name):
                 raise Fail("account not found")
+            ssh_unlock_expiry(name)
             if run("usermod", "-U", name).returncode != 0:
                 raise Fail("usermod -U failed")
         else:
@@ -9764,6 +9851,8 @@ def restore(proto, name):
                 susp_save(susp)
             xdb_status(proto, name, "active")
         set_limit(proto, name, status="active")
+        limiter_reset(proto, name)
+        audit("UNLOCK", proto, name, "restored")
 
 
 def delete(proto, name, *more):
@@ -9835,10 +9924,14 @@ def expire():
         lim = limits()
         for name in ssh_users():
             if ssh_expired(name) and lim.get(("ssh", name), [0, ""])[1] != "expired":
-                if run("usermod", "-L", name).returncode == 0:
-                    set_limit("ssh", name, status="expired")
-                    ssh_kill(name)
-                    new.append(("ssh", name))
+                try:
+                    ssh_lock(name)
+                except Fail:
+                    continue
+                set_limit("ssh", name, status="expired")
+                ssh_kill(name)
+                new.append(("ssh", name))
+                audit("LOCK", "ssh", name, "expired")
         if os.path.exists(XRAY_CONF):
             today = time.strftime("%Y-%m-%d")
             cfg, susp, changed, done = load_xray(), susp_load(), False, []
@@ -9854,6 +9947,7 @@ def expire():
             for proto, name in done:
                 set_limit(proto, name, status="expired")
                 xdb_status(proto, name, "expired")
+                audit("LOCK", proto, name, "expired")
             new += done
     return new
 
@@ -10229,11 +10323,13 @@ def online_xray(window=60):
 class Limiter:
     WINDOW = 15          # seconds of access.log compared for each Xray account
     QUIET = 10           # bridges a brief poll gap, never carries an old IP switch
+    MIN_CHECKS = 3       # a lock needs this many violating checks in a row, on top of the full grace
 
     def __init__(self):
         self.seen, self.over, self.pos, self.inode = {}, {}, 0, None
         self.last = {}       # key -> last time it was over the limit
-        self.pending, self.heavy = [], 0
+        self.pending, self.heavy = [], 0   # pending: [(key, alert params)]
+        self.hits = {}       # key -> violating checks in a row (cleared with its timer)
         self.traffic = {}    # sshd pid -> (bytes so far, last time they grew)
 
     def read_log(self, now):
@@ -10263,8 +10359,27 @@ class Limiter:
             os.truncate(ACCESS, 0)
             self.pos = 0
 
+    def consume_resets(self):
+        """the admin restored accounts: drop their timers, strikes and pending alerts before judging them again"""
+        try:
+            names = os.listdir(LIMIT_RESET_DIR)
+        except OSError:
+            return
+        for fn in names:
+            name, _, proto = fn.rpartition("@")
+            key = (proto, name)
+            self.over.pop(key, None)
+            self.last.pop(key, None)
+            self.hits.pop(key, None)
+            self.seen.pop("%s@%s" % (name, proto), None)
+            self.pending = [p for p in self.pending if p[0] != key]
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(LIMIT_RESET_DIR, fn))
+            audit("RESET", proto, name, "restored", "timers, strikes and pending alerts cleared")
+
     def step(self, now=None):
         now = now or time.time()
+        self.consume_resets()
         self.read_log(now)
         for email in list(self.seen):
             self.seen[email] = [e for e in self.seen[email] if now - e[0] < self.WINDOW]
@@ -10278,7 +10393,7 @@ class Limiter:
             except Exception as e:
                 print("quota suspend %s %s failed: %s" % (proto, name, e), flush=True)
                 continue
-            self.pending.append(quota_alert(proto, name, max_gb, used))
+            self.pending.append(((proto, name), quota_alert(proto, name, max_gb, used)))
         conf = env()
         g, x = conf.get("LIMIT_GRACE", ""), conf.get("XRAY_GRACE", "")
         ssh_grace = int(g) if g.isdigit() else 150
@@ -10291,6 +10406,8 @@ class Limiter:
         for (proto, name), (maxdev, status) in table.items():
             if status != "active" or maxdev <= 0:
                 self.seen.pop("%s@%s" % (name, proto), None)
+                self.over.pop((proto, name), None)
+                self.hits.pop((proto, name), None)
                 continue
             key = (proto, name)
             if proto == "ssh":
@@ -10313,22 +10430,26 @@ class Limiter:
             watched.add(key)
             self.last[key] = now
             first = self.over.setdefault(key, now)
-            if now - first >= grace:
+            self.hits[key] = self.hits.get(key, 0) + 1
+            if now - first >= grace and self.hits[key] >= self.MIN_CHECKS:
+                detail = "ips=%s count=%d max=%d grace=%ds" % (",".join(ips) or "-", count, maxdev, grace)
                 try:
-                    suspend(proto, name, "limit")
+                    suspend(proto, name, "limit", detail)
                 except Exception as e:
                     print("suspend %s %s failed: %s" % (proto, name, e), flush=True)
                     continue
-                print("suspended %s %s (%d > %d)" % (proto, name, count, maxdev), flush=True)
-                self.pending.append(alert_params(proto, name, alert_text(proto, name, maxdev, count, ips)))
+                self.pending.append(((proto, name), alert_params(proto, name, alert_text(proto, name, maxdev, count, ips))))
                 self.seen.pop("%s@%s" % (name, proto), None)
+                self.over.pop(key, None)
+                self.hits.pop(key, None)
                 watched.discard(key)
         self.over = {k: v for k, v in self.over.items() if k in watched}
+        self.hits = {k: v for k, v in self.hits.items() if k in watched}
 
     def flush(self):
         while self.pending and env().get("BOT_TOKEN"):
             try:
-                api("sendMessage", self.pending[0])
+                api("sendMessage", self.pending[0][1])
             except Exception as e:
                 print("alert not sent yet: %s" % type(e).__name__, flush=True)
                 return
@@ -10614,7 +10735,7 @@ def renew(proto, name, days):
         if not ssh_managed(name):
             raise Fail("account not found")
         today = int(time.time() // 86400)
-        base = max(today, shadow_day(name) or today)
+        base = max(today, ssh_effective_day(name) or today)
         exp = time.strftime("%Y-%m-%d", time.gmtime((base + days) * 86400))
         if run("chage", "-E", exp, name).returncode != 0:
             raise Fail("chage failed")
@@ -10722,13 +10843,14 @@ def admin_action(action, proto, arg):
 
 
 def authorised(cq):
-    chat = cq.get("message", {}).get("chat", {})
-    want = env().get("CHAT_ID", "")
-    if not want:
+    """admin callbacks only: a private chat, sent by the configured numeric Chat ID as that same user (no @name, no groups)"""
+    msg = cq.get("message") or {}
+    chat = msg.get("chat") or {}
+    sender = cq.get("from") or {}
+    want = env().get("CHAT_ID", "").strip()
+    if not re.fullmatch(r"[1-9][0-9]{3,}", want):
         return False
-    if want.startswith("@"):
-        return "@" + str(chat.get("username", "")).lower() == want.lower()
-    return str(chat.get("id")) == want
+    return chat.get("type") == "private" and str(sender.get("id")) == want and str(chat.get("id")) == want
 
 
 def handle(cq):
