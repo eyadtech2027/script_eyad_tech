@@ -548,12 +548,14 @@ ddos_shield_write() {
     {
         echo '#!/bin/bash'
         echo "CF=\"$CF_NET4\""
+        echo "CF6=\"$CF_NET6\""
         cat <<'SHIELD'
 C=EYAD_DDOS
 T() { iptables -w 5 "$@"; }
 stop() {
     while T -D INPUT -j $C 2>/dev/null; do :; done
-    T -F $C 2>/dev/null; T -X $C 2>/dev/null; return 0
+    T -F $C 2>/dev/null; T -X $C 2>/dev/null
+    stop6 2>/dev/null; return 0
 }
 start() {
     stop
@@ -575,6 +577,35 @@ start() {
     T -A $C -p udp -m conntrack --ctstate NEW -m hashlimit --hashlimit-name eyad_udp \
         --hashlimit-above 400/sec --hashlimit-burst 800 --hashlimit-mode srcip -j DROP &&
     T -I INPUT 1 -j $C || { stop; return 1; }
+    start6 || { stop6; echo "IPv6 shield not applied (IPv4 shield active)" >&2; }
+    return 0
+}
+T6() { ip6tables -w 5 "$@"; }
+stop6() {
+    command -v ip6tables >/dev/null 2>&1 || return 0
+    while T6 -D INPUT -j $C 2>/dev/null; do :; done
+    T6 -F $C 2>/dev/null; T6 -X $C 2>/dev/null; return 0
+}
+start6() {
+    command -v ip6tables >/dev/null 2>&1 || return 0
+    [[ -r /proc/net/if_inet6 ]] || return 0
+    [[ -f /etc/eyadtech-shield.off ]] && return 0
+    local n
+    T6 -N $C || return 1
+    T6 -A $C -i lo -j RETURN &&
+    T6 -A $C -s ::1/128 -j RETURN &&
+    T6 -A $C -p tcp -m conntrack --ctstate INVALID -j DROP &&
+    T6 -A $C -p tcp --tcp-flags ALL NONE -j DROP &&
+    T6 -A $C -p tcp --tcp-flags ALL ALL -j DROP &&
+    T6 -A $C -p tcp --tcp-flags ALL FIN,PSH,URG -j DROP &&
+    T6 -A $C -p tcp --tcp-flags SYN,FIN SYN,FIN -j DROP &&
+    T6 -A $C -p tcp --tcp-flags SYN,RST SYN,RST -j DROP || { stop6; return 1; }
+    for n in $CF6; do T6 -A $C -s "$n" -j RETURN || { stop6; return 1; }; done
+    T6 -A $C -p tcp --syn -m conntrack --ctstate NEW -m hashlimit --hashlimit-name eyad_syn6 \
+        --hashlimit-above 60/sec --hashlimit-burst 120 --hashlimit-mode srcip -j DROP &&
+    T6 -A $C -p udp -m conntrack --ctstate NEW -m hashlimit --hashlimit-name eyad_udp6 \
+        --hashlimit-above 400/sec --hashlimit-burst 800 --hashlimit-mode srcip -j DROP &&
+    T6 -I INPUT 1 -j $C || { stop6; return 1; }
 }
 case "$1" in start) start ;; stop) stop ;; *) echo "usage: $0 start|stop"; exit 1 ;; esac
 SHIELD
@@ -751,11 +782,23 @@ configure_ssh() {
     configure_ssh_tuning
 }
 
+xray_block_private() {   # idempotent: loopback, private and cloud-metadata destinations go to the blackhole, right after the API rule; local DNS stays reachable
+    [[ -f "$XRAY_CONF" ]] || return 1
+    xray_edit '
+      {type:"field",ip:["127.0.0.1/32","127.0.0.53/32"],port:"53",outboundTag:"direct"} as $dns |
+      {type:"field",ip:["127.0.0.0/8","::1/128","169.254.169.254/32","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","fc00::/7","fe80::/10"],outboundTag:"blocked"} as $priv |
+      (if any(.outbounds[]?; .tag=="blocked") then . else .outbounds += [{"protocol":"blackhole","tag":"blocked"}] end) |
+      ((.routing.rules // []) - [$dns,$priv]) as $r |
+      ([$r | to_entries[] | select((.value.inboundTag // []) | index("api")) | .key] | (first // -1)) as $i |
+      .routing = ((.routing // {}) + {rules: ($r[:($i+1)] + [$dns,$priv] + $r[($i+1):])})
+    '
+}
 write_xray_config() {
     save_on_change_backup
     mkdir -p "$(dirname "$XRAY_CONF")"
     if [[ -f "$XRAY_CONF" ]] && jq -e '.inbounds[] | select(.tag=="vless-ws")' "$XRAY_CONF" >/dev/null 2>&1; then
         # our config already exists: keep it (and its users)
+        xray_block_private || echo "Private-network block not applied: check $XRAY_CONF"
         xray run -test -c "$XRAY_CONF" && xray_log_perms && systemctl enable xray && systemctl restart xray
         return
     fi
@@ -800,6 +843,8 @@ write_xray_config() {
   "routing": {
     "rules": [
       { "type": "field", "inboundTag": ["api"], "outboundTag": "api" },
+      { "type": "field", "ip": ["127.0.0.1/32", "127.0.0.53/32"], "port": "53", "outboundTag": "direct" },
+      { "type": "field", "ip": ["127.0.0.0/8", "::1/128", "169.254.169.254/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"], "outboundTag": "blocked" },
       { "type": "field", "port": "10085", "outboundTag": "blocked" },
       { "type": "field", "protocol": ["bittorrent"], "outboundTag": "blocked" }
     ]
@@ -848,6 +893,18 @@ nginx_apply() {   # reload keeps live connections; restart only when 443 moves b
     fi
 }
 
+WS_SECRET_FILE="/etc/eyadtech/ws_secret"   # shared with Nginx (X-Eyad-WS-Secret); root-only
+ws_secret_ensure() {   # prints the secret, creating it once if missing; Nginx injects it, eyad-ws-ssh.py checks it
+    local f="$WS_SECRET_FILE" s=""
+    s="$(tr -d '[:space:]' 2>/dev/null < "$f")"
+    if [[ ! "$s" =~ ^[0-9a-f]{32,}$ ]]; then
+        mkdir -p "$(dirname "$f")" && chmod 700 "$(dirname "$f")"
+        ( umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$f.new" && mv -f "$f.new" "$f" )
+        s="$(tr -d '[:space:]' < "$f")"
+    fi
+    [[ "$s" =~ ^[0-9a-f]{32,}$ ]] || return 1
+    printf '%s' "$s"
+}
 write_nginx_conf() {
     save_on_change_backup
     local sn="${1:-_}" p x v2
@@ -928,6 +985,10 @@ write_nginx_conf() {
 XEOF
         echo "}"
     } > "$NGINX_CONF"
+    # SSH-over-WebSocket hops carry the shared secret; eyad-ws-ssh.py ignores X-Real-IP without it
+    local wss; wss="$(ws_secret_ensure)" || return 1
+    sed -i "s|proxy_pass http://127.0.0.1:${PORT_SSHWS};|&\n        proxy_set_header X-Eyad-WS-Secret \"${wss}\";|" "$NGINX_CONF"
+    chmod 600 "$NGINX_CONF"
     if shield_on; then   # not on /xhttp (many POSTs per user) or the ACME path
         sed -i -E '/^    location (\/ |\/vless |\/vmess |\/trojan |= )/a\        limit_conn eyad_conn 50;\n        limit_req zone=eyad_req burst=60 nodelay;\n        limit_conn_status 429;\n        limit_req_status 429;' "$NGINX_CONF"
     fi
@@ -942,10 +1003,12 @@ XEOF
 setup_ssh_ws() {
     local sp
     sp="$(ssh_port_now)"
+    ws_secret_ensure >/dev/null || return 1
     cat > /usr/local/bin/eyad-ws-ssh.py <<'PYEOF'
 #!/usr/bin/env python3
 # EYAD TECH - SSH over WebSocket bridge (answers "101" then tunnels raw bytes to sshd)
 import asyncio
+import hmac
 import ipaddress
 import os
 import socket
@@ -1002,22 +1065,56 @@ def tune(w):
         pass
 
 MAP_DIR = "/run/eyad-ws-ssh"   # <local port towards sshd> -> real client address
+WS_SECRET_FILE = "/etc/eyadtech/ws_secret"   # written by the installer, root-only, shared with Nginx
+_WS_SECRET = None
 
-def remember(sw, head):
-    for line in head.split(b"\r\n")[1:]:
-        name, _, value = line.partition(b":")
-        if name.strip().lower() == b"x-real-ip":
+def ws_secret():
+    """the shared secret Nginx adds as X-Eyad-WS-Secret; created once (root-only) if it is missing"""
+    global _WS_SECRET
+    if _WS_SECRET is None:
+        try:
+            with open(WS_SECRET_FILE, encoding="ascii") as f:
+                _WS_SECRET = f.read().strip() or None
+        except FileNotFoundError:
             try:
-                ip = value.strip().decode("ascii")
-                socket.inet_pton(socket.AF_INET6 if ":" in ip else socket.AF_INET, ip)
-                os.makedirs(MAP_DIR, 0o700, exist_ok=True)
-                path = "%s/%d" % (MAP_DIR, sw.get_extra_info("sockname")[1])
-                with open(path, "w") as f:
-                    f.write(ip)
-                return path
-            except (OSError, ValueError):
+                os.makedirs(os.path.dirname(WS_SECRET_FILE), 0o700, exist_ok=True)
+                fd = os.open(WS_SECRET_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(os.urandom(32).hex() + "\n")
+                with open(WS_SECRET_FILE, encoding="ascii") as f:
+                    _WS_SECRET = f.read().strip() or None
+            except OSError:
                 return None
+        except (OSError, UnicodeDecodeError):
+            return None
+    return _WS_SECRET
+
+def header_value(head, name):
+    """value of one request header (lowercase bytes name), or None"""
+    for line in head.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]:
+        key, _, value = line.partition(b":")
+        if key.strip().lower() == name:
+            return value.strip()
     return None
+
+def from_our_proxy(head):
+    """True only when the request carries the shared secret that our Nginx adds"""
+    secret = ws_secret()
+    got = header_value(head, b"x-eyad-ws-secret")
+    return secret is not None and got is not None and hmac.compare_digest(got, secret.encode("ascii"))
+
+def remember(sw, head, peer):
+    """record the real client address for this bridge-to-sshd connection; X-Real-IP counts only with the secret (see client_ip)"""
+    ip = client_ip(peer, head)
+    try:
+        socket.inet_pton(socket.AF_INET6 if ":" in ip else socket.AF_INET, ip)
+        os.makedirs(MAP_DIR, 0o700, exist_ok=True)
+        path = "%s/%d" % (MAP_DIR, sw.get_extra_info("sockname")[1])
+        with open(path, "w") as f:
+            f.write(ip)
+        return path
+    except (OSError, ValueError):
+        return None
 
 # ---- flood guard: per-IP ceiling and temporary ban ----
 SHIELD_OFF = "/etc/eyadtech-shield.off"
@@ -1063,16 +1160,15 @@ def strike(ip):
     print("SHIELD BAN %s for %ds" % (ip, BAN_SECONDS), flush=True)
 
 def client_ip(peer, head):
-    """X-Real-IP is believed only from the local proxy"""
+    """X-Real-IP is believed only from the local proxy AND only with the shared secret; otherwise the socket peer"""
     try:
         local = ipaddress.ip_address(peer).is_loopback
     except ValueError:
         return peer
-    if local:
-        for line in head.split(b"\r\n\r\n", 1)[0].split(b"\r\n")[1:]:
-            name, _, value = line.partition(b":")
-            if name.strip().lower() == b"x-real-ip":
-                return value.strip().decode("ascii", "replace")
+    if local and from_our_proxy(head):
+        value = header_value(head, b"x-real-ip")
+        if value:
+            return value.decode("ascii", "replace")
     return peer
 
 async def read_head(r, seen):
@@ -1114,7 +1210,7 @@ async def handle(cr, cw):
         rest = buf.split(b"\r\n\r\n", 1)[1]
         sr, sw = await asyncio.open_connection(*SSH)
         tune(sw)
-        path = remember(sw, buf.split(b"\r\n\r\n", 1)[0])
+        path = remember(sw, buf.split(b"\r\n\r\n", 1)[0], peer)
         cw.write(build_resp())
         await cw.drain()
         if rest:
@@ -1234,7 +1330,8 @@ setup_firewall() {
     local sp p
     sp="$(ssh_port_now)"
     ufw_allow_ssh || { echo "${M}Cannot add the SSH rule: firewall NOT enabled"; return 1; }
-    for p in 22 80 443 8080 10000 $NGINX_EXTRA_PORTS $TLS_EXTRA_PORTS; do ufw allow "${p}/tcp"; done
+    # SSH ports come from ufw_allow_ssh above (sshd config + live listeners), not a hardcoded 22
+    for p in 80 443 8080 $NGINX_EXTRA_PORTS $TLS_EXTRA_PORTS; do ufw allow "${p}/tcp"; done
     ufw allow "$(hy_port)/udp"
     setup_antitorrent_fw
     ufw_deny_amplification
@@ -4318,6 +4415,23 @@ srv.serve_forever()
 PYEOF
 }
 
+_temp_link_cleanup() {   # <server pid> <port>: stops the one-time server and closes its firewall port; safe to run twice
+    [[ -n "${1:-}" ]] && kill "$1" 2>/dev/null
+    [[ -n "${2:-}" ]] && ufw --force delete allow "${2}/tcp" >/dev/null 2>&1
+    return 0
+}
+serve_link_guarded() {   # serve_link_guarded <file> <seconds>: one-time HTTP link; port closed and server killed on every exit (done, Ctrl+C, TERM, SSH drop)
+    local f="$1" tmo="$2" port tok pid=""
+    port=$((RANDOM % 40000 + 20000)); tok="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
+    trap '_temp_link_cleanup "$pid" "$port"' RETURN INT TERM HUP
+    ufw allow "${port}/tcp" >/dev/null 2>&1
+    ui_copyline "ONE-TIME LINK" "http://$(get_ip):${port}/${tok}"
+    serve_once "$f" "$port" "$tok" "$tmo" & pid=$!
+    wait "$pid" 2>/dev/null
+    _temp_link_cleanup "$pid" "$port"
+    trap - RETURN INT TERM HUP
+}
+
 backup_download() {
     local port tok q
     ui_page "BACKUP › DOWNLOAD"
@@ -4327,11 +4441,7 @@ backup_download() {
     q="Open a one-time plain HTTP link (5 min)?"
     [[ "$PICKED" == *.enc ]] || { warn "Not encrypted: no web link. Use the SCP line above."; pause; return; }
     if confirm "$q"; then
-        port=$((RANDOM % 40000 + 20000)); tok="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
-        ufw allow "${port}/tcp" >/dev/null 2>&1
-        ui_copyline "ONE-TIME LINK" "http://$(get_ip):${port}/${tok}"
-        serve_once "$PICKED" "$port" "$tok" 300
-        ufw --force delete allow "${port}/tcp" >/dev/null 2>&1
+        serve_link_guarded "$PICKED" 300
         ok "Link closed."
     fi
     pause
@@ -7768,12 +7878,12 @@ ovpn_do_download() {
     fi
     ui_copyline "SCP" "scp root@$(get_ip):$f ."
     echo
-    if confirm "Open a one-time download link (5 min, plain HTTP, not encrypted)?"; then
-        port=$((RANDOM % 40000 + 20000)); tok="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
-        ufw allow "${port}/tcp" >/dev/null 2>&1
-        ui_copyline "ONE-TIME LINK" "http://$(get_ip):${port}/${tok}"
-        serve_once "$f" "$port" "$tok" 300
-        ufw --force delete allow "${port}/tcp" >/dev/null 2>&1
+    if pro_tg_ready && confirm "Send it to your Telegram bot chat instead (encrypted in transit; recommended)?"; then
+        if pro_tg_document "$f" "OpenVPN client file (${c^^})"; then ok "Sent to Telegram."; else err "Telegram: $PRO_TG_ERR"; fi
+        pause; return
+    fi
+    if confirm "Fallback: one-time PLAIN HTTP link (5 min). Not encrypted: anyone who gets the link can take the file. Continue?"; then
+        serve_link_guarded "$f" 300
         ok "Link closed."
     fi
     pause
