@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v43"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v44"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -958,7 +958,7 @@ write_nginx_conf() {
         echo "}"
         if shield_on; then    # keyed by real client IP, not the Cloudflare edge
             echo 'limit_conn_zone $eyad_client_ip zone=eyad_conn:20m;'
-            echo 'limit_req_zone $eyad_client_ip zone=eyad_req:20m rate=30r/s;'
+            echo 'limit_req_zone $eyad_client_ip zone=eyad_req:20m rate=150r/s;'
         fi
         echo "server {"
         echo "    listen 80;"
@@ -1019,7 +1019,7 @@ XEOF
     sed -i "s|proxy_pass http://127.0.0.1:${PORT_SSHWS};|&\n        proxy_set_header X-Eyad-WS-Secret \"${wss}\";|" "$NGINX_CONF"
     chmod 600 "$NGINX_CONF"
     if shield_on; then   # not on /xhttp (many POSTs per user) or the ACME path
-        sed -i -E '/^    location (\/ |\/vless |\/vmess |\/trojan |= )/a\        limit_conn eyad_conn 50;\n        limit_req zone=eyad_req burst=60 nodelay;\n        limit_conn_status 429;\n        limit_req_status 429;' "$NGINX_CONF"
+        sed -i -E '/^    location (\/ |\/vless |\/vmess |\/trojan |= )/a\        limit_conn eyad_conn 250;\n        limit_req zone=eyad_req burst=300 nodelay;\n        limit_conn_status 429;\n        limit_req_status 429;' "$NGINX_CONF"
     fi
     local ngv; ngv="$(nginx -v 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
     if [[ -n "$ngv" && "$(printf '1.15.6\n%s\n' "$ngv" | sort -V | head -1)" == 1.15.6 ]]; then   # older Nginx rejects the directive
@@ -1148,7 +1148,7 @@ def remember(sw, head, peer):
 # ---- flood guard: per-IP ceiling and temporary ban ----
 SHIELD_OFF = "/etc/eyadtech-shield.off"
 TRUSTED = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128", "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32")]
-MAX_PER_IP, BAD_MAX, BAD_WINDOW, BAN_SECONDS = 40, 20, 60, 300
+MAX_PER_IP, BAD_MAX, BAD_WINDOW, BAN_SECONDS = 200, 20, 60, 300
 PER_IP, BAD, BAN_UNTIL = {}, {}, {}
 
 def shield_key(ip):
@@ -1664,7 +1664,7 @@ active = 0
 # ---- flood guard: per-IP ceiling and temporary ban ----
 SHIELD_OFF = "/etc/eyadtech-shield.off"
 TRUSTED = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128", "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32")]
-MAX_PER_IP, BAD_MAX, BAD_WINDOW, BAN_SECONDS = 40, 20, 60, 300
+MAX_PER_IP, BAD_MAX, BAD_WINDOW, BAN_SECONDS = 200, 20, 60, 300
 PER_IP, BAD, BAN_UNTIL = {}, {}, {}
 
 def shield_key(ip):
@@ -5714,8 +5714,8 @@ write_haproxy_cfg() {   # -> $HAP_CFG.new
             echo "    stick-table type ipv6 size 100k expire 30s store conn_cur,conn_rate(10s)"
             echo "    acl eyad_trusted src 127.0.0.0/8 ::1 $CF_NET4 $CF_NET6"
             echo "    tcp-request connection track-sc0 src if !eyad_trusted"
-            echo "    tcp-request connection reject if !eyad_trusted { sc0_conn_cur gt 60 }"
-            echo "    tcp-request connection reject if !eyad_trusted { sc0_conn_rate gt 80 }"
+            echo "    tcp-request connection reject if !eyad_trusted { sc0_conn_cur gt 300 }"
+            echo "    tcp-request connection reject if !eyad_trusted { sc0_conn_rate gt 400 }"
         fi
         echo "    tcp-request inspect-delay 3s"
         echo "    tcp-request content accept if { req.ssl_hello_type 1 }"
