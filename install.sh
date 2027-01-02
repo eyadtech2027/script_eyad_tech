@@ -9,7 +9,7 @@
 SCRIPT_URL="https://raw.githubusercontent.com/eyadtech2027/script_eyad_tech/main/install.sh"
 SCRIPT_VERSION="v4.2"
 SCRIPT_BUILD="vFinal-Pro-CF-xray4"
-BUILD_STAMP="${SCRIPT_BUILD}-hardened-v44"   # forces the upgrade and engine rewrite
+BUILD_STAMP="${SCRIPT_BUILD}-hardened-v45"   # forces the upgrade and engine rewrite
 # box padding counts characters, so a UTF-8 locale is required
 [[ "$(locale charmap 2>/dev/null)" == "UTF-8" ]] || export LC_ALL=C.UTF-8   # bump to force the auto-update on existing servers
 
@@ -976,7 +976,9 @@ write_nginx_conf() {
         echo '    location ^~ /.well-known/acme-challenge/ { root /var/www/html; default_type text/plain; }'
         # "/" : WebSocket upgrade -> SSH bridge (HTTP Injector / HTTP Custom payloads), else banner
         printf '    location / {\n        default_type text/plain;\n        if ($http_upgrade !~* "websocket") { return 200 "EYAD TECH\\n"; }\n        proxy_pass http://127.0.0.1:%s;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_http_version 1.1;\n        tcp_nodelay on;\n        proxy_connect_timeout 10s;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "$PORT_SSHWS"
-        for p in "/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS"; do
+        local -a routes=("/vless:$PORT_VLESS" "/vmess:$PORT_VMESS" "/trojan:$PORT_TROJAN" "= /ssh-ws:$PORT_SSHWS" "= /ss:$PORT_SS")
+        ovpn_bridge_on && routes+=("= /ovpn:$(ovpn_bridge_get HTTP_PORT)")
+        for p in "${routes[@]}"; do
             printf '    location %s {\n        proxy_pass http://127.0.0.1:%s;\n        proxy_http_version 1.1;\n        tcp_nodelay on;\n        proxy_connect_timeout 10s;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' "${p%%:*}" "${p##*:}"
         done
         if [[ -s "$APP_DIR/legacy_paths.db" ]]; then    # paths of a migrated script, rewritten to ours
@@ -988,7 +990,7 @@ write_nginx_conf() {
                 case "$lbase" in /|/xhttp) continue ;; esac
                 for lloc in "$lbase" "$lbase/"; do
                 [[ "$seen" == *" $lloc "* ]] && continue
-                case "$lloc" in /vless|/vmess|/trojan|/ss|/ssh-ws) continue ;; esac   # already served above
+                case "$lloc" in /vless|/vmess|/trojan|/ss|/ssh-ws|/ovpn) continue ;; esac   # already served above
                 seen+="$lloc "
                 printf '    location = %s {\n        proxy_pass http://127.0.0.1:%s/%s;\n        proxy_http_version 1.1;\n        tcp_nodelay on;\n        proxy_connect_timeout 10s;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $eyad_client_ip;\n        proxy_set_header X-Forwarded-For $eyad_client_ip;\n        proxy_set_header X-Eyad-Edge 1;\n        proxy_read_timeout 86400s;\n        proxy_send_timeout 86400s;\n        proxy_buffering off;\n    }\n' \
                     "$lloc" "$lport" "$lproto"
@@ -1359,7 +1361,7 @@ upgrade_ssh_ws() {
     ui_banner
     ui_phase "UPDATE"
     : >> "$LOG_FILE"; STEP_N=0; STEP_T=16
-    ovpn_installed && STEP_T=17
+    ovpn_installed && STEP_T=18
     cleanup_legacy_scripts >>"$LOG_FILE" 2>&1 || true     # legacy badvpn/udpgw units and banners, before eyad-udpgw is rebuilt
     xray_db_sync >>"$LOG_FILE" 2>&1
     domain_info_migrate >>"$LOG_FILE" 2>&1 || true
@@ -1375,6 +1377,9 @@ upgrade_ssh_ws() {
     if xray_config_ok >>"$LOG_FILE" 2>&1; then systemctl try-restart xray >>"$LOG_FILE" 2>&1 || warn "Xray did not restart (see journalctl -u xray)."; fi
     run_step "VLESS Reality + XHTTP"           xray_upgrade_inbounds || warn "VLESS inbounds not added (see $LOG_FILE)."
     run_step "Unified SSL + auto-renewal"      ssl_upgrade || warn "SSL auto-renewal not set up (see $LOG_FILE)."
+    if ovpn_installed; then
+        run_step "OpenVPN SSL + Payload ports" ovpn_bridge_setup || warn "SSL/Payload ports not set up (menu → 8 → 8)."
+    fi
     run_step "Updating Nginx (80/8080/443...)" refresh_nginx || { warn "Nginx update failed. Last log lines:"; tail -5 "$LOG_FILE" | sed "s/^/$M/"; sleep 4; return 1; }
     run_step "Installing extra tools (limiter/stats/msg)" setup_v2_components || true
     run_step "BadVPN UDPGW (first build takes a few min)" udpgw_setup || true
@@ -2269,6 +2274,11 @@ dash_engines() {   # one batch systemctl call, closed bar: one row, or two per r
         len=$(( len + ${#names[i]} + ${#sep} + ${#state} ))
         if (( ++n == per )); then _dash_box "$w" "$len" "$line"; line=""; len=0; n=0; fi
     done
+    if ovpn_installed; then    # own row: UDP and TCP must both be up
+        state=OFF; col="$C_ERR"
+        ovpn_running udp && ovpn_running tcp && { state=ON; col="$C_OK"; }
+        _dash_box "$w" $(( 8 + ${#state} )) "${C_ENGINE}OPENVPN:${col}${state}"
+    fi
     _dash_edge "└" "┘" "$w"
 }
 dash_owner() {   # small indented open-right frame
@@ -4671,6 +4681,7 @@ ip_covers() {   # <ip or cidr> <address>
 protected_port() {
     hy_installed && [[ "$1" == "$(hy_port)" ]] && return 0
     ovpn_installed && [[ "$1" == "$(ovpn_port udp)" || "$1" == "$(ovpn_port tcp)" ]] && return 0
+    ovpn_bridge_on && [[ "$1" == "$(ovpn_bridge_get TLS_PORT)" || "$1" == "$(ovpn_bridge_get HTTP_PORT)" ]] && return 0
     [[ "$1" == 22 || "$1" == 80 || "$1" == 443 ]] && return 0
     grep -qx -- "$1" <<<"$(ssh_ports)" && return 0
     return 1
@@ -5535,6 +5546,7 @@ haproxy -c -q -f /etc/haproxy/haproxy.cfg >/dev/null 2>&1 && systemctl try-reloa
 grep -q '"certificateFile"' /usr/local/etc/xray/config.json 2>/dev/null && systemctl try-restart xray 2>/dev/null
 systemctl try-restart eyad-hysteria 2>/dev/null
 systemctl is-active --quiet stunnel4 && systemctl try-reload-or-restart stunnel4
+systemctl is-active --quiet eyad-ovpn-ssl && systemctl try-reload-or-restart eyad-ovpn-ssl
 exit 0
 DEPLOY
     } > "$SSL_DEPLOY.new" && chmod 700 "$SSL_DEPLOY.new" && mv -f "$SSL_DEPLOY.new" "$SSL_DEPLOY"
@@ -7453,6 +7465,13 @@ OVPN_KEY_FILE="$OVPN_PKI/xor.pass"
 # older releases of this panel used a second scramble build (cleaned up on upgrade)
 OVPN_OLD_XOR_HOME="/usr/local/eyad-openvpn-xor"
 OVPN_OLD_XOR_UNIT="/etc/systemd/system/eyad-ovpn-xor@.service"
+# TLS + HTTP payload front for OpenVPN TCP (ports travel inside backups)
+OVPN_BRIDGE_ENV="$OVPN_PKI/bridge.env"
+OVPN_BRIDGE_OFF="$OVPN_PKI/.bridge_off"
+OVPN_STUNNEL_CONF="$OVPN_PKI/stunnel.conf"
+OVPN_PROXY_BIN="/usr/local/bin/eyad-ovpn-proxy.py"
+OVPN_PROXY_UNIT="/etc/systemd/system/eyad-ovpn-proxy.service"
+OVPN_SSL_UNIT="/etc/systemd/system/eyad-ovpn-ssl.service"
 
 ovpn_installed() { [[ -f "$OVPN_DIR/eyad-udp.conf" && -f "$OVPN_DIR/eyad-tcp.conf" ]]; }
 ovpn_modern()    { [[ -f "$OVPN_MARK" && -x "$OVPN_BIN" ]] && ovpn_installed; }
@@ -7867,6 +7886,8 @@ ovpn_client_file() { echo "$EXPORT_DIR/client-$1-$OVPN_PORT.ovpn"; }
 ovpn_export() {
     local p
     for p in udp tcp; do save_export "$(ovpn_client_file "$p")" "$(ovpn_client_text "$p")" || return 1; done
+    ovpn_bridge_on || return 0
+    save_export "$(ovpn_ssl_client_file)" "$(ovpn_ssl_client_text)"
 }
 
 ovpn_udpc_refresh() {   # rewrite UDP Custom's exclude list, then put our rules back on top
@@ -7958,6 +7979,7 @@ ovpn_apply() {   # ovpn_apply <mode> <key> : build first, switch over, roll back
     ovpn_udpc_refresh
     ovpn_export || warn "Could not write the client files."
     ovpn_stock && warn "XOR build unavailable: OpenVPN runs WITHOUT scramble (retry: menu → 8 → 1)."
+    run_step "OpenVPN SSL + Payload ports"     ovpn_bridge_apply || warn "SSL/Payload ports not set up (menu → 8 → 8)."
     return 0
 }
 
@@ -7975,6 +7997,7 @@ ovpn_restore() {   # after a restore: rebuild and start OpenVPN if the backup ha
 ovpn_remove_services() {
     local u t p
     u="$(ovpn_port udp)"; t="$(ovpn_port tcp)"
+    ovpn_bridge_remove
     ovpn_stop_all
     systemctl disable --now eyad-openvpn-nat >/dev/null 2>&1
     [[ -n "$u" && -n "$t" ]] && ovpn_firewall close "$u" "$t" >/dev/null 2>&1
@@ -7984,6 +8007,254 @@ ovpn_remove_services() {
     [[ -f "$OVPN_LIB/version" ]] && { rm -f "$OVPN_BIN"; rm -rf "$OVPN_LIB"; }
     systemctl daemon-reload
     if udpc_installed; then udpc_write_unit; udpc_start >/dev/null 2>&1; fi
+}
+
+# ----------------------- TLS (stunnel) + HTTP PAYLOAD -----------------------
+# SSL/SNI and SSL+Payload : client -> stunnel :$TLS -> proxy :$HTTP -> OpenVPN TCP
+# HTTP Payload            : client -> proxy :$HTTP, or Nginx "/ovpn" on 80/443 -> proxy
+# Ports are chosen once and saved; re-runs never move them.
+ovpn_bridge_get() { awk -F= -v k="$1" '$1==k{print $2; exit}' "$OVPN_BRIDGE_ENV" 2>/dev/null; }
+ovpn_bridge_on()  { [[ -f "$OVPN_BRIDGE_ENV" ]]; }
+
+ovpn_bridge_pick() {   # <port>... -> first one nobody listens on
+    local p
+    for p in "$@"; do
+        ss -Htln "sport = :$p" 2>/dev/null | grep -q . || { echo "$p"; return 0; }
+    done
+    return 1
+}
+
+ovpn_bridge_write_proxy() {
+    cat > "$OVPN_PROXY_BIN" <<'OVPNPY'
+#!/usr/bin/env python3
+# EYAD TECH - OpenVPN TCP front: plain OpenVPN passes through, HTTP payloads are answered first.
+# An OpenVPN TCP stream starts with a 2-byte length; the first packet is short, so byte 0 is 0x00
+# (scramble does not mask the length). Anything else is treated as an HTTP payload.
+import asyncio
+import sys
+
+LISTEN_PORT, TARGET_PORT = int(sys.argv[1]), int(sys.argv[2])
+MAX_CONN, MAX_PER_IP, MAX_HEAD, TIMEOUT = 4000, 200, 16384, 15
+ACTIVE, PER_IP = 0, {}
+
+
+async def more(reader, buf):
+    data = await reader.read(65536)
+    if not data or len(buf) + len(data) > 65536:
+        raise ConnectionError
+    return buf + data
+
+
+async def handshake(reader, writer):
+    """consume HTTP payload blocks; return the first OpenVPN bytes"""
+    buf, answered = await more(reader, b""), False
+    while True:
+        if answered:
+            buf = buf.lstrip(b"\r\n")
+        if buf[:1] == b"\x00":
+            return buf
+        while b"\r\n\r\n" not in buf:
+            if len(buf) > MAX_HEAD:
+                raise ConnectionError
+            buf = await more(reader, buf)
+        head, buf = buf.split(b"\r\n\r\n", 1)
+        if not answered:              # split payloads get one answer only
+            if head.lstrip().upper().startswith(b"CONNECT "):
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            else:
+                writer.write(b"HTTP/1.1 101 Switching Protocols\r\n"
+                             b"Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            await writer.drain()
+            answered = True
+        if not buf:
+            buf = await more(reader, buf)
+
+
+async def pipe(reader, writer):
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except OSError:
+        pass
+    finally:
+        writer.close()
+
+
+async def handle(reader, writer):
+    global ACTIVE
+    ip = (writer.get_extra_info("peername") or ("",))[0]
+    local = ip.startswith("127.")
+    if ACTIVE >= MAX_CONN or (not local and PER_IP.get(ip, 0) >= MAX_PER_IP):
+        writer.close()
+        return
+    ACTIVE += 1
+    PER_IP[ip] = PER_IP.get(ip, 0) + 1
+    upstream = None
+    try:
+        first = await asyncio.wait_for(handshake(reader, writer), TIMEOUT)
+        server, upstream = await asyncio.open_connection("127.0.0.1", TARGET_PORT)
+        upstream.write(first)
+        await upstream.drain()
+        await asyncio.gather(pipe(reader, upstream), pipe(server, writer))
+    except (OSError, asyncio.TimeoutError):
+        pass
+    finally:
+        ACTIVE -= 1
+        PER_IP[ip] -= 1
+        if not PER_IP[ip]:
+            del PER_IP[ip]
+        if upstream is not None:
+            upstream.close()
+        writer.close()
+
+
+async def main():
+    server = await asyncio.start_server(handle, "0.0.0.0", LISTEN_PORT, backlog=512)
+    async with server:
+        await server.serve_forever()
+
+
+asyncio.run(main())
+OVPNPY
+    chmod 755 "$OVPN_PROXY_BIN"
+}
+
+ovpn_bridge_setup() {   # idempotent; also used by upgrades
+    [[ -f "$OVPN_BRIDGE_OFF" ]] && return 0
+    ovpn_installed || return 1
+    local tls http target crt="$SSL_FULLCHAIN" key="$SSL_KEY" stun
+    target="$(ovpn_port tcp)"; [[ -n "$target" ]] || return 1
+    command -v stunnel4 >/dev/null 2>&1 || command -v stunnel >/dev/null 2>&1 \
+        || DEBIAN_FRONTEND=noninteractive apt-get install -y stunnel4 \
+        || { apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y stunnel4; } || return 1
+    stun="$(command -v stunnel4 || command -v stunnel)" || return 1
+    tls="$(ovpn_bridge_get TLS_PORT)";  [[ -n "$tls" ]]  || tls="$(ovpn_bridge_pick 444 445 446 447 9443)"       || return 1
+    http="$(ovpn_bridge_get HTTP_PORT)"; [[ -n "$http" ]] || http="$(ovpn_bridge_pick 8898 8899 8890 8891 8892)" || return 1
+    # no trusted certificate yet: reuse the OpenVPN server certificate
+    [[ -s "$crt" && -s "$key" ]] || { crt="$OVPN_PKI/server.crt"; key="$OVPN_PKI/server.key"; }
+
+    ( umask 077; cat > "$OVPN_STUNNEL_CONF" <<EOF
+; generated by EYAD TECH
+foreground = yes
+pid =
+debug = 4
+socket = l:TCP_NODELAY=1
+socket = r:TCP_NODELAY=1
+
+[openvpn-tls]
+accept = $tls
+connect = 127.0.0.1:$http
+cert = $crt
+key = $key
+sslVersionMin = TLSv1.2
+TIMEOUTidle = 86400
+EOF
+    ) || return 1
+    ovpn_bridge_write_proxy || return 1
+
+    cat > "$OVPN_PROXY_UNIT" <<EOF
+[Unit]
+Description=EYAD TECH OpenVPN HTTP payload proxy
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 $OVPN_PROXY_BIN $http $target
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    cat > "$OVPN_SSL_UNIT" <<EOF
+[Unit]
+Description=EYAD TECH OpenVPN over TLS (stunnel)
+After=network.target eyad-ovpn-proxy.service
+
+[Service]
+ExecStart=$stun $OVPN_STUNNEL_CONF
+ExecReload=/bin/kill -HUP \$MAINPID
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    printf 'TLS_PORT=%s\nHTTP_PORT=%s\n' "$tls" "$http" > "$OVPN_BRIDGE_ENV" || return 1
+    systemctl daemon-reload &&
+    systemctl enable eyad-ovpn-proxy eyad-ovpn-ssl &&
+    systemctl restart eyad-ovpn-proxy eyad-ovpn-ssl || return 1
+    command -v ufw >/dev/null 2>&1 && { ufw allow "$tls/tcp"; ufw allow "$http/tcp"; }
+    ssl_write_deploy || true          # certificate renewals reload this stunnel too
+    sleep 2
+    systemctl is-active --quiet eyad-ovpn-proxy && systemctl is-active --quiet eyad-ovpn-ssl || return 1
+    ovpn_export || true
+}
+
+ovpn_bridge_apply() {   # setup, then add the Nginx /ovpn route if it is missing
+    ovpn_bridge_setup || return 1
+    ovpn_bridge_on || return 0
+    [[ -f "$NGINX_CONF" ]] || return 0
+    grep -q 'location = /ovpn ' "$NGINX_CONF" || refresh_nginx
+}
+
+ovpn_bridge_remove() {
+    local tls http had=0
+    tls="$(ovpn_bridge_get TLS_PORT)"; http="$(ovpn_bridge_get HTTP_PORT)"
+    ovpn_bridge_on && had=1
+    systemctl disable --now eyad-ovpn-ssl eyad-ovpn-proxy >/dev/null 2>&1
+    if command -v ufw >/dev/null 2>&1; then
+        [[ -n "$tls" ]]  && ufw --force delete allow "$tls/tcp"  >/dev/null 2>&1
+        [[ -n "$http" ]] && ufw --force delete allow "$http/tcp" >/dev/null 2>&1
+        [[ -n "$tls" ]]  && rm -f "$EXPORT_DIR/client-ssl-$tls.ovpn"
+    fi
+    rm -f "$OVPN_SSL_UNIT" "$OVPN_PROXY_UNIT" "$OVPN_PROXY_BIN" "$OVPN_STUNNEL_CONF" "$OVPN_BRIDGE_ENV"
+    systemctl daemon-reload
+    (( had )) && [[ -f "$NGINX_CONF" ]] && refresh_nginx >>"$LOG_FILE" 2>&1
+    return 0
+}
+
+ovpn_ssl_client_file() { echo "$EXPORT_DIR/client-ssl-$(ovpn_bridge_get TLS_PORT).ovpn"; }
+
+ovpn_ssl_client_text() {   # TCP profile for the app's SSL / Payload transports
+    local host tls http
+    host="$(get_host)"; tls="$(ovpn_bridge_get TLS_PORT)"; http="$(ovpn_bridge_get HTTP_PORT)"
+    cat <<EOF
+# EYAD TECH - OpenVPN TCP for Hyper Tunnel (the app supplies the TLS / payload layer)
+# SSL (SNI) and SSL + Payload : $host:$tls
+# HTTP Payload (CONNECT etc.) : $host:$http
+# WebSocket payload           : $host:80 or 443, path /ovpn, header "Upgrade: websocket"
+EOF
+    ovpn_client_text tcp | sed "s/^remote .*/remote $host $tls/"
+}
+
+ovpn_bridge_toggle() {
+    ui_page "OPENVPN › TLS + PAYLOAD"
+    ovpn_installed || { err "OpenVPN is not installed."; pause; return; }
+    if ovpn_bridge_on; then
+        confirm "Turn SSL and Payload modes off?" || return
+        ovpn_bridge_remove; touch "$OVPN_BRIDGE_OFF"; ok "Off."
+    else
+        rm -f "$OVPN_BRIDGE_OFF"
+        if ovpn_bridge_apply >>"$LOG_FILE" 2>&1; then
+            ok "On: TLS $(ovpn_bridge_get TLS_PORT), payload $(ovpn_bridge_get HTTP_PORT)."
+        else err "Failed. See $LOG_FILE"; fi
+    fi
+    pause
 }
 
 # ----------------------------------- MENU -----------------------------------
@@ -8064,12 +8335,13 @@ ovpn_do_download() {
     local c f port tok
     ui_page "OPENVPN › CLIENT FILE"
     ovpn_installed || { err "OpenVPN is not installed."; pause; return; }
-    ui_opts "1:UDP file" "2:TCP file"
+    ui_opts "1:UDP file" "2:TCP file" "3:SSL / Payload file"
     ui_select c
-    case "$c" in 1) c=udp ;; 2) c=tcp ;; *) return ;; esac
+    case "$c" in 1) c=udp ;; 2) c=tcp ;; 3) c=ssl ;; *) return ;; esac
+    [[ "$c" == ssl ]] && ! ovpn_bridge_on && { err "SSL + Payload is off (option 8)."; pause; return; }
     if ovpn_modern; then
         ovpn_export || { err "Could not write the client file."; pause; return; }
-        f="$(ovpn_client_file "$c")"
+        if [[ "$c" == ssl ]]; then f="$(ovpn_ssl_client_file)"; else f="$(ovpn_client_file "$c")"; fi
     else
         f="$EXPORT_DIR/eyad-$c.ovpn"
         [[ -f "$f" ]] || { err "No client file. Run option 1."; pause; return; }
@@ -8096,6 +8368,11 @@ ovpn_menu() {
             for p in udp tcp; do
                 if ovpn_running "$p"; then ui_check ok "running · $(ovpn_port "$p")/$p"; else ui_check fail "stopped · $(ovpn_port "$p")/$p"; fi
             done
+            if ovpn_bridge_on; then
+                if systemctl is-active --quiet eyad-ovpn-ssl; then ui_check ok "SSL · $(ovpn_bridge_get TLS_PORT)/tcp"; else ui_check fail "SSL · $(ovpn_bridge_get TLS_PORT)/tcp"; fi
+                if systemctl is-active --quiet eyad-ovpn-proxy; then ui_check ok "Payload · $(ovpn_bridge_get HTTP_PORT)/tcp"; else ui_check fail "Payload · $(ovpn_bridge_get HTTP_PORT)/tcp"; fi
+            fi
+            [[ "$(ovpn_mode)" == obfuscate || "$(ovpn_mode)" == xormask ]] && ! ovpn_stock && ui_kv "Key" "$(ovpn_key)"
             if ovpn_stock; then ui_kv "Scramble" "off (stock build)"
             elif ovpn_modern; then ui_kv "Scramble" "$(ovpn_mode)"
             else ui_kv "Setup" "old: upgrade with 1"; fi
@@ -8103,12 +8380,12 @@ ovpn_menu() {
             ui_check skip "not installed"
         fi
         ui_bot
-        ui_opts "1:Install / Reinstall" "2:Client file" "3:Restart" "4:Stop" "5:Logs" "6:Uninstall" "7:Scramble mode / key"
+        ui_opts "1:Install / Reinstall" "2:Client file" "3:Restart" "4:Stop" "5:Logs" "6:Uninstall" "7:Scramble mode / key" "8:SSL + Payload on / off"
         ui_select c
         case "$c" in
             1) ovpn_do_install ;;
             2) ovpn_do_download ;;
-            3) if ovpn_installed; then if ovpn_start >>"$LOG_FILE" 2>&1 && systemctl restart eyad-openvpn-nat; then ok "Restarted."; else err "Failed to start."; fi; else err "Not installed."; fi; pause ;;
+            3) if ovpn_installed; then if ovpn_start >>"$LOG_FILE" 2>&1 && systemctl restart eyad-openvpn-nat && { ! ovpn_bridge_on || systemctl restart eyad-ovpn-proxy eyad-ovpn-ssl; }; then ok "Restarted."; else err "Failed to start."; fi; else err "Not installed."; fi; pause ;;
             4) if ovpn_installed; then systemctl disable --now "$(ovpn_unit udp)" "$(ovpn_unit tcp)" >/dev/null 2>&1 && ok "Stopped."; else err "Not installed."; fi; pause ;;
             5) ui_page "OPENVPN › LOGS"; journalctl -u "$(ovpn_unit udp)" -u "$(ovpn_unit tcp)" --no-pager -n 40 -o short 2>/dev/null | cut -c1-150 | ui_block "LOG"; pause ;;
             6) if confirm "Remove OpenVPN?"; then
@@ -8118,6 +8395,7 @@ ovpn_menu() {
                    ok "Removed."
                fi; pause ;;
             7) ovpn_do_scramble ;;
+            8) ovpn_bridge_toggle ;;
             menu) return ;;
             *) warn "Invalid option"; sleep 1 ;;
         esac
@@ -8660,7 +8938,8 @@ pro_services() {    # installed AND wanted (enabled or running); a disabled serv
     local s
     pro_ssh_unit
     for s in eyad-ws-ssh nginx haproxy xray udp-custom eyad-slowdns stunnel4 eyadtech-limiter eyad-tgbot \
-             eyad-udpgw eyad-hysteria eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp tlsp-server; do
+             eyad-udpgw eyad-hysteria eyad-openvpn@udp eyad-openvpn@tcp openvpn-server@eyad-udp openvpn-server@eyad-tcp \
+             eyad-ovpn-proxy eyad-ovpn-ssl tlsp-server; do
         pro_has_unit "$s" || continue
         [[ "$s" == stunnel4 ]] && ! compgen -G "/etc/stunnel/*.conf" >/dev/null && continue
         systemctl is-enabled --quiet "$s" 2>/dev/null || systemctl is-active --quiet "$s" || continue
@@ -8680,6 +8959,8 @@ pro_ports() {       # pro_ports <service>  -> "tcp:22" / "udp:5300" lines
         eyad-slowdns) echo "udp:$SDNS_PORT" ;;
         eyad-udpgw)   echo "tcp:7300" ;;
         tlsp-server)  echo "tcp:$(tlsp_get TLSP_PORT 8885)" ;;
+        eyad-ovpn-ssl)   p="$(ovpn_bridge_get TLS_PORT)";  [[ -n "$p" ]] && echo "tcp:$p" ;;
+        eyad-ovpn-proxy) p="$(ovpn_bridge_get HTTP_PORT)"; [[ -n "$p" ]] && echo "tcp:$p" ;;
         eyad-hysteria) echo "udp:$(hy_port)" ;;
         eyad-openvpn@udp|openvpn-server@eyad-udp) p="$(ovpn_port udp)"; [[ -n "$p" ]] && echo "udp:$p" ;;
         eyad-openvpn@tcp|openvpn-server@eyad-tcp) p="$(ovpn_port tcp)"; [[ -n "$p" ]] && echo "tcp:$p" ;;
